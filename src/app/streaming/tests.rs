@@ -425,10 +425,24 @@ async fn cancellation_wakes_decoder_and_removes_only_its_temporary() {
         super::super::streaming::StreamingStatus::Cancelled
     );
     assert_eq!(reader_result.unwrap_err().kind(), ErrorKind::Interrupted);
+    // 临时文件消失时，后台下载任务可能还没收到删除完成的通知、仍挂在运行时里。
+    // 测试若此时结束，compio-executor 0.1.4 关闭运行时丢弃该任务，任务的
+    // StreamingTempCleanup 析构里 spawn 会触发 `queue.rs` 的 `map.is_empty()`
+    // 断言（compio-rs/compio#1112，0.1.x 未修）。登记与清理守卫在任务结束时
+    // 同一次析构里释放，所以等登记释放即可确定任务已经结束。
+    let writer_registered = || {
+        super::super::streaming::active_streaming_temps()
+            .lock()
+            .contains(&own_part)
+    };
     let deadline = std::time::Instant::now() + Duration::from_millis(900);
-    while own_part.exists() && std::time::Instant::now() < deadline {
+    while (own_part.exists() || writer_registered()) && std::time::Instant::now() < deadline {
         compio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        !writer_registered(),
+        "cancelled stream writer task did not finish"
+    );
     server.join().unwrap();
     assert!(
         !own_part.exists(),
