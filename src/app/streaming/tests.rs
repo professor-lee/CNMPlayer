@@ -306,14 +306,18 @@ async fn slow_chunks_reset_watchdog_beyond_one_timeout_window() {
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
+        // 逐字节慢发，关掉 Nagle 让每个字节按间隔真实发出。
+        socket.set_nodelay(true).unwrap();
         let mut request = [0; 4096];
         assert!(socket.read(&mut request).unwrap() > 0);
         socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
             .unwrap();
-        for byte in *b"abc" {
+        // 每字节间隔远小于看门狗、总时长远大于看门狗。余量要足：macOS CI 虚拟机的调度
+        // 抖动曾让 35ms 间隔对 70ms 看门狗的一倍余量失效。
+        for byte in *b"abcdefgh" {
             socket.write_all(&[byte]).unwrap();
-            std::thread::sleep(Duration::from_millis(35));
+            std::thread::sleep(Duration::from_millis(60));
         }
     });
     let directory = unique_test_directory("slow");
@@ -340,7 +344,7 @@ async fn slow_chunks_reset_watchdog_beyond_one_timeout_window() {
     let mut origin = fixed_origin(
         &http,
         format!("http://{address}/song"),
-        fast_policy(1, Duration::from_millis(70)),
+        fast_policy(1, Duration::from_millis(300)),
     );
     let result = super::super::streaming::download_streaming(
         response,
@@ -358,7 +362,7 @@ async fn slow_chunks_reset_watchdog_beyond_one_timeout_window() {
         result.is_ok(),
         "slow progress should keep the watchdog alive"
     );
-    assert_eq!(compio::fs::read(&cache_path).await.unwrap(), b"abc");
+    assert_eq!(compio::fs::read(&cache_path).await.unwrap(), b"abcdefgh");
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -421,10 +425,24 @@ async fn cancellation_wakes_decoder_and_removes_only_its_temporary() {
         super::super::streaming::StreamingStatus::Cancelled
     );
     assert_eq!(reader_result.unwrap_err().kind(), ErrorKind::Interrupted);
+    // 临时文件消失时，后台下载任务可能还没收到删除完成的通知、仍挂在运行时里。
+    // 测试若此时结束，compio-executor 0.1.4 关闭运行时丢弃该任务，任务的
+    // StreamingTempCleanup 析构里 spawn 会触发 `queue.rs` 的 `map.is_empty()`
+    // 断言（compio-rs/compio#1112，0.1.x 未修）。登记与清理守卫在任务结束时
+    // 同一次析构里释放，所以等登记释放即可确定任务已经结束。
+    let writer_registered = || {
+        super::super::streaming::active_streaming_temps()
+            .lock()
+            .contains(&own_part)
+    };
     let deadline = std::time::Instant::now() + Duration::from_millis(900);
-    while own_part.exists() && std::time::Instant::now() < deadline {
+    while (own_part.exists() || writer_registered()) && std::time::Instant::now() < deadline {
         compio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        !writer_registered(),
+        "cancelled stream writer task did not finish"
+    );
     server.join().unwrap();
     assert!(
         !own_part.exists(),
