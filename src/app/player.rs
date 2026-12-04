@@ -283,7 +283,12 @@ fn open_device_sink(output: Arc<OutputEvents>) -> Result<MixerDeviceSink> {
         .default_output_device()
         .ok_or(DeviceSinkError::NoDevice)
         .and_then(|device| {
-            DeviceSinkBuilder::from_device(device)?
+            let builder = DeviceSinkBuilder::from_device(device)?;
+            // rodio 固定请求 2048 帧缓冲，蓝牙耳机等设备的上限可能更低（如 15..=960），
+            // CoreAudio 会直接拒绝建流；macOS 改用设备自己的缓冲大小。
+            #[cfg(target_os = "macos")]
+            let builder = builder.with_buffer_size(rodio::cpal::BufferSize::Default);
+            builder
                 .with_error_callback(error_cb(output, host.id()))
                 .open_stream()
         });
