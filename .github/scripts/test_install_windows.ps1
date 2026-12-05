@@ -1,0 +1,469 @@
+#Requires -Version 5.1
+<#
+  Tests for ../../install.ps1.
+
+  Default (no environment): fully offline, isolated fixtures, stubbed platform
+  and transport. Run with:
+    pwsh -NoProfile -File .github/scripts/test_install_windows.ps1
+    powershell -NoProfile -File .github/scripts/test_install_windows.ps1
+
+  Native release acceptance (Windows release runners): when both
+  CNMPLAYER_TEST_ARCHIVE and CNMPLAYER_TEST_BINARY are absolute paths, an
+  additional case uses the real Windows OS/architecture, replaces only the
+  network with the supplied archive, installs it into a temp directory, and
+  verifies the installed cnmplayer.exe hash and both notice files.
+#>
+
+$ErrorActionPreference = 'Stop'
+if (-not ('System.IO.Compression.ZipFile' -as [type])) {
+    try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop }
+    catch { Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop }
+}
+$installScriptPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../install.ps1'))
+. $installScriptPath
+
+$script:RealPlatformSnapshot = ${function:Get-PlatformSnapshot}
+$script:Platform = $null
+$script:Fixtures = $null
+$script:Latest = $null
+$script:Uris = New-Object System.Collections.ArrayList
+$script:NativeMode = $false
+$script:Native = $null
+$script:Tests = 0
+$script:Failures = 0
+
+function Get-PlatformSnapshot {
+    if ($script:NativeMode) { return & $script:RealPlatformSnapshot }
+    $script:Platform
+}
+
+function Invoke-CurlDownload($Uri, $OutFile) {
+    [void]$script:Uris.Add($Uri)
+    if ($script:NativeMode) {
+        $base = 'https://github.com/professor-lee/CNMPlayer/releases/download/' + $script:Native.Tag + '/'
+        if ($Uri -ceq 'https://api.github.com/repos/professor-lee/CNMPlayer/releases/latest') { Copy-Item -LiteralPath $script:Native.Latest -Destination $OutFile -Force; return }
+        if ($Uri -ceq ($base + 'SHA256SUMS')) { Copy-Item -LiteralPath $script:Native.Sums -Destination $OutFile -Force; return }
+        if ($Uri -ceq ($base + $script:Native.Name)) { Copy-Item -LiteralPath $script:Native.Archive -Destination $OutFile -Force; return }
+        throw "stub: unexpected URL $Uri"
+    }
+    if ($Uri -match '^https://api\.github\.com/repos/professor-lee/CNMPlayer/releases/latest$') {
+        Copy-Item -LiteralPath $script:Latest -Destination $OutFile -Force
+        return
+    }
+    if ($Uri -match '^https://github\.com/professor-lee/CNMPlayer/releases/download/(?<tag>[^/]+)/(?<name>[^/]+)$') {
+        $file = Join-Path (Join-Path $script:Fixtures $matches['tag']) $matches['name']
+        if (-not (Test-Path -LiteralPath $file)) { throw "stub: HTTP 404 $Uri" }
+        Copy-Item -LiteralPath $file -Destination $OutFile -Force
+        return
+    }
+    throw "stub: unexpected URL $Uri"
+}
+
+function Assert-Equal($Expected, $Actual, $Name) {
+    if ([string]$Expected -cne [string]$Actual) { throw "$Name`: expected '$Expected', got '$Actual'" }
+}
+function Assert-True([bool]$Condition, $Name) { if (-not $Condition) { throw "$Name`: assertion failed" } }
+function Assert-Contains([string]$Text, [string]$Needle, $Name) {
+    if ($Text.IndexOf($Needle, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { throw "$Name`: '$Needle' not found" }
+}
+function Assert-Throws([scriptblock]$Body, [string]$Pattern, $Name) {
+    $threw = $false
+    try { & $Body }
+    catch {
+        $threw = $true
+        if ($_.Exception.Message -notmatch $Pattern) { throw "$Name`: error '$($_.Exception.Message)' did not match '$Pattern'" }
+    }
+    if (-not $threw) { throw "$Name`: expected an exception" }
+}
+function Test-Case($Name, [scriptblock]$Body) {
+    $script:Tests++
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) ('cnmplayer-powershell-test-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $root | Out-Null
+    try {
+        & $Body $root
+        Write-Host "PASS  $Name"
+    }
+    catch {
+        $script:Failures++
+        Write-Host "FAIL  $Name"
+        Write-Host ("      " + $_.Exception.Message)
+    }
+    finally {
+        $script:NativeMode = $false
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Init($Root, [string]$Arch = 'AMD64') {
+    $env:CNMPLAYER_VERSION = $null
+    $env:CNMPLAYER_INSTALL_DIR = $null
+    $env:LOCALAPPDATA = Join-Path $Root 'LocalAppData'
+    New-Item -ItemType Directory -Force -Path $env:LOCALAPPDATA | Out-Null
+    $script:Fixtures = Join-Path $Root 'fixtures'
+    New-Item -ItemType Directory -Force -Path $script:Fixtures | Out-Null
+    $script:Uris = New-Object System.Collections.ArrayList
+    $script:Platform = [pscustomobject]@{ IsWindows = $true; Proc = $Arch; Wow = $null; Os = $Arch }
+    Set-Latest 'v9.9.9'
+}
+function Set-Latest($Tag) {
+    $script:Latest = Join-Path $script:Fixtures 'latest.json'
+    [System.IO.File]::WriteAllText($script:Latest, ('{"tag_name":"' + $Tag + '"}'), (New-Object System.Text.UTF8Encoding($false)))
+}
+function Add-Release {
+    param([string]$Tag, [string]$Arch, [hashtable]$Payload, [string]$Hash, [switch]$NoSums, [switch]$Duplicate, [switch]$CaseVariant, [switch]$NoArchive)
+    if (-not $Payload) {
+        $Payload = @{
+            'cnmplayer.exe' = "binary $Tag $Arch`n"
+            'LICENSE' = 'license text'
+            'THIRD_PARTY_NOTICES.md' = 'notices text'
+        }
+    }
+    $dir = Join-Path $script:Fixtures $Tag
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $name = "CNMPlayer_${Tag}_windows_${Arch}.zip"
+    $zip = Join-Path $dir $name
+    if (-not $NoArchive) {
+        $src = Join-Path $dir ('src-' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $src | Out-Null
+        foreach ($key in $Payload.Keys) { [System.IO.File]::WriteAllText((Join-Path $src $key), [string]$Payload[$key], (New-Object System.Text.UTF8Encoding($false))) }
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($src, $zip)
+        Remove-Item -LiteralPath $src -Recurse -Force
+    }
+    if ([string]::IsNullOrWhiteSpace($Hash)) { $Hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() }
+    $listed = $name
+    if ($NoSums) { $listed = 'CNMPlayer_other_windows_amd64.zip' }
+    if ($CaseVariant) { $listed = $name.ToLowerInvariant() }
+    $lines = @($Hash + '  ' + $listed)
+    if ($Duplicate) { $lines += ($Hash + '  ' + $name) }
+    [System.IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS'), (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $zip
+}
+function Get-Hash($Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+function Get-Marker($Dir) { Get-Content -LiteralPath (Join-Path $Dir '.cnmplayer-install.json') -Raw | ConvertFrom-Json }
+function Write-Marker($Dir) {
+    $files = [ordered]@{}
+    foreach ($name in 'cnmplayer.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md') { $files[$name] = '0' * 64 }
+    $marker = [ordered]@{ schemaVersion = 1; version = 'v0.0.1'; architecture = 'amd64'; files = $files }
+    [System.IO.File]::WriteAllText((Join-Path $Dir '.cnmplayer-install.json'), ($marker | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+Test-Case 'latest tag installs amd64 with notices and no permanent PATH change' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $dir = Join-Path $root 'install'
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    $path = $env:PATH
+    $result = Invoke-CNMPlayerInstaller
+    Assert-Equal 'v9.9.9' $result.Version 'version'
+    Assert-Equal 'amd64' $result.Architecture 'architecture'
+    Assert-Equal ([System.IO.Path]::GetFullPath($dir)) $result.InstallDir 'install dir'
+    Assert-True (-not $result.PathContainsInstallDir) 'PATH flag'
+    Assert-Equal $path $env:PATH 'PATH unchanged'
+    Assert-Equal 4 @(Get-ChildItem -LiteralPath $dir -Force).Count 'three files plus marker'
+    Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $dir 'cnmplayer.exe'))) 'binary v9.9.9 amd64' 'binary payload'
+    Assert-Equal 'license text' ([System.IO.File]::ReadAllText((Join-Path $dir 'LICENSE'))) 'license payload'
+    $marker = Get-Marker $dir
+    Assert-Equal 'v9.9.9' $marker.version 'marker version'
+    Assert-Equal (Get-Hash (Join-Path $dir 'cnmplayer.exe')) $marker.files.PSObject.Properties['cnmplayer.exe'].Value 'marker hash'
+    $uris = $script:Uris -join "`n"
+    Assert-Contains $uris 'releases/latest' 'latest lookup'
+    Assert-Contains $uris 'releases/download/v9.9.9/SHA256SUMS' 'checksums URL'
+    Assert-Contains $uris 'releases/download/v9.9.9/CNMPlayer_v9.9.9_windows_amd64.zip' 'archive URL'
+}
+
+Test-Case 'pinned tag skips latest and installs aarch64' {
+    param($root)
+    Init $root 'AMD64'
+    $script:Platform = [pscustomobject]@{ IsWindows = $true; Proc = 'AMD64'; Wow = 'ARM64'; Os = 'Arm64' }
+    Add-Release 'v1.2.3' 'aarch64' | Out-Null
+    $dir = Join-Path $root 'install'
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    $result = Invoke-CNMPlayerInstaller
+    Assert-Equal 'v1.2.3' $result.Version 'version'
+    Assert-Equal 'aarch64' $result.Architecture 'native OS arch wins over emulated process arch'
+    $uris = $script:Uris -join "`n"
+    Assert-True ($uris -notmatch '/releases/latest') 'latest API must not be queried for a pinned tag'
+    Assert-Contains $uris 'releases/download/v1.2.3/CNMPlayer_v1.2.3_windows_aarch64.zip' 'aarch64 archive URL'
+    Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $dir 'cnmplayer.exe'))) 'binary v1.2.3 aarch64' 'binary payload'
+}
+
+Test-Case 'default install directory is LOCALAPPDATA\Programs\CNMPlayer' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $result = Invoke-CNMPlayerInstaller
+    $expected = [System.IO.Path]::GetFullPath((Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'CNMPlayer'))
+    Assert-Equal $expected $result.InstallDir 'default install dir'
+    Assert-True (Test-Path -LiteralPath (Join-Path $expected 'cnmplayer.exe')) 'binary in default dir'
+}
+
+Test-Case 'install directory containing spaces works' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $dir = Join-Path (Join-Path $root 'Program Files') 'CNMPlayer Test'
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    $result = Invoke-CNMPlayerInstaller
+    Assert-Equal ([System.IO.Path]::GetFullPath($dir)) $result.InstallDir 'spaced install dir'
+    Assert-True (Test-Path -LiteralPath (Join-Path $dir 'cnmplayer.exe')) 'binary in spaced dir'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'CNMPlayer Test'))) 'path must not be split'
+}
+
+Test-Case 'reinstall upgrades in place through the same command' {
+    param($root)
+    Init $root
+    Add-Release 'v1.2.3' 'amd64' | Out-Null
+    Add-Release 'v1.3.0' 'amd64' | Out-Null
+    $dir = Join-Path $root 'install'
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    $first = Invoke-CNMPlayerInstaller
+    Assert-True (-not $first.Reinstalled) 'first install is not a reinstall'
+    $env:CNMPLAYER_VERSION = 'v1.3.0'
+    $second = Invoke-CNMPlayerInstaller
+    Assert-True $second.Reinstalled 'second install is a reinstall'
+    Assert-Equal 'v1.3.0' $second.Version 'upgraded version'
+    Assert-Equal 'v1.3.0' (Get-Marker $dir).version 'marker upgraded'
+    Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $dir 'cnmplayer.exe'))) 'binary v1.3.0 amd64' 'upgraded binary'
+}
+
+Test-Case 'checksum mismatch preserves the previous install' {
+    param($root)
+    Init $root
+    Add-Release 'v1.2.3' 'amd64' | Out-Null
+    $dir = Join-Path $root 'install'
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    Invoke-CNMPlayerInstaller | Out-Null
+    $before = Get-Hash (Join-Path $dir 'cnmplayer.exe')
+    Add-Release 'v1.3.0' 'amd64' -Hash ('0' * 64) | Out-Null
+    $env:CNMPLAYER_VERSION = 'v1.3.0'
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'Checksum mismatch' 'checksum failure'
+    Assert-Equal $before (Get-Hash (Join-Path $dir 'cnmplayer.exe')) 'binary preserved'
+    Assert-Equal 'v1.2.3' (Get-Marker $dir).version 'marker preserved'
+}
+
+Test-Case 'missing required archive entry preserves the previous install' {
+    param($root)
+    Init $root
+    Add-Release 'v1.2.3' 'amd64' | Out-Null
+    $dir = Join-Path $root 'install'
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    Invoke-CNMPlayerInstaller | Out-Null
+    $before = Get-Hash (Join-Path $dir 'cnmplayer.exe')
+    Add-Release 'v1.4.0' 'amd64' -Payload @{ 'cnmplayer.exe' = 'new binary'; 'LICENSE' = 'new license' } | Out-Null
+    $env:CNMPLAYER_VERSION = 'v1.4.0'
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'must contain exactly' 'missing entry'
+    Assert-Equal $before (Get-Hash (Join-Path $dir 'cnmplayer.exe')) 'binary preserved'
+    Assert-Equal 'notices text' ([System.IO.File]::ReadAllText((Join-Path $dir 'THIRD_PARTY_NOTICES.md'))) 'notice preserved'
+}
+
+Test-Case 'SHA256SUMS must have exactly one exact-case entry before downloading the archive' {
+    param($root)
+    Init $root
+    Add-Release 'v1.2.3' 'amd64' | Out-Null
+    $dir = Join-Path $root 'install'
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    Invoke-CNMPlayerInstaller | Out-Null
+    $before = Get-Hash (Join-Path $dir 'cnmplayer.exe')
+
+    Add-Release 'v1.5.0' 'amd64' -NoSums | Out-Null
+    $env:CNMPLAYER_VERSION = 'v1.5.0'
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'exactly one entry' 'missing sums entry'
+
+    Add-Release 'v1.6.0' 'amd64' -Duplicate | Out-Null
+    $env:CNMPLAYER_VERSION = 'v1.6.0'
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'exactly one entry' 'duplicate sums entry'
+
+    Add-Release 'v1.7.0' 'amd64' -CaseVariant | Out-Null
+    $env:CNMPLAYER_VERSION = 'v1.7.0'
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'exactly one entry' 'case-variant sums entry'
+
+    $uris = $script:Uris -join "`n"
+    Assert-True ($uris -notmatch 'CNMPlayer_v1\.[567]\.0_windows_amd64\.zip') 'archive must not be downloaded without an exact checksum entry'
+    Assert-Equal $before (Get-Hash (Join-Path $dir 'cnmplayer.exe')) 'binary preserved'
+}
+
+Test-Case 'unowned files and mixed directories are refused without modification' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+
+    $unowned = Join-Path $root 'unowned'
+    New-Item -ItemType Directory -Path $unowned | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $unowned 'cnmplayer.exe'), 'USER BINARY', (New-Object System.Text.UTF8Encoding($false)))
+    $env:CNMPLAYER_INSTALL_DIR = $unowned
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'no CNMPlayer install marker' 'unowned binary'
+    Assert-Equal 'USER BINARY' ([System.IO.File]::ReadAllText((Join-Path $unowned 'cnmplayer.exe'))) 'unowned binary preserved'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $unowned 'LICENSE'))) 'no partial install'
+
+    $bare = Join-Path $root 'bare-marker'
+    New-Item -ItemType Directory -Path $bare | Out-Null
+    Write-Marker $bare
+    $env:CNMPLAYER_INSTALL_DIR = $bare
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'file is missing' 'marker without files'
+    Assert-True (Test-Path -LiteralPath (Join-Path $bare '.cnmplayer-install.json')) 'marker preserved'
+
+    $mixed = Join-Path $root 'mixed'
+    $env:CNMPLAYER_INSTALL_DIR = $mixed
+    Invoke-CNMPlayerInstaller | Out-Null
+    $before = Get-Hash (Join-Path $mixed 'cnmplayer.exe')
+    [System.IO.File]::WriteAllText((Join-Path $mixed 'notes.txt'), 'USER NOTES', (New-Object System.Text.UTF8Encoding($false)))
+    Add-Release 'v9.9.8' 'amd64' | Out-Null
+    $env:CNMPLAYER_VERSION = 'v9.9.8'
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'unrelated item' 'mixed directory'
+    Assert-Equal 'USER NOTES' ([System.IO.File]::ReadAllText((Join-Path $mixed 'notes.txt'))) 'unknown file preserved'
+    Assert-Equal $before (Get-Hash (Join-Path $mixed 'cnmplayer.exe')) 'owned binary preserved'
+    Assert-Equal 'v9.9.9' (Get-Marker $mixed).version 'owned marker preserved'
+}
+
+Test-Case 'non-regular binary, non-directory install path and unsupported platforms fail closed' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+
+    $dirAtBinary = Join-Path $root 'dir-at-binary'
+    New-Item -ItemType Directory -Path $dirAtBinary | Out-Null
+    Write-Marker $dirAtBinary
+    New-Item -ItemType Directory -Path (Join-Path $dirAtBinary 'cnmplayer.exe') | Out-Null
+    $env:CNMPLAYER_INSTALL_DIR = $dirAtBinary
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'not a regular file' 'directory at binary path'
+    Assert-True (Test-Path -LiteralPath (Join-Path $dirAtBinary 'cnmplayer.exe') -PathType Container) 'directory preserved'
+
+    $filePath = Join-Path $root 'install-file'
+    [System.IO.File]::WriteAllText($filePath, 'NOT A DIRECTORY', (New-Object System.Text.UTF8Encoding($false)))
+    $env:CNMPLAYER_INSTALL_DIR = $filePath
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'must be a real directory' 'file at install path'
+    Assert-Equal 'NOT A DIRECTORY' ([System.IO.File]::ReadAllText($filePath)) 'file preserved'
+
+    $script:Platform = [pscustomobject]@{ IsWindows = $false; Proc = 'AMD64'; Wow = $null; Os = 'X64' }
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root 'never'
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'Unsupported OS' 'non-Windows'
+    Assert-Equal 0 $script:Uris.Count 'no download attempted'
+
+    $script:Platform = [pscustomobject]@{ IsWindows = $true; Proc = 'riscv64'; Wow = $null; Os = 'RiscV64' }
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'Unsupported architecture' 'unknown architecture'
+    Assert-Equal 0 $script:Uris.Count 'no download attempted'
+}
+
+Test-Case 'release tags must be exactly vMAJOR.MINOR.PATCH' {
+    param($root)
+    Init $root
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root 'install'
+    foreach ($tag in '1.2.3', 'v1.2', 'v1.2.3-rc.1', 'v1.2.3+build') {
+        $env:CNMPLAYER_VERSION = $tag
+        Assert-Throws { Invoke-CNMPlayerInstaller } 'Invalid release tag' "tag '$tag'"
+    }
+    Assert-Equal 0 $script:Uris.Count 'no download attempted'
+}
+
+Test-Case 'failure to switch directories restores the previous verified installation' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $install = Join-Path $root 'install'
+    New-Item -ItemType Directory -Path $install | Out-Null
+    $env:CNMPLAYER_INSTALL_DIR = $install + [System.IO.Path]::DirectorySeparatorChar
+    $result = Invoke-CNMPlayerInstaller
+    Assert-Equal $install $result.InstallDir 'normalized directory'
+    $before = Get-Hash $result.BinaryPath
+    Assert-Throws { Move-InstallTree (Join-Path $root 'missing-payload') $install $root $true } 'previous installation was left in place' 'switch failure'
+    Assert-Equal $before (Get-Hash $result.BinaryPath) 'previous executable restored'
+    Assert-Equal 'v9.9.9' (Get-Marker $install).version 'previous marker restored'
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -like '.cnmplayer-backup-*' }).Count 'backup restored'
+    [System.IO.File]::WriteAllText($result.BinaryPath, 'locally modified')
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'modified' 'preserve modified binary'
+    Assert-Equal 'locally modified' ([System.IO.File]::ReadAllText($result.BinaryPath)) 'not overwritten'
+}
+
+Test-Case 'missing release archive leaves no install or staging directory' {
+    param($root)
+    Init $root
+    Add-Release 'v1.8.0' 'amd64' -NoArchive -Hash ('0' * 64) | Out-Null
+    $dir = Join-Path $root 'install'
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    $env:CNMPLAYER_VERSION = 'v1.8.0'
+    Assert-Throws { Invoke-CNMPlayerInstaller } '404' 'missing archive'
+    Assert-True (-not (Test-Path -LiteralPath $dir)) 'no install directory'
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -like '.cnmplayer-stage-*' }).Count 'staging cleaned up'
+}
+
+function Test-NativeArchive {
+    $archive = $env:CNMPLAYER_TEST_ARCHIVE
+    $binary = $env:CNMPLAYER_TEST_BINARY
+    if ([string]::IsNullOrWhiteSpace($archive) -or [string]::IsNullOrWhiteSpace($binary)) {
+        throw 'Set both CNMPLAYER_TEST_ARCHIVE and CNMPLAYER_TEST_BINARY, or neither.'
+    }
+    if (-not [System.IO.Path]::IsPathRooted($archive) -or -not (Test-Path -LiteralPath $archive -PathType Leaf)) {
+        throw "CNMPLAYER_TEST_ARCHIVE must be an existing absolute file: $archive"
+    }
+    if (-not [System.IO.Path]::IsPathRooted($binary) -or -not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+        throw "CNMPLAYER_TEST_BINARY must be an existing absolute file: $binary"
+    }
+    $name = Split-Path -Leaf $archive
+    if ($name -cnotmatch '^CNMPlayer_(v[0-9]+\.[0-9]+\.[0-9]+)_windows_(amd64|aarch64)\.zip$') {
+        throw "CNMPLAYER_TEST_ARCHIVE must be named CNMPlayer_<tag>_windows_<amd64|aarch64>.zip: $name"
+    }
+    $tag = $matches[1]
+    $arch = $matches[2]
+
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) ('cnmplayer-native-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $root | Out-Null
+    $savedVersion = $env:CNMPLAYER_VERSION
+    $savedDir = $env:CNMPLAYER_INSTALL_DIR
+    try {
+        $network = Join-Path $root 'network'
+        New-Item -ItemType Directory -Path $network | Out-Null
+        $latest = Join-Path $network 'latest.json'
+        [System.IO.File]::WriteAllText($latest, ('{"tag_name":"' + $tag + '"}'), (New-Object System.Text.UTF8Encoding($false)))
+        $sums = Join-Path $network 'SHA256SUMS'
+        [System.IO.File]::WriteAllText($sums, ((Get-Hash $archive) + '  ' + $name + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+        $installDir = Join-Path $root 'installed'
+        $script:Native = [pscustomobject]@{
+            Tag = $tag
+            Name = $name
+            Archive = [System.IO.Path]::GetFullPath($archive)
+            Latest = $latest
+            Sums = $sums
+        }
+        $script:Uris = New-Object System.Collections.ArrayList
+        $env:CNMPLAYER_VERSION = $null
+        $env:CNMPLAYER_INSTALL_DIR = $installDir
+
+        $script:NativeMode = $true
+        $result = Invoke-CNMPlayerInstaller
+        $script:NativeMode = $false
+
+        Assert-Equal $tag $result.Version 'tag from archive name'
+        Assert-Equal $arch $result.Architecture 'real OS architecture matches archive name'
+        Assert-Equal (Get-Hash ([System.IO.Path]::GetFullPath($binary))) (Get-Hash (Join-Path $installDir 'cnmplayer.exe')) 'installed binary matches CNMPLAYER_TEST_BINARY'
+        foreach ($notice in 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
+            $noticePath = Join-Path $installDir $notice
+            Assert-True (Test-Path -LiteralPath $noticePath -PathType Leaf) "$notice present"
+            Assert-True ((Get-Item -LiteralPath $noticePath).Length -gt 0) "$notice non-empty"
+        }
+        Assert-Equal $tag (Get-Marker $installDir).version 'marker version'
+        Assert-Equal $arch (Get-Marker $installDir).architecture 'marker architecture'
+        Assert-Contains ($script:Uris -join "`n") ('releases/download/' + $tag + '/' + $name) 'archive URL'
+    }
+    finally {
+        $env:CNMPLAYER_VERSION = $savedVersion
+        $env:CNMPLAYER_INSTALL_DIR = $savedDir
+        $script:NativeMode = $false
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($env:CNMPLAYER_TEST_ARCHIVE) -or -not [string]::IsNullOrWhiteSpace($env:CNMPLAYER_TEST_BINARY)) {
+    Test-Case 'native release archive acceptance' { Test-NativeArchive }
+}
+
+Write-Host ''
+Write-Host ("{0} test(s), {1} failure(s)." -f $script:Tests, $script:Failures)
+if ($script:Failures -gt 0) { exit 1 }
+exit 0
