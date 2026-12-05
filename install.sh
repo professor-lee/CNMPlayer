@@ -1,0 +1,252 @@
+#!/bin/sh
+# CNMPlayer installer: GNU/Linux (glibc) and macOS. No sudo, no profile edits.
+# Usage: curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh | sh
+# Env:   CNMPLAYER_VERSION (vX.Y.Z, default latest), CNMPLAYER_INSTALL_DIR.
+# Each install keeps a private version directory under the bin directory and
+# switches the cnmplayer symlink once, after checksum, archive and notices are
+# verified. Everything runs from main(), so a truncated pipe installs nothing.
+
+set -eu
+REPO=professor-lee/CNMPlayer
+BASE=https://github.com/$REPO/releases
+STAGE='' TMPLINK='' OLD_DIR='' OLD_LINK='' KEEP=0
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+
+cleanup() {
+    if [ -n "${TMPLINK:-}" ]; then
+        rm -f "$TMPLINK" 2>/dev/null || true
+        TMPLINK=
+    fi
+    [ -n "${STAGE:-}" ] || return 0
+    if [ "${KEEP:-0}" = 1 ]; then STAGE=; return 0; fi
+    chmod u+w "$STAGE" 2>/dev/null || true
+    rm -f "$STAGE/cnmplayer" "$STAGE/LICENSE" "$STAGE/THIRD_PARTY_NOTICES.md" \
+        "$STAGE/install-receipt" "$STAGE/SHA256SUMS" 2>/dev/null || true
+    [ -n "${ASSET:-}" ] && rm -f "$STAGE/$ASSET" 2>/dev/null || true
+    rmdir "$STAGE" 2>/dev/null || true
+    STAGE=
+}
+
+fetch() {
+    curl -q -fsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 10 --max-time 300 \
+        --retry 3 --retry-delay 1 --retry-connrefused "$@"
+}
+
+tag_ok() {
+    case "$1" in *[!0-9A-Za-z._-]*) return 1 ;; esac
+    printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
+sha_of() {
+    if [ "$SHA_KIND" = sha256sum ]; then _raw=$(sha256sum < "$1") || return 1
+    else _raw=$(shasum -a 256 < "$1") || return 1; fi
+    printf '%s\n' "$_raw" | awk '{print $1}'
+}
+
+platform() {
+    _os=$(uname -s) || die "cannot determine the operating system"
+    _cpu=$(uname -m) || die "cannot determine the CPU architecture"
+    case "$_os" in
+    Linux|GNU/Linux)
+        _glibc=0
+        if command -v getconf >/dev/null 2>&1; then
+            case "$(getconf GNU_LIBC_VERSION 2>/dev/null || true)" in glibc\ [0-9]*) _glibc=1 ;; esac
+        fi
+        if [ "$_glibc" -eq 0 ] && command -v ldd >/dev/null 2>&1; then
+            _ldd=$(ldd --version 2>&1 || true)
+            case "$_ldd" in *musl*) die "musl libc is not supported; glibc is required" ;; esac
+            case "$_ldd" in *"GNU libc"*|*GLIBC*) _glibc=1 ;; esac
+        fi
+        [ "$_glibc" -eq 1 ] || die "cannot confirm glibc; only GNU/Linux glibc builds are supported"
+        case "$_cpu" in
+            x86_64|amd64|x64) ARCH=amd64 ;;
+            aarch64|arm64|arm64e) ARCH=aarch64 ;;
+            *) die "unsupported Linux CPU architecture: $_cpu" ;;
+        esac
+        OS=linux EXT=tar.xz TMODE=J ;;
+    Darwin|macOS|MacOSX)
+        case "$_cpu" in
+            x86_64|amd64|x64)
+                if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ] \
+                    || [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then
+                    ARCH=aarch64
+                else
+                    ARCH=amd64
+                fi ;;
+            arm64|aarch64|arm64e) ARCH=aarch64 ;;
+            *) die "unsupported macOS CPU architecture: $_cpu" ;;
+        esac
+        OS=macos EXT=tar.gz TMODE=z ;;
+    *) die "unsupported operating system: $_os (only GNU/Linux and macOS)" ;;
+    esac
+}
+
+pick_tag() {
+    if [ -n "${CNMPLAYER_VERSION:-}" ]; then
+        TAG=$CNMPLAYER_VERSION
+        tag_ok "$TAG" || die "invalid CNMPLAYER_VERSION '$TAG': expected a tag such as v0.7.5"
+        return
+    fi
+    _url=$(fetch -I -o /dev/null -w '%{url_effective}' "$BASE/latest") \
+        || die "failed to resolve the latest release"
+    case "$_url" in
+        "$BASE"/tag/*) TAG=${_url#"$BASE"/tag/} ;;
+        *) die "unexpected latest release URL: $_url" ;;
+    esac
+    tag_ok "$TAG" || die "could not resolve a stable latest release from: $_url"
+}
+
+setup() {
+    if [ -n "${CNMPLAYER_INSTALL_DIR:-}" ]; then
+        case "$CNMPLAYER_INSTALL_DIR" in /*) INSTALL_DIR=$CNMPLAYER_INSTALL_DIR ;; *) INSTALL_DIR=$PWD/$CNMPLAYER_INSTALL_DIR ;; esac
+    else
+        [ -n "${HOME:-}" ] || die "HOME is not set; set CNMPLAYER_INSTALL_DIR"
+        INSTALL_DIR=$HOME/.local/bin
+    fi
+    while [ "$INSTALL_DIR" != / ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do INSTALL_DIR=${INSTALL_DIR%/}; done
+    PRIV=$INSTALL_DIR/.cnmplayer
+    LAUNCHER=$INSTALL_DIR/cnmplayer
+    mkdir -p "$INSTALL_DIR" || die "cannot create install directory: $INSTALL_DIR"
+    [ -w "$INSTALL_DIR" ] || die "install directory is not writable: $INSTALL_DIR"
+    if [ -L "$PRIV" ] || { [ -e "$PRIV" ] && [ ! -d "$PRIV" ]; }; then
+        die "refusing to use non-directory private path: $PRIV"
+    fi
+}
+
+owner() {
+    if [ -L "$LAUNCHER" ]; then
+        OLD_LINK=$(readlink "$LAUNCHER") || die "cannot read launcher symlink: $LAUNCHER"
+        case "$OLD_LINK" in .cnmplayer/*/cnmplayer) ;; *) die "refusing to overwrite third-party symlink: $LAUNCHER" ;; esac
+        _name=${OLD_LINK#.cnmplayer/}
+        _name=${_name%/cnmplayer}
+        case "$_name" in version.??????) ;; *) die "refusing to overwrite malformed managed symlink: $LAUNCHER" ;; esac
+        case "$_name" in */*) die "refusing to overwrite malformed managed symlink: $LAUNCHER" ;; esac
+        OLD_DIR=$PRIV/$_name
+        if [ ! -d "$OLD_DIR" ] || [ -L "$OLD_DIR" ] \
+            || [ ! -f "$OLD_DIR/cnmplayer" ] || [ -L "$OLD_DIR/cnmplayer" ]; then
+            die "refusing to overwrite broken managed install: $LAUNCHER"
+        fi
+        _rec=$OLD_DIR/install-receipt
+        [ -f "$_rec" ] && [ ! -L "$_rec" ] || die "refusing to overwrite install without receipt: $LAUNCHER"
+        _want=$(sed -n 's/^binary_sha256=//p' "$_rec" | awk 'NF {print; exit}')
+        [ -n "$_want" ] || die "refusing to overwrite install with invalid receipt: $LAUNCHER"
+        _have=$(sha_of "$OLD_DIR/cnmplayer") || die "cannot hash existing install"
+        [ "$_have" = "$_want" ] || die "refusing to overwrite modified install: $LAUNCHER"
+    elif [ -e "$LAUNCHER" ]; then
+        die "refusing to overwrite $LAUNCHER: not managed by this installer"
+    fi
+}
+
+install_release() {
+    ASSET=CNMPlayer_${TAG}_${OS}_${ARCH}.${EXT}
+    _sum=$STAGE/SHA256SUMS
+    _arc=$STAGE/$ASSET
+    fetch -o "$_sum" "$BASE/download/$TAG/SHA256SUMS" || die "failed to download SHA256SUMS for $TAG"
+    _want=$(awk -v n="$ASSET" '$2 == n || $2 == ("*" n) {print (NF == 2 ? $1 : "invalid")}' "$_sum") || die "cannot parse SHA256SUMS"
+    [ "$(printf '%s\n' "$_want" | awk 'NF {c++} END {print c+0}')" -eq 1 ] \
+        || die "SHA256SUMS must list exactly one $ASSET"
+    printf '%s\n' "$_want" | grep -Eq '^[0-9a-fA-F]{64}$' \
+        || die "SHA256SUMS has an invalid SHA-256 for $ASSET"
+    _want=$(printf '%s\n' "$_want" | tr '[:upper:]' '[:lower:]')
+    fetch -o "$_arc" "$BASE/download/$TAG/$ASSET" || die "failed to download $ASSET"
+    [ -s "$_arc" ] || die "downloaded archive is empty: $ASSET"
+    _got=$(sha_of "$_arc") || die "cannot hash downloaded archive"
+    [ "$_got" = "$_want" ] || die "checksum mismatch for $ASSET"
+    _members=$(tar -t"$TMODE"f "$_arc") || die "cannot list archive"
+    _listing=$(tar -tv"$TMODE"f "$_arc") || die "cannot inspect archive members"
+    if printf '%s\n' "$_listing" | grep -qv '^-'; then die "archive contains a non-regular member"; fi
+    [ "$(printf '%s\n' "$_members" | awk 'NF {c++} END {print c+0}')" -eq 3 ] \
+        || die "unexpected archive contents"
+    for _f in cnmplayer LICENSE THIRD_PARTY_NOTICES.md; do
+        printf '%s\n' "$_members" | grep -Fxq "$_f" || die "archive is missing $_f"
+    done
+    tar -x"$TMODE"f "$_arc" -C "$STAGE" cnmplayer LICENSE THIRD_PARTY_NOTICES.md \
+        || die "cannot extract $ASSET"
+    for _f in cnmplayer LICENSE THIRD_PARTY_NOTICES.md; do
+        [ -f "$STAGE/$_f" ] && [ ! -L "$STAGE/$_f" ] && [ -s "$STAGE/$_f" ] || die "invalid or empty archive member: $_f"
+    done
+    chmod 755 "$STAGE/cnmplayer" || die "cannot make binary executable"
+    _bin=$(sha_of "$STAGE/cnmplayer") || die "cannot hash installed binary"
+    rm -f "$_sum" "$_arc"
+    printf 'tag=%s\nasset=%s\nos=%s\narch=%s\nbinary_sha256=%s\n' \
+        "$TAG" "$ASSET" "$OS" "$ARCH" "$_bin" > "$STAGE/install-receipt" \
+        || die "cannot write install receipt"
+    chmod 644 "$STAGE/LICENSE" "$STAGE/THIRD_PARTY_NOTICES.md" "$STAGE/install-receipt"
+    chmod 555 "$STAGE"
+}
+
+commit() {
+    _target=.cnmplayer/${STAGE##*/}/cnmplayer
+    if [ -n "$OLD_DIR" ]; then
+        [ "$(readlink "$LAUNCHER" 2>/dev/null || true)" = "$OLD_LINK" ] || die "launcher changed while installing"
+        [ -f "$OLD_DIR/cnmplayer" ] && [ ! -L "$OLD_DIR/cnmplayer" ] \
+            || die "managed install changed while installing"
+        TMPLINK=$(mktemp "$PRIV/.link.XXXXXX") || die "cannot stage launcher"
+        rm -f "$TMPLINK"
+        ln -s "$_target" "$TMPLINK" || die "cannot create launcher"
+        KEEP=1
+        mv -f "$TMPLINK" "$LAUNCHER" || { KEEP=0; die "cannot switch launcher"; }
+        TMPLINK=
+    else
+        KEEP=1
+        ln -s "$_target" "$LAUNCHER" || { KEEP=0; die "refusing to replace a file that appeared at $LAUNCHER"; }
+    fi
+    ACTIVE_DIR=$STAGE
+    STAGE=
+    if [ -n "$OLD_DIR" ] && [ "$OLD_DIR" != "$ACTIVE_DIR" ]; then
+        chmod u+w "$OLD_DIR" 2>/dev/null || true
+        rm -f "$OLD_DIR/cnmplayer" "$OLD_DIR/LICENSE" "$OLD_DIR/THIRD_PARTY_NOTICES.md" \
+            "$OLD_DIR/install-receipt" 2>/dev/null || true
+        rmdir "$OLD_DIR" 2>/dev/null || true
+    fi
+}
+
+summary() {
+    say "Installed CNMPlayer $TAG ($OS/$ARCH)"
+    say "  launcher: $LAUNCHER -> .cnmplayer/${ACTIVE_DIR##*/}/cnmplayer"
+    say "  version:  $ACTIVE_DIR"
+    say "  notices:  $ACTIVE_DIR/LICENSE"
+    say "            $ACTIVE_DIR/THIRD_PARTY_NOTICES.md"
+    say "  receipt:  $ACTIVE_DIR/install-receipt"
+    _winner=$(command -v cnmplayer 2>/dev/null || true)
+    if [ -n "$_winner" ] && [ "$_winner" != "$LAUNCHER" ]; then
+        say "Warning: 'cnmplayer' resolves first to $_winner, not the launcher above."
+    elif [ -z "$_winner" ]; then
+        _q=$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")
+        say "PATH hint: add this directory before other entries in PATH, for example:"
+        say "  export PATH='$_q':\"\$PATH\""
+    fi
+    if [ "$OS" = linux ]; then
+        say "Runtime hint: GNU/Linux packages require glibc and the native libraries below."
+        say "Typical packages: alsa-lib, chafa, glib2, openssl, pipewire."
+    fi
+    say "Re-run the same command to reinstall, update, or pin another CNMPLAYER_VERSION."
+    say "Uninstall: remove $LAUNCHER and its version directory above (known files only)."
+}
+
+main() {
+    [ "$#" -eq 0 ] || die "this installer takes no arguments; use CNMPLAYER_VERSION and CNMPLAYER_INSTALL_DIR"
+    trap cleanup EXIT
+    trap 'exit 130' HUP INT TERM
+    for _c in curl tar mktemp readlink uname sed awk grep tr; do
+        command -v "$_c" >/dev/null 2>&1 || die "required command not found: $_c"
+    done
+    if command -v sha256sum >/dev/null 2>&1; then SHA_KIND=sha256sum
+    elif command -v shasum >/dev/null 2>&1; then SHA_KIND=shasum
+    else die "need sha256sum or shasum to verify the release"; fi
+    platform
+    setup
+    owner
+    [ -d "$PRIV" ] || mkdir -m 700 "$PRIV" || die "cannot create private directory: $PRIV"
+    [ -w "$PRIV" ] || die "private directory is not writable: $PRIV"
+    pick_tag
+    STAGE=$(mktemp -d "$PRIV/version.XXXXXX") || die "cannot create version directory in $PRIV"
+    install_release
+    commit
+    summary
+}
+
+main "$@"
