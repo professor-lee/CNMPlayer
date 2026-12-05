@@ -10,8 +10,8 @@ on:
     branches: [develop]
     paths:
       - '.github/workflows/release.yml'
-      - 'install.sh'
-      - 'install.ps1'
+      - 'packaging/install.sh'
+      - 'packaging/install.ps1'
     tags: ['v*']
   workflow_dispatch:
     inputs:
@@ -219,7 +219,7 @@ jobs:
             diff -u <(printf '%s\n' "$executable" LICENSE THIRD_PARTY_NOTICES.md | sort) \
                     <(printf '%s\n' "$members" | sort)
           done
-          cp ../install.sh ../install.ps1 .
+          cp ../packaging/install.sh ../packaging/install.ps1 .
           sha256sum "${archives[@]}" install.sh install.ps1 > SHA256SUMS
 
       - uses: actions/upload-artifact@v7

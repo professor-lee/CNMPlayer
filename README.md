@@ -167,7 +167,7 @@ if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
 
 You can inspect the downloaded script before running it. It installs for the current user without changing `PATH`; follow the path hint it prints. Set `CNMPLAYER_VERSION` to an exact release tag or `CNMPLAYER_INSTALL_DIR` to choose a binary directory. To upgrade, run the installer again. It checks the archive against `SHA256SUMS` from the same tag. If PowerShell policy disallows scripts, use the ZIP below instead.
 
-These release URLs become available with the first tag containing the installers. Older releases (including `v0.7.5`) only provide Linux archives; the [Unix installer](install.sh) can install those as well.
+These release URLs become available with the first tag containing the [Unix](packaging/install.sh) and [Windows](packaging/install.ps1) installers. Older releases (including `v0.7.5`) only provide Linux archives; the Unix installer can install those as well.
 
 ### Arch Linux (AUR)
 

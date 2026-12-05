@@ -167,7 +167,7 @@ if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
 
 可以先阅读下载的脚本再执行。安装只针对当前用户，不改 `PATH`，请按脚本输出的路径提示启动。可用 `CNMPLAYER_VERSION` 指定完整版本标签，用 `CNMPLAYER_INSTALL_DIR` 指定可执行文件目录；升级时重新运行即可。脚本会用同一标签的 `SHA256SUMS` 校验下载包。如果 PowerShell 策略不允许执行脚本，可改用下文的 ZIP。
 
-以上 Release 入口从首个包含安装器的正式标签起可用。旧版本（包括 `v0.7.5`）只有 Linux 包；[Unix 安装脚本](install.sh) 也能安装这些包。
+以上 Release 入口从首个包含 [Unix](packaging/install.sh) 和 [Windows](packaging/install.ps1) 安装器的正式标签起可用。旧版本（包括 `v0.7.5`）只有 Linux 包；Unix 安装器也能安装这些包。
 
 ### Arch Linux（AUR）
 

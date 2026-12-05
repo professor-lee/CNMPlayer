@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 import unittest
 
-INSTALLER = Path(__file__).resolve().parents[2] / 'install.sh'
+INSTALLER = Path(__file__).resolve().parents[2] / 'packaging' / 'install.sh'
 RELEASES = 'https://github.com/professor-lee/CNMPlayer/releases'
 FILES = ('cnmplayer', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
 CURL = '''

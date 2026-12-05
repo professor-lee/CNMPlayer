@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  Tests for ../../install.ps1.
+  Tests for ../../packaging/install.ps1.
 
   Default (no environment): fully offline, isolated fixtures, stubbed platform
   and transport. Run with:
@@ -19,7 +19,7 @@ if (-not ('System.IO.Compression.ZipFile' -as [type])) {
     try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop }
     catch { Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop }
 }
-$installScriptPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../install.ps1'))
+$installScriptPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../packaging/install.ps1'))
 . $installScriptPath
 
 $script:RealPlatformSnapshot = ${function:Get-PlatformSnapshot}
