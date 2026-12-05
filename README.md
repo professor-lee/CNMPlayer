@@ -150,6 +150,25 @@ Entering the mode closes the sidebar and any open overlay. Settings, the search 
 
 ## Installation
 
+### Install with curl
+
+Linux and macOS, from an empty directory:
+
+```sh
+curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh -o cnmplayer-install.sh && sh cnmplayer-install.sh
+```
+
+Windows PowerShell (5.1 or later), from an empty directory; no Git Bash or WSL needed:
+
+```powershell
+curl.exe -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -o cnmplayer-install.ps1
+if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
+```
+
+You can inspect the downloaded script before running it. It installs for the current user without changing `PATH`; follow the path hint it prints. Set `CNMPLAYER_VERSION` to an exact release tag or `CNMPLAYER_INSTALL_DIR` to choose a binary directory. To upgrade, run the installer again. It checks the archive against `SHA256SUMS` from the same tag. If PowerShell policy disallows scripts, use the ZIP below instead.
+
+These release URLs become available with the first tag containing the installers. Older releases (including `v0.7.5`) only provide Linux archives; the [Unix installer](install.sh) can install those as well.
+
 ### Arch Linux (AUR)
 
 | Package | Contents |
@@ -163,9 +182,9 @@ Entering the mode closes the sidebar and any open overlay. Settings, the search 
 paru -S cnmplayer-bin
 ```
 
-### Prebuilt tarballs
+### Manual installation
 
-Every release publishes `CNMPlayer_vX.Y.Z_linux_amd64.tar.xz`, `CNMPlayer_vX.Y.Z_linux_aarch64.tar.xz` and `SHA256SUMS` on the [Releases page](https://github.com/professor-lee/CNMPlayer/releases). Both tarballs are flat archives containing the `cnmplayer` binary, `LICENSE` and `THIRD_PARTY_NOTICES.md` (including the full MIT notices for Cava and the Rust FFT dependencies).
+On the [Releases page](https://github.com/professor-lee/CNMPlayer/releases), choose `CNMPlayer_<tag>_<platform>_<arch>`: `.tar.xz` for GNU/Linux, `.tar.gz` for macOS, `.zip` for Windows. `amd64` means Intel/AMD x86-64; `aarch64` means ARM64 (including Apple silicon). Each archive contains the executable, `LICENSE` and `THIRD_PARTY_NOTICES.md`. Verify the archive against the release's `SHA256SUMS` before extracting. Linux binaries are built on Ubuntu 24.04 for glibc, not Alpine/musl; they need the native runtime libraries below.
 
 ```bash
 # Download SHA256SUMS next to the tarball; verify the downloaded architecture.
@@ -193,9 +212,9 @@ sudo apt install -y build-essential cmake pkg-config \
 
 `libchafa-dev` must be chafa ≥ 1.8.0 (the image renderer probes it through `pkg-config`), and `libclang-dev` plus `libpipewire-0.3-dev` are needed because the PipeWire audio backend generates bindings at build time. `libasound2-dev` is a build-time requirement only: `cpal` compiles its ALSA backend unconditionally on Linux, while playback itself goes through PipeWire.
 
-On Windows, `cargo build --release` needs only the Rust toolchain (the MSVC target and its linker); no third-party C library is built or linked. chafa is not used there (cover art uses ratatui-image's built-in halfblock renderer), TLS goes through SChannel and audio through WASAPI. Windows builds are not produced or tested by CI yet.
+On Windows, `cargo build --release` needs the Rust MSVC toolchain and linker. chafa is not used there (cover art uses halfblocks), TLS uses SChannel and audio uses WASAPI.
 
-On macOS, `cargo build --release` needs only the Rust toolchain and the Xcode Command Line Tools (for the system frameworks); no third-party C library is built or linked. chafa is not used there either for now (halfblock renderer), TLS goes through the Security framework and audio through CoreAudio. CI checks and tests macOS on Apple silicon and Intel, but no macOS release artifacts are published yet.
+On macOS, `cargo build --release` needs Rust and the Xcode Command Line Tools. Cover art uses halfblocks, TLS uses the Security framework and audio uses CoreAudio.
 
 ### Requirements
 
@@ -373,7 +392,7 @@ Fullscreen page:
 ## Notes
 
 - There are no command line flags. The environment variables are `CNMPLAYER_ASSET_DIR` (asset root) and `COLORTERM` / `TERM` (color capability detection); on Windows, color detection also reads `WT_SESSION` (Windows Terminal), `TERM_PROGRAM` and `ConEmuANSI`, and defaults to true color when the console accepts VT sequences.
-- Prebuilt artifacts and AUR packages are produced for Linux `amd64` and `aarch64` only. Media control is MPRIS on Linux, SMTC on Windows (Windows 10 1607 or later) and Now Playing on macOS; other platforms have none. On macOS the program body runs on a worker thread while the main thread runs the Cocoa event loop that Now Playing needs; the app adds no Dock icon and does not take focus from the terminal.
+- AUR packages are for Arch Linux. Media control is MPRIS on Linux, SMTC on Windows (Windows 10 1607 or later) and Now Playing on macOS; other platforms have none. On macOS the program body runs on a worker thread while the main thread runs the Cocoa event loop that Now Playing needs; the app adds no Dock icon and does not take focus from the terminal.
 - API responses and cover downloads have a 30-second deadline covering headers and the complete body; slow audio bodies stay cooperatively cancellable instead of imposing a total song-download deadline.
 - Cover art never falls back to ASCII art: at most a transient halfblock preview is shown while loading, and missing or failed artwork stays blank.
 

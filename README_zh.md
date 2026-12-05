@@ -150,6 +150,25 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 
 ## 安装
 
+### 用 curl 安装
+
+Linux 和 macOS，在空目录中运行：
+
+```sh
+curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh -o cnmplayer-install.sh && sh cnmplayer-install.sh
+```
+
+Windows PowerShell（5.1 或更新版），在空目录中运行；不需要 Git Bash 或 WSL：
+
+```powershell
+curl.exe -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -o cnmplayer-install.ps1
+if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
+```
+
+可以先阅读下载的脚本再执行。安装只针对当前用户，不改 `PATH`，请按脚本输出的路径提示启动。可用 `CNMPLAYER_VERSION` 指定完整版本标签，用 `CNMPLAYER_INSTALL_DIR` 指定可执行文件目录；升级时重新运行即可。脚本会用同一标签的 `SHA256SUMS` 校验下载包。如果 PowerShell 策略不允许执行脚本，可改用下文的 ZIP。
+
+以上 Release 入口从首个包含安装器的正式标签起可用。旧版本（包括 `v0.7.5`）只有 Linux 包；[Unix 安装脚本](install.sh) 也能安装这些包。
+
 ### Arch Linux（AUR）
 
 | 包名 | 内容 |
@@ -163,9 +182,9 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 paru -S cnmplayer-bin
 ```
 
-### 预编译包
+### 手动安装
 
-每个版本都会在 [Releases](https://github.com/professor-lee/CNMPlayer/releases) 发布 `CNMPlayer_vX.Y.Z_linux_amd64.tar.xz`、`CNMPlayer_vX.Y.Z_linux_aarch64.tar.xz` 与 `SHA256SUMS`。两种压缩包都是平铺结构，内含 `cnmplayer` 可执行文件、`LICENSE` 与 `THIRD_PARTY_NOTICES.md`（包括 Cava 和 Rust FFT 依赖的完整 MIT 声明）。
+在 [Releases](https://github.com/professor-lee/CNMPlayer/releases) 选择 `CNMPlayer_<标签>_<平台>_<架构>`：GNU/Linux 为 `.tar.xz`，macOS 为 `.tar.gz`，Windows 为 `.zip`。`amd64` 表示 Intel/AMD x86-64，`aarch64` 表示 ARM64（含 Apple 芯片）。每个压缩包均平铺可执行文件、`LICENSE` 与 `THIRD_PARTY_NOTICES.md`。解压前请用同一版本的 `SHA256SUMS` 校验。Linux 包在 Ubuntu 24.04 上构建，面向 glibc，不支持 Alpine/musl；需要下文列出的系统运行库。
 
 ```bash
 # 把 SHA256SUMS 与下载的压缩包放在同一目录，校验已下载的架构。
@@ -193,9 +212,9 @@ sudo apt install -y build-essential cmake pkg-config \
 
 `libchafa-dev` 要求 chafa ≥ 1.8.0（图像渲染通过 `pkg-config` 探测），`libclang-dev` 与 `libpipewire-0.3-dev` 则是 PipeWire 音频后端在构建期生成绑定所需。`libasound2-dev` 只在构建期需要：`cpal` 在 Linux 上无条件编译其 ALSA 后端，而播放本身走 PipeWire。
 
-Windows 上 `cargo build --release` 只需要 Rust 工具链（MSVC 目标及其链接器），不编译、不链接任何第三方 C 库：不使用 chafa（封面改用 ratatui-image 自带的半块渲染），TLS 走 SChannel，音频走 WASAPI。CI 目前还不构建、不测试 Windows 版本。
+Windows 上 `cargo build --release` 需要 Rust MSVC 工具链与链接器。封面用半块渲染，不使用 chafa；TLS 走 SChannel，音频走 WASAPI。
 
-macOS 上 `cargo build --release` 只需要 Rust 工具链与 Xcode Command Line Tools（提供系统框架），不编译、不链接任何第三方 C 库：暂时同样不使用 chafa（半块渲染），TLS 走 Security 框架，音频走 CoreAudio。CI 会在 Apple 芯片与 Intel 上检查并测试 macOS 版本，但暂不发布 macOS 预编译产物。
+macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封面用半块渲染，TLS 走 Security 框架，音频走 CoreAudio。
 
 ### 运行要求
 
@@ -373,7 +392,7 @@ macOS 上 `cargo build --release` 只需要 Rust 工具链与 Xcode Command Line
 ## 注意事项
 
 - 没有命令行参数。可用的环境变量是 `CNMPLAYER_ASSET_DIR`（资产根目录）与 `COLORTERM` / `TERM`（颜色能力探测）；Windows 上颜色探测还读取 `WT_SESSION`（Windows Terminal）、`TERM_PROGRAM` 与 `ConEmuANSI`，控制台能处理 VT 序列时默认真彩色。
-- 预编译产物与 AUR 包只提供 Linux `amd64` 与 `aarch64`；媒体控制在 Linux 上为 MPRIS、Windows 上为 SMTC（Windows 10 1607 起）、macOS 上为「正在播放」，其他平台没有。macOS 上程序主体运行在子线程，主线程运行「正在播放」所需的 Cocoa 事件循环；程序不会在程序坞显示图标，也不会抢走终端的焦点。
+- AUR 包用于 Arch Linux；媒体控制在 Linux 上为 MPRIS、Windows 上为 SMTC（Windows 10 1607 起）、macOS 上为「正在播放」，其他平台没有。macOS 上程序主体运行在子线程，主线程运行「正在播放」所需的 Cocoa 事件循环；程序不会在程序坞显示图标，也不会抢走终端的焦点。
 - API 回包与封面下载从响应头到完整 body 共用 30 秒 deadline；音频 body 不设整首下载总时限，仍可协作式取消。
 - 封面不会回退到 ASCII 字符画：加载阶段最多显示临时 halfblock 预览，无封面或失败时保持空白。
 

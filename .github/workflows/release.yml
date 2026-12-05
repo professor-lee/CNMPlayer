@@ -19,7 +19,7 @@ on:
         description: 'Tag to build, e.g. v0.6.0'
         required: true
       sync_aur:
-        description: 'Also sync AUR (release must already exist; NOT a dry run)'
+        description: 'Only resync AUR after tests (release must already exist; NOT a dry run)'
         type: boolean
         default: false
 
@@ -130,12 +130,29 @@ jobs:
 
       - name: Package Unix release
         if: runner.os != 'Windows'
+        env:
+          COPYFILE_DISABLE: '1'
         run: tar -acf "$ARCHIVE" -C "target/$TARGET/release" cnmplayer -C "$GITHUB_WORKSPACE" LICENSE THIRD_PARTY_NOTICES.md
 
       - name: Package Windows release
         if: runner.os == 'Windows'
         shell: pwsh
         run: Compress-Archive -LiteralPath "target/$env:TARGET/release/cnmplayer.exe", LICENSE, THIRD_PARTY_NOTICES.md -DestinationPath $env:ARCHIVE
+
+      - name: Install and verify packaged Unix executable
+        if: runner.os != 'Windows'
+        run: |
+          export CNMPLAYER_TEST_ARCHIVE="$GITHUB_WORKSPACE/$ARCHIVE"
+          export CNMPLAYER_TEST_BINARY="$GITHUB_WORKSPACE/target/$TARGET/release/cnmplayer"
+          python3 .github/scripts/test_install_unix.py
+
+      - name: Install and verify packaged Windows executable
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:CNMPLAYER_TEST_ARCHIVE = Join-Path $env:GITHUB_WORKSPACE $env:ARCHIVE
+          $env:CNMPLAYER_TEST_BINARY = Join-Path $env:GITHUB_WORKSPACE "target/$env:TARGET/release/cnmplayer.exe"
+          ./.github/scripts/test_install_windows.ps1
 
       - uses: actions/upload-artifact@v7
         with:
@@ -188,7 +205,12 @@ jobs:
           TAG: ${{ needs.guard.outputs.tag }}
         working-directory: dist
         run: |
-          for archive in CNMPlayer_*; do
+          archives=("CNMPlayer_${TAG}_linux_"{amd64,aarch64}.tar.xz
+                    "CNMPlayer_${TAG}_macos_"{amd64,aarch64}.tar.gz
+                    "CNMPlayer_${TAG}_windows_"{amd64,aarch64}.zip)
+          received=(*)
+          [[ ${#received[@]} == ${#archives[@]} ]] || { echo 'Incomplete or unexpected release artifact set' >&2; exit 1; }
+          for archive in "${archives[@]}"; do
             case "$archive" in
               *.zip) executable=cnmplayer.exe; members=$(unzip -Z1 "$archive") ;;
               *.tar.xz|*.tar.gz) executable=cnmplayer; members=$(tar -tf "$archive") ;;
@@ -197,9 +219,8 @@ jobs:
             diff -u <(printf '%s\n' "$executable" LICENSE THIRD_PARTY_NOTICES.md | sort) \
                     <(printf '%s\n' "$members" | sort)
           done
-          sha256sum "CNMPlayer_${TAG}_linux_"{amd64,aarch64}.tar.xz \
-                    "CNMPlayer_${TAG}_macos_"{amd64,aarch64}.tar.gz \
-                    "CNMPlayer_${TAG}_windows_"{amd64,aarch64}.zip > SHA256SUMS
+          cp ../install.sh ../install.ps1 .
+          sha256sum "${archives[@]}" install.sh install.ps1 > SHA256SUMS
 
       - uses: actions/upload-artifact@v7
         if: needs.build.result == 'success'

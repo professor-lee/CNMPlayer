@@ -121,7 +121,7 @@ Formatting is `rustfmt`; the repository pins its own configuration in the root
 Linting is `cargo clippy --all-targets` — a quick local check. The gates below
 run it with `-D warnings`.
 
-CI (`.github/workflows/ci.yml`) runs on pull requests targeting `main` / `develop` and on pushes to `develop`. Every job runs on `ubuntu-24.04`; `build-and-test` and `quality` install the system dependencies listed above:
+CI (`.github/workflows/ci.yml`) runs on pull requests targeting `main` / `develop` and on pushes to `develop`:
 
 - `build-and-test` runs `cargo check` and `cargo test`
   (`--workspace --locked --all-targets`) on stable, with default features and
@@ -129,6 +129,7 @@ CI (`.github/workflows/ci.yml`) runs on pull requests targeting `main` / `develo
 - `quality` runs on stable with the `rustfmt` and `clippy` components:
   `cargo fmt --all -- --check`, then two clippy runs with `-D warnings` — with
   `--all-features` and with `--no-default-features`.
+- macOS runs clippy and tests on Apple silicon and Intel. Windows builds the native MSVC executable on x64 and ARM64. All three systems run offline installer tests.
 - `aur-packaging` exercises the AUR recipes with isolated local Git remotes (see
   *AUR packaging* below).
 
@@ -150,10 +151,7 @@ cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
 A bare `cargo clippy` is not the gate: the `quality` job adds `-D warnings` and covers both feature sets, so passing it locally does not mean that job will pass.
 
-Version bumps and packaging are not part of a normal pull request: releases are
-triggered by a `v*` tag, the tag must equal the version in `Cargo.toml`, and
-`release.yml` runs the test gates before publishing amd64/aarch64 tarballs,
-their `SHA256SUMS`, and the AUR packages.
+Release version bumps are separate from normal pull requests. Changes to the release workflow or installers on `develop` rehearse the build without publishing. A `v*` tag matching `Cargo.toml` publishes Linux (`.tar.xz`), macOS (`.tar.gz`, ad-hoc signed) and Windows (`.zip`) archives for amd64/aarch64, the two installers, and `SHA256SUMS`. The gate checks all six archives and their flat contents before publication. AUR sync and backmerge follow the tag release; manual `sync_aur` reuses an existing release instead of rebuilding its binaries. To rehearse an older tag, run the workflow from that tag.
 
 ### Release backmerge
 

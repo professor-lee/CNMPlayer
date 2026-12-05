@@ -33,6 +33,9 @@ jobs:
             feature_args: --no-default-features
     steps:
       - uses: actions/checkout@v7
+      - name: Test Unix installer
+        if: matrix.feature_name == 'default'
+        run: python3 .github/scripts/test_install_unix.py
 
       - name: Install system dependencies
         run: |
@@ -108,6 +111,8 @@ jobs:
             arch: x86_64
     steps:
       - uses: actions/checkout@v7
+      - name: Test Unix installer
+        run: python3 .github/scripts/test_install_unix.py
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -168,6 +173,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - name: Test native Windows installer
+        shell: powershell
+        run: ./.github/scripts/test_install_windows.ps1
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -175,6 +183,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - run: cargo build --locked --target ${{ matrix.target }}
+      - run: 'cargo test --locked --target ${{ matrix.target }} --bin cnmplayer -- win::'
 
   aur-packaging:
     name: AUR packaging integration

@@ -103,10 +103,11 @@ Cargo feature：`default = ["easter-egg"]` —— About 弹窗里的形象彩蛋
 
 Clippy：`cargo clippy --all-targets` 只是本地快速检查，下面的门禁会带上 `-D warnings`。
 
-CI（`.github/workflows/ci.yml`）在面向 `main` / `develop` 的 PR 以及推送到 `develop` 时触发。所有 job 都跑在 `ubuntu-24.04` 上；`build-and-test` 与 `quality` 安装上面列出的系统依赖：
+CI（`.github/workflows/ci.yml`）在面向 `main` / `develop` 的 PR 以及推送到 `develop` 时触发：
 
 - `build-and-test`：在 stable 上以默认特性与 `--no-default-features` 两组运行 `cargo check` 与 `cargo test`（`--workspace --locked --all-targets`）。
 - `quality`：在 stable 上并装好 `rustfmt`、`clippy` 组件后运行 `cargo fmt --all -- --check`，随后是两次带 `-D warnings` 的 clippy —— `--all-features` 与 `--no-default-features`。
+- macOS 在 Apple 芯片与 Intel 上运行 clippy 和测试；Windows 在 x64 与 ARM64 上编译原生 MSVC 可执行文件。三个系统都运行离线安装测试。
 - `aur-packaging`：用隔离的本地 Git 远端检查 AUR 配方（见下文「AUR 打包维护」）。
 
 对应的本地命令（按 job 分组）：
@@ -126,7 +127,7 @@ cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
 随手一条 `cargo clippy` 不等同于门禁：`quality` 额外要求 `-D warnings` 并覆盖两种特性组合，因此本地单独跑通并不代表该 job 会通过。
 
-版本号与打包不属于普通 PR 的范围：发布由 `v*` tag 触发，tag 必须与 `Cargo.toml` 里的版本号一致；`release.yml` 会在发布前执行测试门禁，再发布 amd64/aarch64 压缩包、`SHA256SUMS` 与 AUR 包。
+版本号调整不属于普通 PR。`develop` 上的发版工作流或安装器改动只演练构建，不发布。与 `Cargo.toml` 版本一致的 `v*` tag 会发布 Linux（`.tar.xz`）、macOS（`.tar.gz`，ad-hoc 签名）、Windows（`.zip`）各自的 amd64/aarch64 包、两个安装器与 `SHA256SUMS`。发布前核对全部六个压缩包及其平铺内容。AUR 同步与回合并跟随正式发版；手动 `sync_aur` 复用已有 Release，不重新编译二进制。演练旧标签请从该标签运行相应版本的工作流。
 
 ### 发版后回合并
 
