@@ -72,7 +72,7 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 - 歌单页——专辑也复用它，没有独立的专辑页；头部（封面、标题、作者、简介、曲目数）加虚拟化曲目列表，歌曲每次获取 100 首。歌单与播放列表共用绑定来源的游标，任一侧续页都会同步追加到另一侧
 - 作者页：头像、名称、热门歌曲 / 专辑 / EP / 单曲数量，以及各分类的磁贴网格
 - 搜索页：关键词同时搜作者、歌单与单曲，末尾追加后缀可限定类型（见 [搜索语法](#搜索语法)）
-- 私人漫游：每日刷新时把上次播放的歌曲保留在首位；播放到列表末尾会续拉新歌（连拉三次并去重）追加到队尾；磁贴封面跟随当前播放的漫游歌曲
+- 私人漫游：每天（UTC 日期）首次启动时刷新，把上次播放的歌曲保留在首位；若恢复的播放队列来自私人漫游则当次跳过刷新，等下次非漫游启动补刷；播放到列表末尾会续拉新歌（连拉三次并去重）追加到队尾；磁贴封面跟随当前播放的漫游歌曲。在私人漫游页按 `M` 轮换推荐模式（默认 → 熟悉 → 探索，标题显示为 `私人漫游 · 默认`），每次切换都重新拉取整个列表；正在播放漫游时当前歌曲保留在首位，队列其后换成新模式的歌曲。模式随私人漫游数据保存
 - 键盘导航：`Enter` 打开或播放，`Esc` / `Left` 返回，`Tab` / `Down` 与 `Shift+Tab` / `Up` 移动，`PageUp` / `PageDown` 翻页
 - 鼠标：滚轮滚动，单击聚焦，双击打开；折叠播放栏的上一首 / 播放暂停 / 下一首、收藏与循环模式按钮，以及进度条可点击
 
@@ -102,7 +102,7 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 - 收藏 / 取消收藏：全屏页与折叠播放栏都可操作
 - 循环模式：顺序 → 随机 → 列表循环 → 单曲循环；随机模式每轮把队列中每首歌各播一次，“上一首”沿实际播放历史回退
 - 歌单播放进入已加载列表最后三首时预取下一页；到达尚未完成的分页边界时会等待续页，不会提前结束或回卷。随机模式先播完已加载并洗好的曲目（剩三首时预取下一页），新加载的一页单独洗牌后接在其后播放
-- Linux 媒体控制（MPRIS，总线后缀 `cnmplayer`），包含元数据与封面
+- 系统媒体控制，包含元数据与封面：Linux 上为 MPRIS（总线后缀 `cnmplayer`），Windows 上为系统媒体传输控件（SMTC），macOS 上为「正在播放」（控制中心、媒体键、耳机按键）
 
 ### 下载
 
@@ -143,12 +143,31 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 
 - 主题：从 `themes/*.toml` 动态加载——内置 20 款，默认 `frappe`；自己丢一个 toml 进去即可加入循环。校验不过的文件会被跳过，选中的主题损坏时回退默认主题
 - 界面语言：`zh` / `en`
-- 25 个可重绑快捷键，带冲突检测；`Ctrl+Alt+R` 恢复默认
+- 26 个可重绑快捷键，带冲突检测；`Ctrl+Alt+R` 恢复默认
 - 透明背景、封面边框、提示行开关
 - 启动：先出加载页（ASCII 标题 + 进度条），登录恢复、推荐加载等网络步骤在后台按步推进；登录态不可用时进入登录页
 - about 弹窗含盲文形象画，里面还藏了一个彩蛋（`easter-egg` cargo feature，默认编入，可用 `--no-default-features` 剔除）
 
 ## 安装
+
+### 用 curl 安装
+
+Linux 和 macOS，在空目录中运行：
+
+```sh
+curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh -o cnmplayer-install.sh && sh cnmplayer-install.sh
+```
+
+Windows PowerShell（5.1 或更新版），在空目录中运行；不需要 Git Bash 或 WSL：
+
+```powershell
+curl.exe -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -o cnmplayer-install.ps1
+if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
+```
+
+可以先阅读下载的脚本再执行。安装只针对当前用户，不改 `PATH`，请按脚本输出的路径提示启动。可用 `CNMPLAYER_VERSION` 指定完整版本标签，用 `CNMPLAYER_INSTALL_DIR` 指定可执行文件目录；升级时重新运行即可。脚本会用同一标签的 `SHA256SUMS` 校验下载包。如果 PowerShell 策略不允许执行脚本，可改用下文的 ZIP。
+
+以上 Release 入口从首个包含 [Unix](packaging/install.sh) 和 [Windows](packaging/install.ps1) 安装器的正式标签起可用。旧版本（包括 `v0.7.5`）只有 Linux 包；Unix 安装器也能安装这些包。
 
 ### Arch Linux（AUR）
 
@@ -163,9 +182,9 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 paru -S cnmplayer-bin
 ```
 
-### 预编译包
+### 手动安装
 
-每个版本都会在 [Releases](https://github.com/professor-lee/CNMPlayer/releases) 发布 `CNMPlayer_vX.Y.Z_linux_amd64.tar.xz`、`CNMPlayer_vX.Y.Z_linux_aarch64.tar.xz` 与 `SHA256SUMS`。两种压缩包都是平铺结构，内含 `cnmplayer` 可执行文件、`LICENSE` 与 `THIRD_PARTY_NOTICES.md`（包括 Cava 和 Rust FFT 依赖的完整 MIT 声明）。
+在 [Releases](https://github.com/professor-lee/CNMPlayer/releases) 选择 `CNMPlayer_<标签>_<平台>_<架构>`：GNU/Linux 为 `.tar.xz`，macOS 为 `.tar.gz`，Windows 为 `.zip`。`amd64` 表示 Intel/AMD x86-64，`aarch64` 表示 ARM64（含 Apple 芯片）。每个压缩包均平铺可执行文件、`LICENSE` 与 `THIRD_PARTY_NOTICES.md`。解压前请用同一版本的 `SHA256SUMS` 校验。Linux 包在 Ubuntu 24.04 上构建，面向 glibc，不支持 Alpine/musl；需要下文列出的系统运行库。
 
 ```bash
 # 把 SHA256SUMS 与下载的压缩包放在同一目录，校验已下载的架构。
@@ -193,14 +212,20 @@ sudo apt install -y build-essential cmake pkg-config \
 
 `libchafa-dev` 要求 chafa ≥ 1.8.0（图像渲染通过 `pkg-config` 探测），`libclang-dev` 与 `libpipewire-0.3-dev` 则是 PipeWire 音频后端在构建期生成绑定所需。`libasound2-dev` 只在构建期需要：`cpal` 在 Linux 上无条件编译其 ALSA 后端，而播放本身走 PipeWire。
 
+Windows 上 `cargo build --release` 需要 Rust MSVC 工具链与链接器。封面用半块渲染，不使用 chafa；TLS 走 SChannel，音频走 WASAPI。
+
+macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封面用半块渲染，TLS 走 Security 框架，音频走 CoreAudio。
+
 ### 运行要求
 
-- Linux 上的 PipeWire 音频（ALSA 后端已弃用），以及运行时的 chafa 共享库
+- Linux 上的 PipeWire 音频（ALSA 后端已弃用），以及运行时的 chafa 共享库；macOS 不需要额外的运行时库
 - 播放与导航图标要求 Nerd Font；程序不根据 `TERM` 猜测字形是否可用
+
+系统默认输出设备切换或消失时（例如拔掉耳机），播放会暂停并保留进度，不会自动继续；按播放即在当前输出设备上继续。macOS 上如果已经没有任何输出设备，系统会停掉音频流；设备回来后按播放会换一条新的音频流，从原位置继续（仍没有设备时保持暂停，并提示没有可用的音频输出设备）。只有输出流真正失效才会停止播放，并作为报错记录（见下文）。
 
 ## 首次运行与资源目录
 
-首次运行时，程序会在系统配置目录下创建资产目录；Linux 上通常是 `~/.config/cnmplayer`。
+首次运行时，程序会在系统配置目录下创建资产目录；Linux 上通常是 `~/.config/cnmplayer`，macOS 上是 `~/Library/Application Support/cnmplayer`。
 如果设置了 `CNMPLAYER_ASSET_DIR`，则会改用该目录作为资产根目录。
 
 该目录下会有（随使用逐步生成）：
@@ -210,14 +235,14 @@ sudo apt install -y build-essential cmake pkg-config \
 - `auth/session.toml`：持久化登录 cookie（服务端刷新的 cookie 会写回）
 - `auth/device.toml`：持久化设备 ID，登出后保留，客户端始终使用同一设备身份
 - `playback/session.toml`：播放记忆的队列（`playback_memory` 开启时写入）
-- `private_roam/session.toml`：私人漫游列表、最后播放位置与缓存封面
+- `private_roam/session.toml`：私人漫游列表、最后播放位置、推荐模式与缓存封面
 
-缓存目录默认使用系统缓存目录（Linux 上是 `~/.cache/cnmplayer`），可用 `cache.path` 指定。其中包含：
+缓存目录默认使用系统缓存目录（Linux 上是 `~/.cache/cnmplayer`，macOS 上是 `~/Library/Caches/cnmplayer`），可用 `cache.path` 指定。其中包含：
 
 - `audio/<song_id>__<quality>.audio`：已完成的下载；下载中的文件是 `.part`，失败或取消时会被删除（进程被强杀时可能残留）
 - `cover/`：当前播放歌曲的封面图缓存
-- `mpris_art/`：为 MPRIS 播放器导出的封面文件
-- `Player.log` 与 `Player.stderr.log`：程序日志与原生音频后端的 stderr（都限制在 4 MB）
+- `mpris_art/`：为 MPRIS 播放器导出的封面文件（仅 Linux）
+- `Player.log` 与 `Player.stderr.log`：程序日志与原生音频后端的 stderr（都限制在 4 MB）。应用内不显示状态与报错文字：状态只写入 `Player.log`，报错同时在 CNMPlayer 退出后输出到终端（包括致命错误与 panic）
 
 ## 配置
 
@@ -243,7 +268,7 @@ sudo apt install -y build-essential cmake pkg-config \
 | `small_window_display` | `true` | 终端过小时启用紧凑布局 |
 | `home_more_recommend` | `false` | 首页在三块固定磁贴之外展开更多推荐 |
 | `scrobble` | `false` | 通用设置 → 听歌上报：切歌、播放停止与退出时，把 20 秒以上的实际收听时长（暂停不计）上报网易云“听歌排行”；可能存在风控风险 |
-| `mpris_name` | `""` | 通用设置 → MPRIS服务名称：支持纯文本及 `@play`（当前曲名，暂停保留）；留空或无当前曲名时使用 `CNMPlayer` |
+| `mpris_name` | `""` | 通用设置 → MPRIS服务名称（仅 Linux）：支持纯文本及 `@play`（当前曲名，暂停保留）；留空或无当前曲名时使用 `CNMPlayer`。Windows 与 macOS 上没有这一行：SMTC 的来源名取自应用注册信息，控制中心显示的应用名由系统按进程决定，都不读取这一项 |
 | `default_opening_title` | `""` | 替换登录页与加载页的 ASCII 标题，支持 `\n` |
 | `audio_quality` | `exhigh` | `standard`、`higher`、`exhigh`、`lossless`、`hires`、`jyeffect`、`sky`、`dolby`、`jymaster`；非 VIP 账号会被限制到 `exhigh` |
 | `download_audio_quality` | `exhigh` | 下载音质：与 `audio_quality` 同一套可选值，同样按 VIP 权限放开 |
@@ -260,7 +285,7 @@ sudo apt install -y build-essential cmake pkg-config \
 | `cache.max_size_mb` | `500` | LRU 阶段的容量上限 |
 | `cache.max_age_days` | `7` | 按时间清理阶段的有效期 |
 | `cache.clean_on_startup` | `true` | 启动时执行清理 |
-| `keybind_*` | 见下文 | 25 个可重绑快捷键 |
+| `keybind_*` | 见下文 | 26 个可重绑快捷键 |
 
 清理按「先按时间、再按容量 LRU」两遍执行，且只统计目录下直属的文件。
 
@@ -269,7 +294,21 @@ sudo apt install -y build-essential cmake pkg-config \
 ### 可重绑
 
 绑定写法：可选 `Ctrl` / `Alt` / `Shift`，然后是键名（`Esc`、`Enter`、`Space`、`Tab`、`BackTab`、方向键、`Home`、`End`、`PageUp`/`PgUp`、`PageDown`/`PgDn`、`Insert`、`Delete`、`Backspace`、`Plus`、`F1`–`F12`）或单个字符。
-与其它槽位冲突的绑定会被拒绝，在按键绑定弹窗内按 `Ctrl+Alt+R` 可恢复全部默认值。
+与其它槽位冲突的绑定会被拒绝，在按键绑定弹窗内按 `Ctrl+Alt+R`（macOS 上为 `Ctrl+R`）可恢复全部默认值。
+
+下表的默认值适用于 Linux 与 Windows。macOS 终端默认用 Option 输入特殊字符（需手动打开「将 Option 键用作 Meta 键」或同类设置才会发出 Alt 组合键），所以 macOS 版把用到 Option 的槽位换成了另一套默认值：
+
+| 配置项 | macOS 默认值 |
+| --- | --- |
+| `keybind_prev` / `keybind_next` | `Shift+Left` / `Shift+Right` |
+| `keybind_toggle_play_pause` | `Ctrl+P` |
+| `keybind_toggle_mode` | `Ctrl+O` |
+| `keybind_fullscreen_eq_reset` | `Ctrl+E` |
+| `keybind_toggle_like_collapsed` | `Ctrl+L` |
+| `keybind_small_window_toggle` | `Ctrl+X` |
+| `keybind_download` | `Ctrl+D` |
+
+这些默认值只用于新生成的配置、配置里缺失的键与「恢复默认快捷键」；配置文件里已有的键位保持不变。
 
 | 配置项 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -298,9 +337,10 @@ sudo apt install -y build-essential cmake pkg-config \
 | `keybind_toggle_subscribe` | `L` | 歌手页收藏 / 取消收藏歌手，歌单页收藏 / 取消收藏歌单、专辑、EP、Single（仅主程序；标题右侧的爱心同效） |
 | `keybind_fullscreen_open_artist` | `Ctrl+A` | 进入当前歌曲的歌手页（仅全屏页）。多位歌手时每按一次高亮下一位，停按 0.8 秒进入高亮的歌手，按其他键取消 |
 | `keybind_fullscreen_open_album` | `Ctrl+S` | 进入当前歌曲的专辑页（仅全屏页） |
+| `keybind_private_roam_mode` | `M` | 轮换私人漫游推荐模式（默认 → 熟悉 → 探索）并重新拉取列表（仅私人漫游页） |
 
-仅全屏页生效的槽位在主程序里是空操作：那些按键会继续按页面导航处理。
-冲突检测只比较作用于同一侧的槽位，所以仅主程序与仅全屏页的槽位可以同键（`L`、`Ctrl+S`）。
+仅全屏页生效的槽位在主程序里是空操作：那些按键会继续按页面导航处理；`keybind_private_roam_mode` 在私人漫游页以外同样放行。
+冲突检测只比较作用于同一侧的槽位，所以仅主程序与仅全屏页的槽位可以同键（`L`、`Ctrl+S`、`M`）。
 关闭弹窗的键跟随对应槽位：设置弹窗由 `keybind_settings` 关闭、搜索框由 `keybind_search_box` 关闭，重绑后旧键随之失效。
 
 ### 固定快捷键
@@ -308,8 +348,8 @@ sudo apt install -y build-essential cmake pkg-config \
 - `Esc`：关闭当前浮层，或从当前页面返回
 - `Ctrl+C`：任意状态下退出
 - `Ctrl+K`：打开按键绑定列表；列表内再次按下时，两端均直接关闭整窗，不回到设置根页。`Esc` 仍保留返回上级的行为。主程序列表按功能分组（常规、播放控制、收藏与下载、跳转、均衡器、窗口、固定键）列出全部按键，只在一侧生效的条目标注「（主程序）」/「（全屏）」，聚焦切换会跳过分组标题；全屏页列表只显示全屏页可用的按键。
-- `Ctrl+Up` / `Ctrl+Down`：侧边栏展开时切换歌单分区（用户创建 / 用户收藏）
-- `Ctrl+Alt+R`：恢复默认快捷键（在按键绑定弹窗内）
+- `Ctrl+Up` / `Ctrl+Down`（macOS 上为 `Left` / `Right`）：侧边栏展开时切换歌单分区（用户创建 / 用户收藏）
+- `Ctrl+Alt+R`（macOS 上为 `Ctrl+R`）：恢复默认快捷键（在按键绑定弹窗内）
 - `F1` / `F2` / `F3`：登录方式（二维码 / 账号 / 手机号）
 
 ### 各页面
@@ -330,6 +370,7 @@ sudo apt install -y build-essential cmake pkg-config \
 - `Enter` 打开或播放当前项，`Esc` 或 `Left` 返回
 - `Tab` / `Down` 下一项，`Shift+Tab` / `Up` 上一项
 - `PageUp` / `PageDown` 整页移动（搜索页与歌单页）
+- 私人漫游页 `M` 轮换推荐模式
 
 设置弹窗：
 
@@ -350,8 +391,8 @@ sudo apt install -y build-essential cmake pkg-config \
 
 ## 注意事项
 
-- 没有命令行参数。可用的环境变量是 `CNMPLAYER_ASSET_DIR`（资产根目录）与 `COLORTERM` / `TERM`（颜色能力探测）。
-- 预编译产物与 AUR 包只提供 Linux `amd64` 与 `aarch64`；MPRIS 同样仅 Linux 可用。
+- 没有命令行参数。可用的环境变量是 `CNMPLAYER_ASSET_DIR`（资产根目录）与 `COLORTERM` / `TERM`（颜色能力探测）；Windows 上颜色探测还读取 `WT_SESSION`（Windows Terminal）、`TERM_PROGRAM` 与 `ConEmuANSI`，控制台能处理 VT 序列时默认真彩色。
+- AUR 包用于 Arch Linux；媒体控制在 Linux 上为 MPRIS、Windows 上为 SMTC（Windows 10 1607 起）、macOS 上为「正在播放」，其他平台没有。macOS 上程序主体运行在子线程，主线程运行「正在播放」所需的 Cocoa 事件循环；程序不会在程序坞显示图标，也不会抢走终端的焦点。
 - API 回包与封面下载从响应头到完整 body 共用 30 秒 deadline；音频 body 不设整首下载总时限，仍可协作式取消。
 - 封面不会回退到 ASCII 字符画：加载阶段最多显示临时 halfblock 预览，无封面或失败时保持空白。
 
@@ -361,11 +402,11 @@ sudo apt install -y build-essential cmake pkg-config \
 - TUI：ratatui + crossterm
 - 异步与网络：compio + cyper
 - 网易云 API：[CRIA](https://github.com/alpaca-herd/cria)（crate `cria-api`，导入名 `cria`），由本仓库拆分而来，见「相关项目」
-- 播放：rodio + symphonia（mp3 / flac），后端为 PipeWire
+- 播放：rodio + symphonia（mp3 / flac），后端为 PipeWire（Windows 上为 WASAPI，macOS 上为 CoreAudio）
 - 元数据、封面与下载标签：image + qrcode + lofty
-- 图像渲染：ratatui-image + chafa
+- 图像渲染：ratatui-image + chafa（Windows 与 macOS 上为自带半块渲染）
 - 可视化：内部 Cava Rust 频谱移植（realfft），由共享播放 PCM 抽头驱动
-- Linux 媒体控制：mpris-server
+- 系统媒体控制：Linux 上为 mpris-server，Windows 上经 `windows` crate 接入 SMTC，macOS 上经 `objc2-media-player` 接入 MPNowPlayingInfoCenter / MPRemoteCommandCenter
 - 全屏播放：内置 `src/tmplayer/` UI，使用主程序播放链路与共享配置
 
 ## 开发
@@ -378,8 +419,12 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-CI（`ci.yml`）会在 stable 上执行默认特性和 `--no-default-features` 的 check/test，并执行 fmt、clippy 门禁；API 客户端由 CRIA 仓库自身的 CI 检查。
+CI（`ci.yml`）会在 stable 上执行默认特性和 `--no-default-features` 的 check/test，并执行 fmt、clippy 门禁，另在 macOS（Apple 芯片与 Intel）上执行 clippy 与测试；API 客户端由 CRIA 仓库自身的 CI 检查。
 发版（`release.yml`）会在发布前执行测试门禁，随 `x86_64` 与 `aarch64` 压缩包发布 `SHA256SUMS`，并维护 AUR 包。
+
+Windows 专用代码放在 `windows/`，以 `#[cfg(windows)]` + `#[path]` 挂载，Linux 构建不会编译它。在 Linux 上可先 `rustup target add x86_64-pc-windows-gnu`，再用 `cargo clippy --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings` 检查。
+
+macOS 专用代码同样放在 `macos/`（`#[cfg(target_os = "macos")]` + `#[path]` 挂载）。在 Linux 上可先 `rustup target add aarch64-apple-darwin`，再用 `cargo clippy --target aarch64-apple-darwin --all-targets --all-features -- -D warnings` 做类型检查；链接与运行需要 Mac（或 macOS CI）。
 
 ## 相关项目
 

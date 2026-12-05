@@ -51,7 +51,7 @@ macro_rules! slot {
     };
 }
 
-pub(crate) const SLOTS: [KeySlot; 25] = [
+pub(crate) const SLOTS: [KeySlot; 26] = [
     slot!(keybind_search_box, Host, "搜索框", "Search Box"),
     slot!(keybind_fullscreen, Both, "全屏播放页", "Fullscreen"),
     slot!(keybind_settings, Both, "设置弹窗", "Settings"),
@@ -132,13 +132,27 @@ pub(crate) const SLOTS: [KeySlot; 25] = [
         "进入专辑页",
         "Open Album"
     ),
+    slot!(
+        keybind_private_roam_mode,
+        Host,
+        "私人漫游模式切换",
+        "Private Roam Mode"
+    ),
 ];
 
 pub(crate) const KEY_FORCE_QUIT: &str = "Ctrl+C";
 pub(crate) const KEY_TOGGLE_KEYBINDS: &str = "Ctrl+K";
+#[cfg(not(target_os = "macos"))]
 pub(crate) const KEY_RESET_KEYBINDS: &str = "Ctrl+Alt+R";
+#[cfg(not(target_os = "macos"))]
 pub(crate) const KEY_SIDEBAR_SECTION_PREV: &str = "Ctrl+Up";
+#[cfg(not(target_os = "macos"))]
 pub(crate) const KEY_SIDEBAR_SECTION_NEXT: &str = "Ctrl+Down";
+// macOS 上 Option 组合与 Ctrl+↑/↓ 都到不了终端程序，换用另一组固定键。
+#[cfg(target_os = "macos")]
+pub(crate) use crate::mac::keybinds::{
+    KEY_RESET_KEYBINDS, KEY_SIDEBAR_SECTION_NEXT, KEY_SIDEBAR_SECTION_PREV,
+};
 pub(crate) const KEY_LOGIN_QR: &str = "F1";
 pub(crate) const KEY_LOGIN_ACCOUNT: &str = "F2";
 pub(crate) const KEY_LOGIN_PHONE: &str = "F3";
@@ -277,6 +291,7 @@ const LAYOUT: &[(KeyGroup, &[KeyRow])] = &[
             KeyRow::Slot(8),
             KeyRow::Slot(9),
             KeyRow::Slot(17),
+            KeyRow::Slot(25),
             KeyRow::Slot(10),
             KeyRow::Slot(11),
             KeyRow::Slot(12),

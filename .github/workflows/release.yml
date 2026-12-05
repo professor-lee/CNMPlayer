@@ -1,12 +1,17 @@
 name: Release
 
-# push tag v* → 双架构构建 → GitHub Release → AUR 同步 → 回合并 PR。
+# develop 打包改动只演练；推送 v* tag 才发布、同步 AUR 并回合并。
 # GITHUB_TOKEN 发布的 release 事件不会触发其他 workflow，AUR 因此保持链式 job。
 # 回合并使用独立 GitHub App，让 PR CI 与合并后的 develop push 正常触发。
 # workflow_dispatch 用于空跑演练（默认只构建不发布）或手动补同步 AUR（sync_aur=true）。
 
 on:
   push:
+    branches: [develop]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'packaging/install.sh'
+      - 'packaging/install.ps1'
     tags: ['v*']
   workflow_dispatch:
     inputs:
@@ -14,7 +19,7 @@ on:
         description: 'Tag to build, e.g. v0.6.0'
         required: true
       sync_aur:
-        description: 'Also sync AUR (release must already exist; NOT a dry run)'
+        description: 'Only resync AUR after tests (release must already exist; NOT a dry run)'
         type: boolean
         default: false
 
@@ -34,40 +39,36 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       sha: ${{ steps.commit.outputs.sha }}
     steps:
-      - name: Resolve tag
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+
+      - name: Resolve and verify release version
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$GITHUB_REF_NAME"
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ steps.meta.outputs.tag }}
-
-      - name: Tag must match Cargo.toml version
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          WANT_VER="${TAG#v}"
           HAVE_VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-          if [ "$WANT_VER" != "$HAVE_VER" ]; then
-            echo "::error::tag version $WANT_VER != Cargo.toml version $HAVE_VER"
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            TAG=$INPUT_TAG
+          elif [[ $GITHUB_REF_TYPE == tag ]]; then
+            TAG=$GITHUB_REF_NAME
+          else
+            TAG="v$HAVE_VER"
+          fi
+          if [[ $TAG != "v$HAVE_VER" ]]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $HAVE_VER"
             exit 1
           fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Record released commit
         id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
-    # 用产物架构名（amd64/aarch64）而非 Rust 三元组：与 tarball 名一致，也更短
-    name: Build ${{ matrix.arch }}
+    name: Build ${{ matrix.asset }}
+    if: ${{ !inputs.sync_aur }}
     needs: guard
     strategy:
       fail-fast: false
@@ -75,21 +76,34 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            arch: amd64
+            asset: linux_amd64.tar.xz
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            arch: aarch64
+            asset: linux_aarch64.tar.xz
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            asset: macos_aarch64.tar.gz
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: macos_amd64.tar.gz
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: windows_amd64.zip
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: windows_aarch64.zip
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
-      TAG: ${{ needs.guard.outputs.tag }}
-      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: CNMPlayer_${{ needs.guard.outputs.tag }}_${{ matrix.asset }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.guard.outputs.tag }}
+          ref: ${{ needs.guard.outputs.sha }}
 
       - name: Install system dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -108,23 +122,48 @@ jobs:
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
 
-      # 平铺可执行文件及项目/第三方许可声明（无顶层目录）
-      - name: Package
+      - name: Sign and verify macOS executable
+        if: runner.os == 'macOS'
         run: |
-          mkdir pkg
-          cp "target/${{ matrix.target }}/release/cnmplayer" pkg/
-          cp LICENSE THIRD_PARTY_NOTICES.md pkg/
-          (cd pkg && tar -cJf "../CNMPlayer_${TAG}_linux_${ARCH}.tar.xz" cnmplayer LICENSE THIRD_PARTY_NOTICES.md)
+          codesign --force --sign - "target/$TARGET/release/cnmplayer"
+          codesign --verify --strict "target/$TARGET/release/cnmplayer"
+
+      - name: Package Unix release
+        if: runner.os != 'Windows'
+        env:
+          COPYFILE_DISABLE: '1'
+        run: tar -acf "$ARCHIVE" -C "target/$TARGET/release" cnmplayer -C "$GITHUB_WORKSPACE" LICENSE THIRD_PARTY_NOTICES.md
+
+      - name: Package Windows release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -LiteralPath "target/$env:TARGET/release/cnmplayer.exe", LICENSE, THIRD_PARTY_NOTICES.md -DestinationPath $env:ARCHIVE
+
+      - name: Install and verify packaged Unix executable
+        if: runner.os != 'Windows'
+        run: |
+          export CNMPLAYER_TEST_ARCHIVE="$GITHUB_WORKSPACE/$ARCHIVE"
+          export CNMPLAYER_TEST_BINARY="$GITHUB_WORKSPACE/target/$TARGET/release/cnmplayer"
+          python3 .github/scripts/test_install_unix.py
+
+      - name: Install and verify packaged Windows executable
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:CNMPLAYER_TEST_ARCHIVE = Join-Path $env:GITHUB_WORKSPACE $env:ARCHIVE
+          $env:CNMPLAYER_TEST_BINARY = Join-Path $env:GITHUB_WORKSPACE "target/$env:TARGET/release/cnmplayer.exe"
+          ./.github/scripts/test_install_windows.ps1
 
       - uses: actions/upload-artifact@v7
         with:
-          name: rel-${{ matrix.arch }}
-          path: CNMPlayer_${{ needs.guard.outputs.tag }}_linux_${{ matrix.arch }}.tar.xz
+          name: rel-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
   gate:
     name: Release gate
     needs: [guard, build]
+    if: ${{ !cancelled() && needs.guard.result == 'success' && (needs.build.result == 'success' || (inputs.sync_aur && needs.build.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -132,7 +171,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.guard.outputs.tag }}
+          ref: ${{ needs.guard.outputs.sha }}
 
       - name: Install system dependencies
         run: |
@@ -154,26 +193,46 @@ jobs:
         run: cargo test --workspace --locked --all-targets --no-default-features
 
       - uses: actions/download-artifact@v8
+        if: needs.build.result == 'success'
         with:
           pattern: rel-*
           merge-multiple: true
           path: dist
 
-      - name: Generate SHA256SUMS
+      - name: Verify complete platform set and generate SHA256SUMS
+        if: needs.build.result == 'success'
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+        working-directory: dist
         run: |
-          cd dist
-          sha256sum *.tar.xz > SHA256SUMS
+          archives=("CNMPlayer_${TAG}_linux_"{amd64,aarch64}.tar.xz
+                    "CNMPlayer_${TAG}_macos_"{amd64,aarch64}.tar.gz
+                    "CNMPlayer_${TAG}_windows_"{amd64,aarch64}.zip)
+          received=(*)
+          [[ ${#received[@]} == ${#archives[@]} ]] || { echo 'Incomplete or unexpected release artifact set' >&2; exit 1; }
+          for archive in "${archives[@]}"; do
+            case "$archive" in
+              *.zip) executable=cnmplayer.exe; members=$(unzip -Z1 "$archive") ;;
+              *.tar.xz|*.tar.gz) executable=cnmplayer; members=$(tar -tf "$archive") ;;
+              *) echo "Unexpected release file: $archive" >&2; exit 1 ;;
+            esac
+            diff -u <(printf '%s\n' "$executable" LICENSE THIRD_PARTY_NOTICES.md | sort) \
+                    <(printf '%s\n' "$members" | sort)
+          done
+          cp ../packaging/install.sh ../packaging/install.ps1 .
+          sha256sum "${archives[@]}" install.sh install.ps1 > SHA256SUMS
 
       - uses: actions/upload-artifact@v7
+        if: needs.build.result == 'success'
         with:
-          name: release-checksums
-          path: dist/SHA256SUMS
+          name: release-dist
+          path: dist/
           if-no-files-found: error
 
   publish:
     name: GitHub Release
     needs: [guard, build, gate]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -183,27 +242,23 @@ jobs:
       # 缺了 checkout 会以 "fatal: not a git repository" 失败。
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.guard.outputs.tag }}
+          ref: ${{ needs.guard.outputs.sha }}
 
       # 下到子目录：避免 ./*.tar.xz 把仓库自身文件也匹配进去
       - uses: actions/download-artifact@v8
         with:
-          pattern: rel-*
-          merge-multiple: true
-          path: dist
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-checksums
+          name: release-dist
           path: dist
 
       # create 已存在时回退为 upload，保证 re-run 幂等
-      - name: Create release with tarballs
+      - name: Publish verified release files
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.guard.outputs.tag }}
         run: |
-          gh release create "$TAG" --verify-tag --generate-notes dist/*.tar.xz dist/SHA256SUMS \
-            || gh release upload "$TAG" --clobber dist/*.tar.xz dist/SHA256SUMS
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+          gh release create "$TAG" --verify-tag --generate-notes dist/* \
+            || gh release upload "$TAG" --clobber dist/*
 
   aur:
     name: Sync AUR packages

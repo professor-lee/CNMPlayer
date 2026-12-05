@@ -121,6 +121,8 @@ pub struct Config {
     pub keybind_fullscreen_open_artist: String,
     /// 全屏页：进入当前歌曲的专辑页。
     pub keybind_fullscreen_open_album: String,
+    /// 主应用：私人漫游页轮换推荐模式（默认 / 熟悉 / 探索）并重新拉取列表。
+    pub keybind_private_roam_mode: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,7 +305,7 @@ struct DefaultConfig {
 }
 
 static DEFAULT_CONFIG: LazyLock<DefaultConfig> = LazyLock::new(|| {
-    let table: toml::Table = toml::from_str(assets::DEFAULT_CONFIG_TOML)
+    let table: toml::Table = toml::from_str(assets::default_config_toml())
         .expect("invalid embedded config/default.toml: malformed TOML");
     // Config and CacheConfig have no serde defaults: an incomplete template is
     // a development error, never a recursive request for Config::default().
@@ -354,7 +356,7 @@ impl Config {
     fn load_from_path(path: &std::path::Path) -> Result<Self> {
         if !path.exists() {
             let cfg = Self::default();
-            atomic_file::write_atomic(path, assets::DEFAULT_CONFIG_TOML.as_bytes())?;
+            atomic_file::write_atomic(path, assets::default_config_toml().as_bytes())?;
             return Ok(cfg);
         }
 

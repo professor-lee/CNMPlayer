@@ -72,7 +72,7 @@ Playback belongs to the host: streaming with a local cache, queue memory, privat
 - Playlist page — also used for albums, there is no separate album page; a header (cover, title, author, description, track count) above a virtualized track list, 100 tracks per fetch. Browsing and playback share one source-bound cursor, so a page fetched by either is appended to both
 - Artist page: avatar, name, hot-song / album / EP / single counts and a tile grid per section
 - Search page: a keyword searches artists, playlists and songs at once, with a trailing suffix to narrow the type (see [Search syntax](#search-syntax))
-- Private roam: keeps the last played track at the head; reaching the end of the list fetches more (three API calls merged and de-duplicated); the tile cover follows the currently playing roam song
+- Private roam: refreshed on the first startup of each UTC day, keeping the last played track at the head; skipped when the restored playback queue comes from private roam and caught up on the next non-roam startup; reaching the end of the list fetches more (three API calls merged and de-duplicated); the tile cover follows the currently playing roam song. On the private roam page `M` cycles the recommendation mode (Default → Familiar → Explore, shown in the title as `Private Roam · Default`) and refetches the whole list; while roam is playing the current song stays at the head and the rest of the queue switches to the new mode. The mode is saved with the roam data
 - Navigation: Enter opens or plays, Esc / Left goes back, Tab / Down and Shift+Tab / Up move, PageUp / PageDown jump one page
 - Mouse: the wheel scrolls, a single click focuses, a double click activates; the collapsed player bar's previous / play-pause / next, like and repeat-mode buttons and its progress bar are clickable
 
@@ -102,7 +102,7 @@ Artists and playlists are capped at the 5 most relevant hits and never paginate;
 - Like / unlike from the fullscreen page and from the collapsed player bar
 - Repeat modes: sequence → shuffle → loop all → loop one; shuffle plays every song in the queue once per round and previous walks back the songs actually played
 - Playlist playback prefetches the next page when entering the last three loaded tracks, and waits for an unfinished page instead of stopping or wrapping early. In shuffle mode the loaded songs are played through first (the next page is prefetched when three of them remain); each newly loaded page is shuffled on its own and played after them
-- Linux media control (MPRIS, bus suffix `cnmplayer`) with metadata and cover art
+- System media control with metadata and cover art: MPRIS on Linux (bus suffix `cnmplayer`), System Media Transport Controls (SMTC) on Windows, Now Playing (Control Center, media keys, headphone buttons) on macOS
 
 ### Downloads
 
@@ -143,12 +143,31 @@ Entering the mode closes the sidebar and any open overlay. Settings, the search 
 
 - Themes: loaded dynamically from `themes/*.toml` — 20 built-ins, `frappe` by default; drop in your own toml and it joins the cycle. Files that fail validation are skipped, and a broken selected theme falls back to the default
 - UI language: `zh` / `en`
-- 25 rebindable shortcuts with conflict detection; `Ctrl+Alt+R` restores the defaults
+- 26 rebindable shortcuts with conflict detection; `Ctrl+Alt+R` restores the defaults
 - Transparent background, album-cover border and hint lines
 - Startup: a loading page (ASCII title plus progress bar) appears first, while login restore and recommendation fetches run in the background step by step; an unusable saved session hands over to the login page
 - About modal with braille art, and a hidden easter egg inside it (the `easter-egg` cargo feature, compiled in by default and removable with `--no-default-features`)
 
 ## Installation
+
+### Install with curl
+
+Linux and macOS, from an empty directory:
+
+```sh
+curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh -o cnmplayer-install.sh && sh cnmplayer-install.sh
+```
+
+Windows PowerShell (5.1 or later), from an empty directory; no Git Bash or WSL needed:
+
+```powershell
+curl.exe -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -o cnmplayer-install.ps1
+if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
+```
+
+You can inspect the downloaded script before running it. It installs for the current user without changing `PATH`; follow the path hint it prints. Set `CNMPLAYER_VERSION` to an exact release tag or `CNMPLAYER_INSTALL_DIR` to choose a binary directory. To upgrade, run the installer again. It checks the archive against `SHA256SUMS` from the same tag. If PowerShell policy disallows scripts, use the ZIP below instead.
+
+These release URLs become available with the first tag containing the [Unix](packaging/install.sh) and [Windows](packaging/install.ps1) installers. Older releases (including `v0.7.5`) only provide Linux archives; the Unix installer can install those as well.
 
 ### Arch Linux (AUR)
 
@@ -163,9 +182,9 @@ Entering the mode closes the sidebar and any open overlay. Settings, the search 
 paru -S cnmplayer-bin
 ```
 
-### Prebuilt tarballs
+### Manual installation
 
-Every release publishes `CNMPlayer_vX.Y.Z_linux_amd64.tar.xz`, `CNMPlayer_vX.Y.Z_linux_aarch64.tar.xz` and `SHA256SUMS` on the [Releases page](https://github.com/professor-lee/CNMPlayer/releases). Both tarballs are flat archives containing the `cnmplayer` binary, `LICENSE` and `THIRD_PARTY_NOTICES.md` (including the full MIT notices for Cava and the Rust FFT dependencies).
+On the [Releases page](https://github.com/professor-lee/CNMPlayer/releases), choose `CNMPlayer_<tag>_<platform>_<arch>`: `.tar.xz` for GNU/Linux, `.tar.gz` for macOS, `.zip` for Windows. `amd64` means Intel/AMD x86-64; `aarch64` means ARM64 (including Apple silicon). Each archive contains the executable, `LICENSE` and `THIRD_PARTY_NOTICES.md`. Verify the archive against the release's `SHA256SUMS` before extracting. Linux binaries are built on Ubuntu 24.04 for glibc, not Alpine/musl; they need the native runtime libraries below.
 
 ```bash
 # Download SHA256SUMS next to the tarball; verify the downloaded architecture.
@@ -193,14 +212,20 @@ sudo apt install -y build-essential cmake pkg-config \
 
 `libchafa-dev` must be chafa ≥ 1.8.0 (the image renderer probes it through `pkg-config`), and `libclang-dev` plus `libpipewire-0.3-dev` are needed because the PipeWire audio backend generates bindings at build time. `libasound2-dev` is a build-time requirement only: `cpal` compiles its ALSA backend unconditionally on Linux, while playback itself goes through PipeWire.
 
+On Windows, `cargo build --release` needs the Rust MSVC toolchain and linker. chafa is not used there (cover art uses halfblocks), TLS uses SChannel and audio uses WASAPI.
+
+On macOS, `cargo build --release` needs Rust and the Xcode Command Line Tools. Cover art uses halfblocks, TLS uses the Security framework and audio uses CoreAudio.
+
 ### Requirements
 
-- Linux with PipeWire for audio (the ALSA backend is deprecated), and the chafa shared library at runtime
+- Linux with PipeWire for audio (the ALSA backend is deprecated), and the chafa shared library at runtime; macOS needs no extra runtime library
 - A Nerd Font is required for the playback and navigation icons; the application never guesses glyph availability from `TERM`
+
+When the system default output changes or disappears (for example, unplugging headphones), playback pauses and keeps its position. It does not resume on its own; press play to continue on the current output. On macOS, if no output is left at all, the system stops the output stream; pressing play once an output is back opens a new stream and continues from the same position (with no output it stays paused and reports that no audio output device is available). Only real output-stream failures stop playback; the failure is reported as an error (see below).
 
 ## First Run and Asset Root
 
-On first run the app creates an asset directory under your OS config directory; on Linux this is usually `~/.config/cnmplayer`.
+On first run the app creates an asset directory under your OS config directory; on Linux this is usually `~/.config/cnmplayer`, on macOS `~/Library/Application Support/cnmplayer`.
 If `CNMPLAYER_ASSET_DIR` is set, that directory becomes the asset root instead.
 
 The root holds (files appear as you use the app):
@@ -210,14 +235,14 @@ The root holds (files appear as you use the app):
 - `auth/session.toml` — the persisted login cookie (refreshed cookies from the server are written back)
 - `auth/device.toml` — the persisted device ID; kept across logouts so the client keeps one device identity
 - `playback/session.toml` — the remembered queue (written while `playback_memory` is on)
-- `private_roam/session.toml` — the private-roam list, its last played position and the cached cover
+- `private_roam/session.toml` — the private-roam list, its last played position, recommendation mode and the cached cover
 
-The cache root defaults to the OS cache directory (`~/.cache/cnmplayer` on Linux) and can be moved with `cache.path`. It holds:
+The cache root defaults to the OS cache directory (`~/.cache/cnmplayer` on Linux, `~/Library/Caches/cnmplayer` on macOS) and can be moved with `cache.path`. It holds:
 
 - `audio/<song_id>__<quality>.audio` — finished downloads; a transfer in flight is a `.part` file and is removed on failure or cancellation (a hard kill can leave one behind)
 - `cover/` — cover images fetched for the now-playing track
-- `mpris_art/` — cover files exported for the MPRIS player
-- `Player.log` and `Player.stderr.log` — application log and the native audio backends' stderr (both capped at 4 MB)
+- `mpris_art/` — cover files exported for the MPRIS player (Linux only)
+- `Player.log` and `Player.stderr.log` — application log and the native audio backends' stderr (both capped at 4 MB). The app shows no status or error text inside its UI: status messages go to `Player.log` only, and errors are also printed to the terminal after CNMPlayer exits (including fatal errors and panics)
 
 ## Configuration
 
@@ -243,7 +268,7 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `small_window_display` | `true` | Compact layouts for small terminals |
 | `home_more_recommend` | `false` | Expand the home page beyond the three pinned tiles |
 | `scrobble` | `false` | General Settings → Scrobble to NetEase: report each listen of 20 s or more (paused time excluded) to NetEase listening history when switching songs, when playback stops and on exit; may carry account risk-control risk |
-| `mpris_name` | `""` | General Settings → MPRIS Service Name: plain text or `@play` for the current title (retained while paused); empty input or no current title uses `CNMPlayer` |
+| `mpris_name` | `""` | General Settings → MPRIS Service Name (Linux only): plain text or `@play` for the current title (retained while paused); empty input or no current title uses `CNMPlayer`. Windows and macOS have no such row: SMTC takes the source name from the app registration and Control Center takes the app name from the process, so neither reads this value |
 | `default_opening_title` | `""` | Replaces the ASCII banner on the login and loading pages; supports `\n` |
 | `audio_quality` | `exhigh` | `standard`, `higher`, `exhigh`, `lossless`, `hires`, `jyeffect`, `sky`, `dolby`, `jymaster`; clamped to `exhigh` without VIP |
 | `download_audio_quality` | `exhigh` | Download quality: same option set as `audio_quality`, VIP-aware as well |
@@ -260,7 +285,7 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `cache.max_size_mb` | `500` | Size ceiling for the LRU pass |
 | `cache.max_age_days` | `7` | Age limit for the TTL pass |
 | `cache.clean_on_startup` | `true` | Run the cleanup while starting |
-| `keybind_*` | see below | 25 rebindable shortcuts |
+| `keybind_*` | see below | 26 rebindable shortcuts |
 
 Cleanup runs as an age pass followed by a size LRU pass, and only looks at files directly inside the directory.
 
@@ -269,7 +294,21 @@ Cleanup runs as an age pass followed by a size LRU pass, and only looks at files
 ### Rebindable
 
 Rebinding syntax: optional `Ctrl` / `Alt` / `Shift`, then a key name (`Esc`, `Enter`, `Space`, `Tab`, `BackTab`, arrows, `Home`, `End`, `PageUp`/`PgUp`, `PageDown`/`PgDn`, `Insert`, `Delete`, `Backspace`, `Plus`, `F1`–`F12`) or a single character.
-A binding that collides with another slot is rejected, and `Ctrl+Alt+R` inside the keybind modal restores every default.
+A binding that collides with another slot is rejected, and `Ctrl+Alt+R` (`Ctrl+R` on macOS) inside the keybind modal restores every default.
+
+The defaults below are those of Linux and Windows. macOS terminals type special characters with Option unless "Use Option as Meta key" (or the equivalent) is turned on, so the macOS build ships different defaults for the slots that use Option:
+
+| Setting | macOS default |
+| --- | --- |
+| `keybind_prev` / `keybind_next` | `Shift+Left` / `Shift+Right` |
+| `keybind_toggle_play_pause` | `Ctrl+P` |
+| `keybind_toggle_mode` | `Ctrl+O` |
+| `keybind_fullscreen_eq_reset` | `Ctrl+E` |
+| `keybind_toggle_like_collapsed` | `Ctrl+L` |
+| `keybind_small_window_toggle` | `Ctrl+X` |
+| `keybind_download` | `Ctrl+D` |
+
+These only apply to a newly created configuration, to keys missing from it and to restoring the defaults; keys already in your configuration file are kept.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -298,9 +337,10 @@ A binding that collides with another slot is rejected, and `Ctrl+Alt+R` inside t
 | `keybind_toggle_subscribe` | `L` | Follow / unfollow the artist on the artist page, or collect / uncollect the playlist, album, EP or single on the playlist page (host only; the heart right of the title does the same) |
 | `keybind_fullscreen_open_artist` | `Ctrl+A` | Open the current song's artist page (fullscreen page only). With several artists each press highlights the next one; stop pressing for 0.8 s to open the highlighted artist, any other key cancels |
 | `keybind_fullscreen_open_album` | `Ctrl+S` | Open the current song's album page (fullscreen page only) |
+| `keybind_private_roam_mode` | `M` | Cycle the private roam mode (Default → Familiar → Explore) and refetch the list (private roam page only) |
 
-The fullscreen-only slots are inert in the host: there they fall through to page navigation instead.
-Conflicts are only checked between slots that act on the same side, so a host-only slot may share a key with a fullscreen-only one (`L`, `Ctrl+S`).
+The fullscreen-only slots are inert in the host: there they fall through to page navigation instead, and so does `keybind_private_roam_mode` outside the private roam page.
+Conflicts are only checked between slots that act on the same side, so a host-only slot may share a key with a fullscreen-only one (`L`, `Ctrl+S`, `M`).
 Keys that close a modal follow their slot: the settings modal closes on `keybind_settings` and the search box on `keybind_search_box`, so rebinding a slot also retires its old key.
 
 ### Fixed shortcuts
@@ -308,8 +348,8 @@ Keys that close a modal follow their slot: the settings modal closes on `keybind
 - `Esc` — close the current overlay, or go back from the current page
 - `Ctrl+C` — quit from any state
 - `Ctrl+K` — open the keybind list; press it again inside the list to close the whole modal on either UI, not return to settings. `Esc` retains its parent-navigation behavior. The host list shows every key grouped by function (General, Playback, Like & Download, Jump, Equalizer, Window, Fixed Keys); one-sided entries are tagged `(Host)` / `(Fullscreen)`, and focus skips the group headers. The fullscreen list shows only the keys that work on the fullscreen page.
-- `Ctrl+Up` / `Ctrl+Down` — switch the sidebar playlist section (Created / Collected) while the sidebar is open
-- `Ctrl+Alt+R` — restore the default keybinds (inside the keybind modal)
+- `Ctrl+Up` / `Ctrl+Down` (`Left` / `Right` on macOS) — switch the sidebar playlist section (Created / Collected) while the sidebar is open
+- `Ctrl+Alt+R` (`Ctrl+R` on macOS) — restore the default keybinds (inside the keybind modal)
 - `F1` / `F2` / `F3` — login method (QR / account / phone)
 
 ### Per page
@@ -330,6 +370,7 @@ Search, playlist and artist pages:
 - `Enter` opens or plays the focused item, `Esc` or `Left` goes back
 - `Tab` / `Down` next item, `Shift+Tab` / `Up` previous item
 - `PageUp` / `PageDown` move a whole page (search and playlist pages)
+- `M` cycles the recommendation mode on the private roam page
 
 Settings modal:
 
@@ -350,8 +391,8 @@ Fullscreen page:
 
 ## Notes
 
-- There are no command line flags. The environment variables are `CNMPLAYER_ASSET_DIR` (asset root) and `COLORTERM` / `TERM` (color capability detection).
-- Prebuilt artifacts and AUR packages are produced for Linux `amd64` and `aarch64` only. MPRIS is Linux-only as well.
+- There are no command line flags. The environment variables are `CNMPLAYER_ASSET_DIR` (asset root) and `COLORTERM` / `TERM` (color capability detection); on Windows, color detection also reads `WT_SESSION` (Windows Terminal), `TERM_PROGRAM` and `ConEmuANSI`, and defaults to true color when the console accepts VT sequences.
+- AUR packages are for Arch Linux. Media control is MPRIS on Linux, SMTC on Windows (Windows 10 1607 or later) and Now Playing on macOS; other platforms have none. On macOS the program body runs on a worker thread while the main thread runs the Cocoa event loop that Now Playing needs; the app adds no Dock icon and does not take focus from the terminal.
 - API responses and cover downloads have a 30-second deadline covering headers and the complete body; slow audio bodies stay cooperatively cancellable instead of imposing a total song-download deadline.
 - Cover art never falls back to ASCII art: at most a transient halfblock preview is shown while loading, and missing or failed artwork stays blank.
 
@@ -361,11 +402,11 @@ Fullscreen page:
 - TUI: ratatui + crossterm
 - Async and networking: compio + cyper
 - NetEase API client: [CRIA](https://github.com/alpaca-herd/cria) (crate `cria-api`, imported as `cria`), split out of this repository; see *Related Projects*
-- Playback: rodio + symphonia (mp3 / flac) over PipeWire
+- Playback: rodio + symphonia (mp3 / flac) over PipeWire (WASAPI on Windows, CoreAudio on macOS)
 - Metadata, artwork and download tags: image + qrcode + lofty
-- Image rendering: ratatui-image + chafa
+- Image rendering: ratatui-image + chafa (built-in halfblocks on Windows and macOS)
 - Visualization: internal Cava Rust spectrum port (realfft) fed by a shared playback PCM tap
-- Linux media control: mpris-server
+- System media control: mpris-server on Linux, SMTC through the `windows` crate on Windows, MPNowPlayingInfoCenter / MPRemoteCommandCenter through `objc2-media-player` on macOS
 - Fullscreen playback: embedded `src/tmplayer/` UI using host playback and shared configuration
 
 ## Development
@@ -378,8 +419,12 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-CI (`ci.yml`) runs check and test for the default and `--no-default-features` builds on stable, then fmt and clippy gates. The API client is checked in the CRIA repository's own CI.
+CI (`ci.yml`) runs check and test for the default and `--no-default-features` builds on stable, then fmt and clippy gates, plus clippy and tests on macOS (Apple silicon and Intel). The API client is checked in the CRIA repository's own CI.
 Release (`release.yml`) runs the test gates before publishing, publishes `SHA256SUMS` alongside the `x86_64` and `aarch64` tarballs, and maintains the AUR packages.
+
+Windows-only code lives in `windows/` and is mounted with `#[cfg(windows)]` + `#[path]`, so Linux builds never compile it. Check it from Linux with `rustup target add x86_64-pc-windows-gnu` and `cargo clippy --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings`.
+
+macOS-only code lives in `macos/` the same way (`#[cfg(target_os = "macos")]` + `#[path]`). Type-check it from Linux with `rustup target add aarch64-apple-darwin` and `cargo clippy --target aarch64-apple-darwin --all-targets --all-features -- -D warnings`; linking and running need a Mac (or the macOS CI job).
 
 ## Related Projects
 

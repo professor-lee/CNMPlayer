@@ -87,6 +87,7 @@ use crate::data::session;
 use crate::launch;
 use crate::render::motion::Transition;
 use crate::render::wake::WakeSignal;
+use crate::status;
 use crate::tmplayer::audio::spectrum::MINI_BARS;
 use crate::tmplayer::audio::spectrum::Spectrum;
 use crate::ui::theme::Theme;
@@ -234,7 +235,7 @@ pub(crate) struct App {
     mpris_last_playback: PlaybackRuntimeState,
     api: ApiState,
     persistence: PersistenceWorker,
-    /// 下载任务表（异步后台任务；状态行与图标都从这里读）。
+    /// 下载任务表（异步后台任务；图标从这里读）。
     downloads: DownloadController,
     pub(crate) covers: CoverPresentation,
 }
@@ -248,7 +249,6 @@ impl App {
     /// [`StartupInit`]，加载页随即可以显示真实进度。
     pub(crate) async fn new(config: Config, theme: Theme) -> Result<Self> {
         let cache_maintenance = CacheMaintenance::new(config.cache.clone());
-        let audio_player = AudioPlayer::new(&config, cache_maintenance.clone())?;
         let persistence = PersistenceWorker::spawn("cnmplayer-persistence")?;
         let (saved_cookie, device_id) = compio::runtime::spawn_blocking(|| -> Result<_> {
             let cookie = session::load_cookie()?;
@@ -273,6 +273,7 @@ impl App {
         // 克隆共享会话 cookie，但设备 ID 按值复制：必须在派生后台 worker 之前设好。
         api.set_device_id(device_id);
         let wake = api.wake_signal();
+        let audio_player = AudioPlayer::new(&config, cache_maintenance.clone(), wake.clone())?;
         let cache_root = resolve_cache_root(&config);
         let cover_cache_dir = cache_root.join(COVER_CACHE_SUBDIR);
         let download_root =
@@ -406,13 +407,13 @@ impl App {
 
         // 先出加载页，网络初始化交给后台任务：登录恢复这几步在旧实现里是
         // 进备用屏幕之前同步 await 的，终端因此有一段时间毫无反馈。
-        let skip_roam = app.private_roam_refreshed_today();
+        let skip_roam = !app.private_roam_startup_refresh_due().await;
         let (steps, target) = startup::initial_plan(saved_cookie.is_some(), skip_roam);
         app.startup.init = StartupInit::spawn(
             app.config.clone(),
             app.api.clone(),
             saved_cookie.is_some(),
-            skip_roam,
+            (!skip_roam).then_some(app.browse.private_roam.mode),
             steps,
         );
         app.begin_startup_loading(target);
@@ -456,8 +457,11 @@ impl App {
             .enqueue_latest(PersistenceKey::Session, session::clear_cookie);
     }
 
+    /// 退出时写完排队的存档；尚未报告过的失败与运行中的保存失败同一文案。
     pub(crate) fn flush_persistence(&self) -> Result<()> {
-        self.persistence.flush().map_err(anyhow::Error::msg)
+        self.persistence.flush().map_err(|error| {
+            anyhow::anyhow!("{}: {error}", self.lang_text("保存失败", "Save failed"))
+        })
     }
 
     pub(crate) fn apply_theme(&mut self, next: Theme) {
@@ -487,8 +491,8 @@ impl App {
     }
 
     pub(crate) async fn tick(&mut self) {
-        if let Some(error) = self.persistence.pending_error() {
-            self.set_runtime_status(format!(
+        if let Some(error) = self.persistence.take_unreported_error() {
+            status::error(format!(
                 "{}: {error}",
                 self.lang_text("保存失败", "Save failed")
             ));
@@ -509,6 +513,7 @@ impl App {
         self.tick_home_sidebar_page_fetch();
         self.tick_author_fetch();
         self.tick_playlist_fetch();
+        self.tick_private_roam_mode_switch();
         self.tick_like_sync();
         self.tick_subscription_sync();
         self.tick_download();
@@ -562,12 +567,6 @@ impl App {
             let _ = tx.send(());
         })
         .detach();
-    }
-
-    pub(crate) fn set_runtime_status(&mut self, text: impl Into<String>) {
-        let text = text.into();
-        self.browse.home.status_line = text.clone();
-        self.search.status_line = text;
     }
 
     fn lang_text<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {

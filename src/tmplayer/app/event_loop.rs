@@ -1,8 +1,9 @@
-use crate::app::settings_controller::{SETTINGS_GENERAL_ITEMS, SETTINGS_GENERAL_MPRIS_ROW};
+use crate::app::settings_controller::{SETTINGS_GENERAL_MPRIS_ROW, SETTINGS_GENERAL_ROWS};
 use crate::data::config::{BarChannels, BarNumber, Config, VisualizeMode};
 use crate::data::theme_loader::ThemeLoader;
 use crate::render::frame_clock::FrameClock;
 use crate::render::mark_animation_end_frame;
+use crate::status;
 use crate::tmplayer::app::state::{AppState, Overlay, PlaybackState, RepeatMode};
 use crate::tmplayer::ui::tui::Tui;
 use crate::tmplayer::ui::tui::layout::UiLayout;
@@ -12,7 +13,7 @@ use crate::tmplayer::{
     HostRepeatMode,
 };
 use anyhow::Result;
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{Terminal, backend::Backend};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -447,7 +448,8 @@ where
             }
             while event::poll(Duration::ZERO)? {
                 match event::read()? {
-                    Event::Key(k) => {
+                    // Windows 每次按键还会再报一次 Release；只处理按下，与主界面一致。
+                    Event::Key(k) if k.kind == KeyEventKind::Press => {
                         let action = map_key(k, app.overlay, &app.config);
                         let exits_fullscreen = matches!(action, Action::Quit);
                         handle_action(app, host_bridge, action, &last_layout).await?;
@@ -758,7 +760,7 @@ async fn handle_action(
                     app.download_path_edit = None;
                     app.overlay = Overlay::DownloadSettingsModal;
                 }
-                7 => app.set_toast("Logout is unavailable in fullscreen"),
+                7 => status::info("Logout is unavailable in fullscreen"),
                 8 => app.overlay = Overlay::AboutModal,
                 _ => {}
             },
@@ -871,8 +873,8 @@ async fn handle_action(
                 }
             } else if app.overlay == Overlay::GeneralSettingsModal {
                 app.general_settings_selected =
-                    (app.general_settings_selected + SETTINGS_GENERAL_ITEMS - 1)
-                        % SETTINGS_GENERAL_ITEMS;
+                    (app.general_settings_selected + SETTINGS_GENERAL_ROWS - 1)
+                        % SETTINGS_GENERAL_ROWS;
             } else if app.overlay == Overlay::DownloadSettingsModal {
                 move_download_selection(app, -1);
             } else if app.overlay == Overlay::BarSettingsModal {
@@ -910,7 +912,7 @@ async fn handle_action(
                 app.settings_selected = (app.settings_selected + 1) % count;
             } else if app.overlay == Overlay::GeneralSettingsModal {
                 app.general_settings_selected =
-                    (app.general_settings_selected + 1) % SETTINGS_GENERAL_ITEMS;
+                    (app.general_settings_selected + 1) % SETTINGS_GENERAL_ROWS;
             } else if app.overlay == Overlay::DownloadSettingsModal {
                 move_download_selection(app, 1);
             } else if app.overlay == Overlay::BarSettingsModal {
@@ -1120,7 +1122,7 @@ async fn handle_action(
                 .filter(|name| !name.trim().is_empty())
                 .count();
             match count {
-                0 => app.set_toast(match app.config.language {
+                0 => status::info(match app.config.language {
                     crate::data::config::Language::Zh => "当前歌曲没有歌手信息",
                     crate::data::config::Language::En => "The current song has no artist",
                 }),
@@ -1283,7 +1285,10 @@ async fn apply_settings_delta(
                 app.config.theme = key.clone();
                 save_and_sync_host_config(app, host_bridge).await;
             } else {
-                app.set_toast("Theme load error");
+                status::error(match app.config.language {
+                    crate::data::config::Language::Zh => format!("主题加载失败: {key}"),
+                    crate::data::config::Language::En => format!("Theme load error: {key}"),
+                });
             }
         }
         // Transparent background
@@ -1417,7 +1422,7 @@ fn begin_download_path_edit(app: &mut AppState) {
     app.overlay = Overlay::DownloadPathEditModal;
 }
 
-/// 回车确认：非法（空 / 非绝对 / 不可写）就保留修改前的值，只弹一次 toast。
+/// 回车确认：非法（空 / 非绝对 / 不可写）就保留修改前的值，原因只记日志。
 async fn commit_download_path_edit(app: &mut AppState, host_bridge: &mut impl HostPlaybackBridge) {
     let Some(edit) = app.download_path_edit.take() else {
         return;
@@ -1436,7 +1441,19 @@ async fn commit_download_path_edit(app: &mut AppState, host_bridge: &mut impl Ho
             save_and_sync_host_config(app, host_bridge).await;
             app.refresh_download_root();
         }
-        Err(_) => {}
+        Err(err) => {
+            let text = match app.config.language {
+                crate::data::config::Language::Zh => "下载路径无效，保留修改前的值",
+                crate::data::config::Language::En => {
+                    "Invalid download path, keeping the previous value"
+                }
+            };
+            // 相对路径是输入问题；目录不可写是环境故障，按报错处理。
+            match err {
+                crate::app::download::DownloadPathError::NotAbsolute => status::info(text),
+                crate::app::download::DownloadPathError::NotWritable => status::error(text),
+            }
+        }
     }
 }
 

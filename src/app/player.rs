@@ -3,6 +3,7 @@ use super::streaming::StreamingReaderHandle;
 use super::streaming::StreamingStatus;
 use crate::STORAGE;
 use crate::data::config::Config;
+use crate::render::wake::WakeSignal;
 use crate::tmplayer::app::state::EQ_BANDS;
 use crate::tmplayer::app::state::EQ_FREQS_HZ;
 use crate::tmplayer::app::state::EqSettings;
@@ -14,11 +15,19 @@ use anyhow::Result;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use rodio::DeviceSinkBuilder;
+use rodio::DeviceSinkError;
 use rodio::MixerDeviceSink;
+#[cfg(not(target_os = "macos"))]
+use rodio::MixerDeviceSink as OutputSink;
+// macOS：设备流可能被系统停掉，Player 接在可以换设备流的常驻混音器上，见 macos/audio_output.rs。
+#[cfg(target_os = "macos")]
+use crate::mac::audio_output::OutputSink;
 use rodio::Player;
 use rodio::Source;
 use rodio::cpal::Error;
 use rodio::cpal::ErrorKind;
+use rodio::cpal::HostId;
+use rodio::cpal::traits::HostTrait;
 use rodio::source::SeekError;
 use see::sync::Receiver;
 use std::fs;
@@ -26,14 +35,15 @@ use std::num::NonZero;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
 pub(super) struct AudioPlayer {
-    _device_sink: MixerDeviceSink,
+    _device_sink: OutputSink,
     player: Arc<Player>,
-    error: MaybeError,
+    output: Arc<OutputEvents>,
     cache_dir: PathBuf,
     total_duration: Option<Duration>,
     eq_params: Arc<EqParams>,
@@ -199,41 +209,137 @@ pub(super) enum AudioPlayerState {
     Stopped,
 }
 
-type MaybeError = Arc<Mutex<Option<Error>>>;
+/// Output-stream events reported by CPAL, read by the UI tick.
+struct OutputEvents {
+    /// A stream failure that requires stopping and rebuilding the sink.
+    failure: Mutex<Option<Error>>,
+    /// The output route changed or vanished while the stream stayed alive.
+    pause_requested: AtomicBool,
+    /// macOS：系统已无输出设备，cpal 停掉了当前设备流，恢复播放前要换一条新流。
+    #[cfg(target_os = "macos")]
+    loss: crate::mac::audio_output::OutputLoss,
+    wake: WakeSignal,
+}
 
-fn error_cb(error: MaybeError) -> impl Fn(Error) {
-    move |e| {
-        // CPAL has already rerouted this active stream; stopping would discard
-        // the current source and position. Leave any pending real failure intact.
-        if e.kind() == ErrorKind::DeviceChanged {
-            return;
+impl OutputEvents {
+    fn new(wake: WakeSignal) -> Self {
+        Self {
+            failure: Mutex::new(None),
+            pause_requested: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            loss: Default::default(),
+            wake,
         }
-        let mut error = error.lock();
-        *error = Some(e)
+    }
+
+    fn request_pause(&self) {
+        self.pause_requested.store(true, Ordering::Release);
+        self.wake.notify();
     }
 }
 
-fn build_player(error: MaybeError) -> Result<(Player, MixerDeviceSink)> {
-    let builder = DeviceSinkBuilder::from_default_device()?;
-    let sink = builder.with_error_callback(error_cb(error)).open_stream()?;
+fn error_cb(output: Arc<OutputEvents>, host: HostId) -> impl Fn(Error) {
+    // HostId::PipeWire 只在 Linux 上存在；macOS 的设备丢失见下面单独的分支，
+    // 其它平台按普通故障重建输出。
+    #[cfg(not(target_os = "linux"))]
+    let _ = host;
+    move |e| match e.kind() {
+        // The stream is still alive. Pause so playback does not jump to another
+        // device, and keep the source so the position survives.
+        ErrorKind::DeviceChanged => output.request_pause(),
+        // PipeWire reports this when the default output disappears; the same stream
+        // relinks once an output returns. On ALSA the stream worker exits instead.
+        #[cfg(target_os = "linux")]
+        ErrorKind::DeviceNotAvailable if host == HostId::PipeWire => output.request_pause(),
+        // CoreAudio 在系统已无默认输出时停掉这条流（不会自己恢复），同样按暂停处理，
+        // 恢复播放时由 `reattach_lost_output` 换上新流。
+        #[cfg(target_os = "macos")]
+        ErrorKind::DeviceNotAvailable => {
+            output.loss.mark_lost();
+            output.request_pause();
+        }
+        // Xrun arrives on the realtime audio thread and the backend recovers by
+        // itself; no locking or file I/O here.
+        ErrorKind::Xrun => {}
+        ErrorKind::BackendError | ErrorKind::RealtimeDenied => {
+            log::warn!("audio output warning: {e}");
+        }
+        _ => {
+            *output.failure.lock() = Some(e);
+            output.wake.notify();
+        }
+    }
+}
+
+fn open_device_sink(output: Arc<OutputEvents>) -> Result<MixerDeviceSink> {
+    // macOS：新流接管前先清掉「已失效」标记（打开期间设备又消失时由新流的回调重新置位），
+    // 打不开时恢复原状，让空转线程继续代拉样本。
+    #[cfg(target_os = "macos")]
+    let loss = output.loss.clone();
+    #[cfg(target_os = "macos")]
+    let was_lost = loss.restore();
+    let host = rodio::cpal::default_host();
+    let sink = host
+        .default_output_device()
+        .ok_or(DeviceSinkError::NoDevice)
+        .and_then(|device| {
+            let builder = DeviceSinkBuilder::from_device(device)?;
+            // rodio 固定请求 2048 帧缓冲，蓝牙耳机等设备的上限可能更低（如 15..=960），
+            // CoreAudio 会直接拒绝建流；macOS 改用设备自己的缓冲大小。
+            #[cfg(target_os = "macos")]
+            let builder = builder.with_buffer_size(rodio::cpal::BufferSize::Default);
+            builder
+                .with_error_callback(error_cb(output, host.id()))
+                .open_stream()
+        });
+    #[cfg(target_os = "macos")]
+    if was_lost && sink.is_err() {
+        loss.mark_lost();
+    }
+    Ok(sink?)
+}
+
+fn build_player(output: Arc<OutputEvents>) -> Result<(Player, OutputSink)> {
+    #[cfg(target_os = "macos")]
+    let loss = output.loss.clone();
+    let sink = open_device_sink(output)?;
+    #[cfg(target_os = "macos")]
+    let sink = OutputSink::new(sink, loss);
     let player = Player::connect_new(sink.mixer());
     Ok((player, sink))
 }
 
 impl AudioPlayer {
     fn rebuild_on_error(&mut self) -> Result<()> {
-        if self.error.lock().is_some() {
+        if self.output.failure.lock().is_some() {
             // Never let a queued seek target survive replacing the Player.
             self.seek_worker.invalidate();
-            let (player, sink) = build_player(self.error.clone())?;
+            let (player, sink) = build_player(self.output.clone())?;
             let volume = self.player.volume();
             self.player.stop();
             let new_player = Arc::new(player);
             new_player.set_volume(volume);
             self._device_sink = sink;
             self.player = new_player;
-            *self.error.lock() = None;
+            *self.output.failure.lock() = None;
         }
+        Ok(())
+    }
+
+    /// macOS：系统一度没有任何输出设备时 cpal 停掉了设备流，恢复播放前换一条新流；
+    /// 曲目与位置都在 `Player` 里，不受影响。仍然没有可用设备时返回错误，调用方保持暂停。
+    #[cfg(target_os = "macos")]
+    fn reattach_lost_output(&mut self) -> Result<()> {
+        use anyhow::Context;
+
+        if !self.output.loss.is_lost() {
+            return Ok(());
+        }
+        let sink = open_device_sink(self.output.clone()).context(crate::status::localized(
+            "没有可用的音频输出设备",
+            "No audio output device available",
+        ))?;
+        self._device_sink.reattach(sink);
         Ok(())
     }
 
@@ -246,6 +352,10 @@ impl AudioPlayer {
         // consume a new track's intent, and queued work must be admitted again.
         self.seek_worker.invalidate();
         self.rebuild_on_error()?;
+        #[cfg(target_os = "macos")]
+        if !start_paused {
+            self.reattach_lost_output()?;
+        }
         // 切歌前先取消旧流：音频线程可能正阻塞在旧 StreamingReader 的
         // read/seek 等待上，取消后立即释放，append 内部的 sleep_until_end
         // 才不会与下载互相等待形成死锁。
@@ -276,9 +386,13 @@ impl AudioPlayer {
         Ok(())
     }
 
-    pub(super) fn new(config: &Config, cache_maintenance: CacheMaintenance) -> Result<Self> {
-        let error = Arc::new(Mutex::new(None));
-        let (player, sink) = build_player(error.clone())?;
+    pub(super) fn new(
+        config: &Config,
+        cache_maintenance: CacheMaintenance,
+        wake: WakeSignal,
+    ) -> Result<Self> {
+        let output = Arc::new(OutputEvents::new(wake));
+        let (player, sink) = build_player(output.clone())?;
         let cache_root = resolve_cache_root(config);
         let cache_dir = cache_root.join("audio");
         let eq = EqSettings {
@@ -304,7 +418,7 @@ impl AudioPlayer {
         let player = Self {
             _device_sink: sink,
             player: Arc::new(player),
-            error,
+            output,
             cache_dir,
             total_duration: None,
             eq_params,
@@ -402,7 +516,7 @@ impl AudioPlayer {
 
     pub(super) fn playback_failure(&self) -> Option<String> {
         let mut failures = Vec::new();
-        if let Some(error) = self.error.lock().as_ref() {
+        if let Some(error) = self.output.failure.lock().as_ref() {
             failures.push(error.to_string());
         }
         if let Some(handle) = self.stream_handle.as_ref()
@@ -424,8 +538,25 @@ impl AudioPlayer {
         }
 
         if self.player.is_paused() {
+            #[cfg(target_os = "macos")]
+            if let Err(err) = self.reattach_lost_output() {
+                crate::status::error(format!("{err:#}"));
+                return;
+            }
             self.player.play();
         } else {
+            self.player.pause();
+        }
+    }
+
+    /// Consumes a pause request raised by an output route change.
+    pub(super) fn take_output_pause_request(&self) -> bool {
+        self.output.pause_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Pauses the current track in place; the source and position are kept.
+    pub(super) fn pause(&mut self) {
+        if !self.player.empty() {
             self.player.pause();
         }
     }
@@ -832,7 +963,7 @@ pub(super) fn resolve_cache_root(config: &Config) -> PathBuf {
     STORAGE.cache.clone()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod error_callback_tests;
 
 #[cfg(test)]

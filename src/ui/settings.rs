@@ -184,6 +184,19 @@ fn draw_root_settings(frame: &mut Frame, app: &mut App, inner: Rect) {
     }
 }
 
+/// 通用设置末行（MPRIS 服务名称输入框）的中英文标签，对应 MPRIS 的 Identity。
+/// 只有 Linux 显示该行，见 `SETTINGS_GENERAL_ROWS`。
+pub(crate) const MEDIA_NAME_LABEL: [&str; 2] = ["MPRIS服务名称", "MPRIS Service Name"];
+
+/// 按键绑定页底部提示 `[中文, 英文]`；macOS 的恢复默认键不同，见 `macos/keybinds.rs`。
+#[cfg(not(target_os = "macos"))]
+const KEYBIND_PAGE_HINT: [&str; 2] = [
+    "Enter 重绑  Ctrl+Alt+R 重置  Ctrl+K 关闭  Esc 返回",
+    "Enter rebind  Ctrl+Alt+R reset  Ctrl+K close  Esc back",
+];
+#[cfg(target_os = "macos")]
+use crate::mac::keybinds::KEYBIND_PAGE_HINT;
+
 fn draw_general_settings(frame: &mut Frame, app: &mut App, inner: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -232,17 +245,18 @@ fn draw_general_settings(frame: &mut Frame, app: &mut App, inner: Rect) {
             on_off(app, app.config.scrobble)
         ),
     ];
-    let name_prefix = format!("{}: ", l(app, "MPRIS服务名称", "MPRIS Service Name"));
+    let [label_zh, label_en] = MEDIA_NAME_LABEL;
+    let name_prefix = format!("{}: ", l(app, label_zh, label_en));
     let selected = app.settings.general_selected;
     let visible = usize::from(rows[1].height);
     app.settings.general_scroll = scroll_for_focus(
         app.settings.general_scroll,
-        crate::app::settings_controller::SETTINGS_GENERAL_ITEMS,
+        crate::app::settings_controller::SETTINGS_GENERAL_ROWS,
         visible,
         selected,
     );
     let visible_rows = scrolled_rows(
-        crate::app::settings_controller::SETTINGS_GENERAL_ITEMS,
+        crate::app::settings_controller::SETTINGS_GENERAL_ROWS,
         visible,
         app.settings.general_scroll,
     );
@@ -819,12 +833,7 @@ fn draw_keybind_settings(frame: &mut Frame, app: &mut App, inner: Rect) {
             )
         )
     } else {
-        l(
-            app,
-            "Enter 重绑  Ctrl+Alt+R 重置  Ctrl+K 关闭  Esc 返回",
-            "Enter rebind  Ctrl+Alt+R reset  Ctrl+K close  Esc back",
-        )
-        .to_string()
+        l(app, KEYBIND_PAGE_HINT[0], KEYBIND_PAGE_HINT[1]).to_string()
     };
 
     frame.render_widget(
