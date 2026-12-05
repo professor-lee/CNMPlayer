@@ -154,6 +154,28 @@ jobs:
           path: ${{ env.ARCHIVE }}
           retention-days: 14
 
+  windows:
+    name: Windows ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --locked --target ${{ matrix.target }}
+
   aur-packaging:
     name: AUR packaging integration
     runs-on: ubuntu-24.04
