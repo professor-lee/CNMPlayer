@@ -215,6 +215,41 @@ fn appended_host_page_keeps_playlist_focus_on_the_boundary_row() {
     assert_eq!(app.playlist_view.selected, 0, "替换来源时聚焦当前播放项");
 }
 
+#[compio::test]
+async fn fullscreen_sync_preserves_quality_preferences_while_access_is_unknown() {
+    use crate::data::config::{AudioQuality, DownloadQuality, Language};
+    let config = Config {
+        audio_quality: AudioQuality::Hires,
+        download_audio_quality: DownloadQuality::Fixed(AudioQuality::Lossless),
+        ..Config::default()
+    };
+    let mut app = AppState::new(
+        config.clone(),
+        crate::ui::theme::Theme::default(),
+        Language::Zh,
+    );
+    apply_host_config_sync(&mut app, config, false).await;
+    assert_eq!(
+        app.config.playback_quality(app.vip_audio_unlocked),
+        AudioQuality::Exhigh
+    );
+    assert_eq!(
+        app.config.download_quality(app.vip_audio_unlocked),
+        AudioQuality::Exhigh
+    );
+    let mut round_trip = app.config.clone();
+    round_trip.show_hints = !round_trip.show_hints;
+    apply_host_config_sync(&mut app, round_trip, true).await;
+    assert_eq!(
+        app.config.playback_quality(app.vip_audio_unlocked),
+        AudioQuality::Hires
+    );
+    assert_eq!(
+        app.config.download_quality(app.vip_audio_unlocked),
+        AudioQuality::Lossless
+    );
+}
+
 struct TransitionHost {
     wake: crate::render::wake::WakeSignal,
 }

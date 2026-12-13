@@ -309,6 +309,33 @@ fn playlist_overlay_keeps_the_page_clickable() {
     );
 }
 
+#[test]
+fn download_quality_row_distinguishes_follow_from_the_effective_fixed_level() {
+    use crate::data::config::{AudioQuality, DownloadQuality, Language};
+    let mut app = state(Overlay::DownloadSettingsModal);
+    app.download_root = Some(std::env::temp_dir());
+    for (lang, quality, expected) in [
+        (Language::Zh, DownloadQuality::Follow, "跟随播放音质"),
+        (
+            Language::En,
+            DownloadQuality::Follow,
+            "Followplaybackquality",
+        ),
+        (
+            Language::Zh,
+            DownloadQuality::Fixed(AudioQuality::Hires),
+            "极高",
+        ),
+    ] {
+        app.language = lang;
+        app.config.download_audio_quality = quality;
+        let (rows, buf) = render_to_buffer(&mut app, |f, app, rows| {
+            render_download_settings_modal(f, f.area(), app, rows)
+        });
+        let line = line_text(&buf, rows.get(0).unwrap().y);
+        assert!(compact(&line).contains(expected), "{line}");
+    }
+}
 /// 编辑态只有路径值段落换底色（标签保持 modal 底色）。
 #[test]
 fn download_path_edit_paints_only_the_value_area() {

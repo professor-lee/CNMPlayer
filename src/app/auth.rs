@@ -14,7 +14,6 @@ use super::startup_controller::StartupController;
 use super::text::MAX_INPUT_LEN;
 use super::text::lang_text;
 use super::text::truncate_text;
-use crate::data::config::AudioQuality;
 use crate::data::config::Language;
 use crate::data::persistence::PersistenceKey;
 use crate::data::private_roam;
@@ -565,19 +564,6 @@ impl App {
         }
     }
 
-    pub(super) fn apply_vip_audio_access(&mut self, unlocked: bool) {
-        self.vip_audio_unlocked = unlocked;
-        self.set_audio_quality(self.config.audio_quality);
-    }
-
-    pub(super) fn set_audio_quality(&mut self, quality: AudioQuality) {
-        let clamped = quality.clamp_for_vip(self.vip_audio_unlocked);
-        if self.config.audio_quality != clamped {
-            self.config.audio_quality = clamped;
-            self.persist_config();
-        }
-    }
-
     pub(super) fn logout_to_login(&mut self) {
         self.cancel_page_transition();
         // 先丢弃旧代任务与事件通道，再清除共享会话。reset_pages 同时取消首页刷新。
@@ -607,7 +593,6 @@ impl App {
         self.cover_fetch_inflight_url = None;
         self.lyric_fetch_inflight_song_id = None;
         self.vip_audio_unlocked = false;
-        self.config.audio_quality = self.config.audio_quality.clamp_for_vip(false);
 
         self.search = SearchController::default();
         // 登出同样要作废在途拉取：它们带着上一账号的 cookie 落地，会把已清空的

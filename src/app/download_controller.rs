@@ -259,10 +259,7 @@ impl App {
                 &candidate.album,
             ),
         };
-        let level = self
-            .config
-            .download_audio_quality
-            .clamp_for_vip(self.vip_audio_unlocked);
+        let level = self.config.download_quality(self.vip_audio_unlocked);
         let request = DownloadRequest {
             song_id: candidate.song_id.clone(),
             level,

@@ -535,7 +535,6 @@ impl App {
         }
     }
 
-    /// 音质行：与播放设置同一套可选值（按会员放开）。
     fn apply_settings_download_delta(&mut self, delta: i32) {
         if delta == 0 || self.settings.download_selected != 0 || !self.download_settings_enabled() {
             return;
@@ -972,7 +971,8 @@ impl App {
                     .config
                     .audio_quality
                     .cycle(delta, self.vip_audio_unlocked);
-                self.set_audio_quality(next);
+                self.config.audio_quality = next;
+                self.persist_config();
             }
             6 => {
                 self.config.playback_memory = !self.config.playback_memory;

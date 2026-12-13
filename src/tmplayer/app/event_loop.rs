@@ -99,11 +99,6 @@ async fn apply_host_config_sync(app: &mut AppState, config: Config, vip_audio_un
     app.config = config;
     app.language = app.config.language;
     app.vip_audio_unlocked = vip_audio_unlocked;
-    app.config.audio_quality = app.config.audio_quality.clamp_for_vip(vip_audio_unlocked);
-    app.config.download_audio_quality = app
-        .config
-        .download_audio_quality
-        .clamp_for_vip(vip_audio_unlocked);
     app.eq.bands_db = app.config.eq_bands_db;
     if theme_changed {
         app.apply_theme(
@@ -1370,7 +1365,6 @@ async fn activate_download_settings_item(
     }
 }
 
-/// 音质行：与播放设置同一套可选值（按会员放开）。
 async fn apply_download_settings_delta(
     app: &mut AppState,
     host_bridge: &mut impl HostPlaybackBridge,

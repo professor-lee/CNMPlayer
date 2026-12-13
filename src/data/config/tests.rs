@@ -1,5 +1,57 @@
-use super::{GraphicsProtocol, VisualizeMode};
+use super::{AudioQuality, Config, DownloadQuality, GraphicsProtocol, VisualizeMode};
 use serde::Deserialize;
+
+#[test]
+fn missing_download_quality_follows_playback_without_rewriting_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("default.toml");
+    std::fs::write(&path, "audio_quality = 'hires'\n").unwrap();
+    let mut config = Config::load_from_path(&path).unwrap();
+    assert_eq!(config.playback_quality(false), AudioQuality::Exhigh);
+    assert_eq!(config.download_quality(false), AudioQuality::Exhigh);
+    assert_eq!(config.download_quality(true), AudioQuality::Hires);
+    let saved: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(saved.audio_quality, AudioQuality::Hires);
+    assert_eq!(saved.download_audio_quality, DownloadQuality::Follow);
+    config.audio_quality = AudioQuality::Higher;
+    assert_eq!(config.download_quality(false), AudioQuality::Higher);
+}
+
+#[test]
+fn fixed_download_levels_survive_upgrade_and_cycle_without_entering_playback() {
+    use DownloadQuality::{Fixed, Follow};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("default.toml");
+    for level in AudioQuality::ALL_LEVELS {
+        let raw = level.as_api_level();
+        std::fs::write(
+            &path,
+            format!("audio_quality = 'higher'\ndownload_audio_quality = '{raw}'\n"),
+        )
+        .unwrap();
+        let config = Config::load_from_path(&path).unwrap();
+        assert_eq!(config.download_quality(true), level);
+        assert_eq!(config.download_quality(false), level.clamp_for_vip(false));
+        assert_eq!(
+            Config::load_from_path(&path)
+                .unwrap()
+                .download_audio_quality,
+            Fixed(level)
+        );
+    }
+    for (vip, last) in [
+        (false, AudioQuality::Exhigh),
+        (true, AudioQuality::Jymaster),
+    ] {
+        assert_eq!(Follow.cycle(-1, vip), Fixed(last));
+        assert_eq!(Fixed(last).cycle(1, vip), Follow);
+        assert_eq!(Follow.cycle(1, vip), Fixed(AudioQuality::Standard));
+        assert_eq!(Fixed(AudioQuality::Standard).cycle(-1, vip), Follow);
+        assert_eq!(last.cycle(1, vip), AudioQuality::Standard);
+    }
+    std::fs::write(&path, "audio_quality = 'follow'\n").unwrap();
+    assert!(Config::load_from_path(&path).is_err());
+}
 
 #[derive(Debug, Deserialize)]
 struct GraphicsProtocolWrapper {

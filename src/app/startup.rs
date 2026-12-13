@@ -368,21 +368,22 @@ async fn run_startup_init(
         return;
     }
 
-    match step(deadline, fetch_vip_unlocked(&mut api)).await {
-        Some(unlocked) => {
-            let _ = tx.send(StartupEvent::Vip { unlocked });
-            done += 1;
-            let _ = tx.send(StartupEvent::Step { done });
-        }
-        None => log::warn!(
-            "{}",
+    let unlocked = step(deadline, fetch_vip_unlocked(&mut api)).await;
+    if unlocked.is_none() {
+        let _ = tx.send(StartupEvent::Error(
             lang_text(
                 lang,
                 "会员音质权限查询超时",
-                "VIP audio access check timed out"
+                "VIP audio access check timed out",
             )
-        ),
+            .to_owned(),
+        ));
     }
+    let _ = tx.send(StartupEvent::Vip {
+        unlocked: unlocked.unwrap_or(false),
+    });
+    done += 1;
+    let _ = tx.send(StartupEvent::Step { done });
 
     match step(deadline, fetch_account_profile(&mut api, lang)).await {
         Some(Ok(profile)) => {
@@ -495,7 +496,7 @@ impl App {
                 self.startup.target = Page::Login;
                 self.startup.init.collapse_to_done();
             }
-            StartupEvent::Vip { unlocked } => self.apply_vip_audio_access(unlocked),
+            StartupEvent::Vip { unlocked } => self.vip_audio_unlocked = unlocked,
             StartupEvent::Account(profile) => self.apply_account_profile(profile),
             StartupEvent::Liked { ids } => {
                 if let Some(ids) = ids {

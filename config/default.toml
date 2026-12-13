@@ -27,8 +27,8 @@ lyric_translation = false
 # 只影响动画采样粒度，不改变界面重绘频率。
 lyric_frame_divisor = 2
 audio_quality = "exhigh"
-# 下载音质（可选值与 audio_quality 一致，按 VIP 权限放开）。
-download_audio_quality = "exhigh"
+# 下载音质：follow 跟随播放音质，或指定与 audio_quality 相同的固定档位。
+download_audio_quality = "follow"
 # 下载目录（绝对路径，默认 <系统音乐目录>/cnmplayer/；没有音乐目录时回退 ~/Music/cnmplayer/）。
 # download_path = "/home/user/Music/cnmplayer"
 playback_memory = false

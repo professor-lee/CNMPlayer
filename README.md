@@ -110,7 +110,8 @@ Artists and playlists are capped at the 5 most relevant hits and never paginate;
 - Entry points: the download button on single-song rows in the host, the button left of the heart on the fullscreen title row, `Ctrl+Alt+D` (host) and `Ctrl+D` (fullscreen); pressing again cancels the download and removes the partial file
 - Downloads run in order, one at a time. Each attempt uses its own temporary file and never replaces an existing destination. A transfer that receives no audio data for 15 seconds is retried, up to three attempts in total.
 - File name is `Title - Artist - Album.<mp3|flac>`, with tags written in: title, artists, album, track number, date, embedded cover and lyrics (Vorbis Comment for lossless, ID3v2 for mp3)
-- Download quality and path live in the "Download Settings" page: an absolute path enables downloads; an empty value or the literal `Null` disables them (the download buttons disappear and the quality row greys out)
+- Download Settings defaults to “Follow playback quality”. Each download uses the playback quality selected when you request it. You can choose a fixed quality instead. Existing fixed settings are preserved; restoring defaults switches back to following playback.
+- Use an absolute download path. An empty value or the literal `Null` disables downloads (the download buttons disappear and the quality row greys out).
 
 ### Visualization
 
@@ -270,8 +271,8 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `scrobble` | `false` | General Settings → Scrobble to NetEase: report each listen of 20 s or more (paused time excluded) to NetEase listening history when switching songs, when playback stops and on exit; may carry account risk-control risk |
 | `mpris_name` | `""` | General Settings → MPRIS Service Name (Linux only): plain text or `@play` for the current title (retained while paused); empty input or no current title uses `CNMPlayer`. Windows and macOS have no such row: SMTC takes the source name from the app registration and Control Center takes the app name from the process, so neither reads this value |
 | `default_opening_title` | `""` | Replaces the ASCII banner on the login and loading pages; supports `\n` |
-| `audio_quality` | `exhigh` | `standard`, `higher`, `exhigh`, `lossless`, `hires`, `jyeffect`, `sky`, `dolby`, `jymaster`; clamped to `exhigh` without VIP |
-| `download_audio_quality` | `exhigh` | Download quality: same option set as `audio_quality`, VIP-aware as well |
+| `audio_quality` | `exhigh` | `standard`, `higher`, `exhigh`, `lossless`, `hires`, `jyeffect`, `sky`, `dolby`, `jymaster`; capped at `exhigh` until VIP access is confirmed, without changing your preference |
+| `download_audio_quality` | `follow` | `follow` uses the playback quality. Any fixed `audio_quality` level is also accepted, subject to the same VIP limits. |
 | `download_path` | unset | Download directory (absolute; defaults to `<music dir>/cnmplayer/`, falling back to `~/Music/cnmplayer/`); an empty value or the literal `Null` (case-insensitive) disables downloads |
 | `playback_memory` | `false` | Persist and restore the queue, index and repeat mode |
 | `eq_bands_db` | 10 × `0.0` | EQ gains in dB, edited from the fullscreen EQ modal |

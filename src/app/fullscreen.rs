@@ -295,10 +295,6 @@ impl App {
     }
 
     pub(crate) async fn fullscreen_apply_config_sync(&mut self, mut config: Config) {
-        config.audio_quality = config.audio_quality.clamp_for_vip(self.vip_audio_unlocked);
-        config.download_audio_quality = config
-            .download_audio_quality
-            .clamp_for_vip(self.vip_audio_unlocked);
         config.page_lyrics_pos_x = config.page_lyrics_pos_x.clamp(0.0, 1.0);
         config.page_lyrics_pos_y = config.page_lyrics_pos_y.clamp(0.0, 1.0);
         config.lyric_frame_divisor = config.lyric_frame_divisor.clamp(1, 8);

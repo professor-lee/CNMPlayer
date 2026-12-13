@@ -632,11 +632,14 @@ impl App {
 
         let generation = self.playback.playback_generation.wrapping_add(1);
         self.playback.playback_generation = generation;
-        let quality = self.config.audio_quality.as_api_level().to_string();
+        let quality = self
+            .config
+            .playback_quality(self.vip_audio_unlocked)
+            .as_api_level();
         let path = self
             .playback
             .audio_player
-            .cached_song_path(&track.song_id, &quality);
+            .cached_song_path(&track.song_id, quality);
         let cache_maintenance = self.playback.audio_player.cache_maintenance();
         let cache_lease = cache_maintenance.protect(path.clone());
         let api = self.api.clone();
@@ -685,9 +688,8 @@ impl App {
                 let source: UrlSource = Box::new(move || {
                     let mut api = api.clone();
                     let song_id = song_id.clone();
-                    let quality = quality.clone();
                     Box::pin(
-                        async move { api.song_stream_url_with_quality(&song_id, &quality).await },
+                        async move { api.song_stream_url_with_quality(&song_id, quality).await },
                     )
                 });
                 let origin = Origin::new(http, cookie, None, source, RetryPolicy::DEFAULT)

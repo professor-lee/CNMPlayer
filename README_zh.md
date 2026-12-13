@@ -110,7 +110,8 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 - 入口：主程序单曲行上的下载按钮、全屏页标题行爱心左侧的按钮、`Ctrl+Alt+D`（主程序）与 `Ctrl+D`（全屏页）；再按一次会取消下载并删掉半成品文件
 - 下载按顺序逐个执行。每次尝试使用独立临时文件，不覆盖已存在的目标文件。连续 15 秒未收到音频数据时重试，含首次在内最多尝试三次。
 - 文件名 `标题 - 作者 - 专辑.<mp3|flac>`，并写入标签：标题、作者、专辑、曲目号、日期、内嵌封面与歌词（无损写 Vorbis Comment，mp3 写 ID3v2）
-- 设置弹窗的「下载设置」可调下载音质与下载路径：绝对路径生效；留空或填字面量 `Null` 即禁用下载（界面不再显示下载入口，「音质」灰置）
+- 「下载设置」默认选择「跟随播放音质」，每次发起下载时使用当时的播放音质。也可以单独指定下载档位。已有的固定档位保持不变，恢复默认后改为跟随播放音质。
+- 下载路径须为绝对路径；留空或填字面量 `Null` 即禁用下载（界面不再显示下载入口，「音质」灰置）。
 
 ### 可视化
 
@@ -270,8 +271,8 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 | `scrobble` | `false` | 通用设置 → 听歌上报：切歌、播放停止与退出时，把 20 秒以上的实际收听时长（暂停不计）上报网易云“听歌排行”；可能存在风控风险 |
 | `mpris_name` | `""` | 通用设置 → MPRIS服务名称（仅 Linux）：支持纯文本及 `@play`（当前曲名，暂停保留）；留空或无当前曲名时使用 `CNMPlayer`。Windows 与 macOS 上没有这一行：SMTC 的来源名取自应用注册信息，控制中心显示的应用名由系统按进程决定，都不读取这一项 |
 | `default_opening_title` | `""` | 替换登录页与加载页的 ASCII 标题，支持 `\n` |
-| `audio_quality` | `exhigh` | `standard`、`higher`、`exhigh`、`lossless`、`hires`、`jyeffect`、`sky`、`dolby`、`jymaster`；非 VIP 账号会被限制到 `exhigh` |
-| `download_audio_quality` | `exhigh` | 下载音质：与 `audio_quality` 同一套可选值，同样按 VIP 权限放开 |
+| `audio_quality` | `exhigh` | `standard`、`higher`、`exhigh`、`lossless`、`hires`、`jyeffect`、`sky`、`dolby`、`jymaster`；未确认 VIP 权限时最高使用 `exhigh`，不会改写偏好 |
+| `download_audio_quality` | `follow` | `follow` 跟随播放音质，或指定 `audio_quality` 的任一固定档位；同样受 VIP 权限限制 |
 | `download_path` | 未设置 | 下载目录（绝对路径，默认 `<系统音乐目录>/cnmplayer/`，没有音乐目录时回退 `~/Music/cnmplayer/`）；留空或填字面量 `Null`（不区分大小写）表示显式禁用下载 |
 | `playback_memory` | `false` | 持久化并恢复队列、索引与循环模式 |
 | `eq_bands_db` | 10 个 `0.0` | 均衡器各段增益（dB），在全屏 EQ 弹窗中调整 |
