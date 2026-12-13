@@ -31,7 +31,7 @@ enum Item {
     },
     Flush {
         epoch: u64,
-        done: Sender<Option<String>>,
+        done: Sender<Vec<String>>,
     },
     Shutdown(Sender<()>),
 }
@@ -134,7 +134,9 @@ impl PersistenceWorker {
         submit_latest(&self.shared, key, Box::new(job))
     }
 
-    pub fn flush(&self) -> Result<()> {
+    /// `Err` means the barrier failed. On success, report each untaken job
+    /// failure in order, including equal messages from distinct sources.
+    pub fn flush(&self) -> Result<Vec<String>> {
         let _barrier_guard = self.shared.barrier.lock();
         let (done_tx, done_rx) = mpsc::channel();
         {
@@ -152,10 +154,9 @@ impl PersistenceWorker {
             });
             self.shared.wake.notify_one();
         }
-        let error = done_rx
+        done_rx
             .recv()
-            .map_err(|_| anyhow!("persistence worker stopped"))?;
-        error.map_or(Ok(()), |error| Err(anyhow!("{error}")))
+            .map_err(|_| anyhow!("persistence worker stopped"))
     }
 }
 
@@ -292,21 +293,14 @@ fn worker_loop(shared: &Arc<Shared>) {
             Item::Ordinary { epoch, job } => run_job(shared, epoch, None, job),
             Item::Keyed { epoch, key, job } => run_job(shared, epoch, Some(key), job),
             Item::Flush { epoch, done } => {
-                let error = {
-                    let mut state = shared.state.lock();
-                    let mut messages = Vec::new();
-                    state.errors.retain_mut(|entry| {
-                        if entry.epoch != epoch {
-                            return true;
-                        }
-                        if !entry.reported {
-                            messages.push(std::mem::take(&mut entry.message));
-                        }
-                        false
-                    });
-                    (!messages.is_empty()).then(|| messages.join("; "))
-                };
-                let _ = done.send(error);
+                let failures = shared
+                    .state
+                    .lock()
+                    .errors
+                    .extract_if(.., |entry| entry.epoch == epoch)
+                    .filter_map(|entry| (!entry.reported).then_some(entry.message))
+                    .collect();
+                let _ = done.send(failures);
             }
             Item::Shutdown(done) => {
                 let _ = done.send(());

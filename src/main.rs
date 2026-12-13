@@ -357,6 +357,12 @@ async fn run() -> Result<()> {
         app.shutdown_downloads().await;
     }
     let persistence_result = app.flush_persistence();
+    // app_main 只报告返回的首个错误；不能因此漏掉退出时最后一条写盘失败。
+    if (run_result.is_err() || restore_result.is_err())
+        && let Err(error) = &persistence_result
+    {
+        status::error(format!("{error:#}"));
+    }
     run_result?;
     restore_result?;
     persistence_result

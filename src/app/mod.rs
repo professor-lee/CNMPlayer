@@ -450,11 +450,24 @@ impl App {
         self.session_archive.submit(&self.persistence, None);
     }
 
-    /// 退出时写完排队的存档；尚未报告过的失败与运行中的保存失败同一文案。
+    fn save_failure(&self, error: impl std::fmt::Display) -> String {
+        format!("{}: {error}", self.lang_text("保存失败", "Save failed"))
+    }
+
+    /// 退出时只补报运行中未取走的失败；不同任务的同文案由 status 统一计数。
     pub(crate) fn flush_persistence(&self) -> Result<()> {
-        self.persistence.flush().map_err(|error| {
-            anyhow::anyhow!("{}: {error}", self.lang_text("保存失败", "Save failed"))
-        })
+        let failures = self
+            .persistence
+            .flush()
+            .map_err(|error| anyhow::anyhow!(self.save_failure(error)))?;
+        // main 会把返回的错误记入同一份报告。留最后一条给它，保留失败退出码和报告顺序。
+        let Some((last, earlier)) = failures.split_last() else {
+            return Ok(());
+        };
+        for error in earlier {
+            status::error(self.save_failure(error));
+        }
+        Err(anyhow::anyhow!(self.save_failure(last)))
     }
 
     pub(crate) fn apply_theme(&mut self, next: Theme) {
@@ -485,10 +498,7 @@ impl App {
 
     pub(crate) async fn tick(&mut self) {
         if let Some(error) = self.persistence.take_unreported_error() {
-            status::error(format!(
-                "{}: {error}",
-                self.lang_text("保存失败", "Save failed")
-            ));
+            status::error(self.save_failure(error));
         }
         self.tick_audio().await;
         self.tick_cover_fetch();

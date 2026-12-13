@@ -21,7 +21,7 @@ fn flush_waits_for_ordered_jobs_and_reports_failures() {
             Err(anyhow::anyhow!("expected failure"))
         })
         .unwrap();
-    assert!(worker.flush().is_err());
+    assert_eq!(worker.flush().unwrap(), ["expected failure"]);
     assert_eq!(*seen.lock(), vec![1, 2]);
 }
 
@@ -46,7 +46,7 @@ fn background_failure_is_reported_once_across_take_and_flush() {
     assert_eq!(worker.take_unreported_error().as_deref(), Some("disk full"));
     assert_eq!(worker.take_unreported_error(), None);
     // 已经报告过的失败不再由退出时的 flush 重复报告。
-    assert!(worker.flush().is_ok());
+    assert!(worker.flush().unwrap().is_empty());
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn keyed_updates_keep_latest_value_and_move_to_tail() {
         .unwrap();
 
     gate_tx.send(()).unwrap();
-    worker.flush().unwrap();
+    assert!(worker.flush().unwrap().is_empty());
     assert_eq!(*events.lock(), vec!["ordinary", "session", "config:new"]);
 }
 
@@ -114,7 +114,7 @@ fn flush_does_not_merge_keyed_updates_across_barrier() {
     worker
         .enqueue_latest(PersistenceKey::Config, move || {
             old.lock().push("config:before".to_string());
-            Ok(())
+            Err(anyhow::anyhow!("before"))
         })
         .unwrap();
 
@@ -147,14 +147,14 @@ fn flush_does_not_merge_keyed_updates_across_barrier() {
         worker
             .enqueue_latest(PersistenceKey::Config, move || {
                 new.lock().push("config:after".to_string());
-                Ok(())
+                Err(anyhow::anyhow!("after"))
             })
             .unwrap();
         gate_tx.send(()).unwrap();
-        assert!(flush.join().unwrap().is_ok());
+        assert_eq!(flush.join().unwrap().unwrap(), ["before"]);
     });
 
-    worker.flush().unwrap();
+    assert_eq!(worker.flush().unwrap(), ["after"]);
     assert_eq!(
         *events.lock(),
         vec!["ordinary", "config:before", "config:after"]
@@ -211,12 +211,10 @@ fn multiple_save_failures_survive_a_single_flush_and_are_not_repeated() {
         .unwrap();
     rx.recv().unwrap();
     assert_eq!(worker.take_unreported_error().as_deref(), Some("cover"));
-    assert_eq!(
-        worker.flush().unwrap_err().to_string(),
-        "denied; denied; storage"
-    );
+    // 会话和配置各失败一次，退出报告应把同文案计为两次，而不是拼成一条。
+    assert_eq!(worker.flush().unwrap(), ["denied", "denied", "storage"]);
     assert!(worker.take_unreported_error().is_none());
-    worker.flush().unwrap();
+    assert!(worker.flush().unwrap().is_empty());
 }
 
 #[test]
