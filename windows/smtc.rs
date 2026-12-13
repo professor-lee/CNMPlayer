@@ -8,7 +8,8 @@
 //! 需要的 HWND；这里借一个只用来承载 SMTC 的 `MediaPlayer`（关闭其命令管理器，按钮事件全部
 //! 转给宿主），Windows 10 1607 起可用。SMTC 对象放在专用线程里，绝不阻塞 UI。
 
-use super::{ControlSender, MetadataUpdate, MprisControlEvent, MprisSyncPayload, PendingSnapshot};
+use self::sync::SyncState;
+use super::{ControlSender, MprisControlEvent, MprisSyncPayload, PendingSnapshot};
 use crate::app::playback_controller::{PlaybackRuntimeState, PlaybackTrack};
 use crate::data::config::CacheConfig;
 use crate::render::wake::WakeSignal;
@@ -27,6 +28,9 @@ use windows::Storage::Streams::{
     DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
 };
 use windows::core::{HSTRING, Ref, Result};
+
+#[path = "smtc/sync.rs"]
+mod sync;
 
 pub struct MprisBridge {
     tx: Sender<()>,
@@ -94,8 +98,7 @@ struct Session {
     // SMTC 属于这个 MediaPlayer，必须与之同生命周期。
     _player: MediaPlayer,
     smtc: SystemMediaTransportControls,
-    status: MediaPlaybackStatus,
-    duration: TimeSpan,
+    state: SyncState,
 }
 
 impl Session {
@@ -140,85 +143,73 @@ impl Session {
         Ok(Self {
             _player: player,
             smtc,
-            status: MediaPlaybackStatus::Closed,
-            duration: TimeSpan::default(),
+            state: SyncState::default(),
         })
     }
 
     fn apply(&mut self, payload: MprisSyncPayload) -> Result<()> {
-        let status = match (&payload.metadata, payload.playback) {
-            (MetadataUpdate::Clear, _) => MediaPlaybackStatus::Closed,
-            (MetadataUpdate::Unchanged, _) if self.status == MediaPlaybackStatus::Closed => {
-                return Ok(());
-            }
-            (_, PlaybackRuntimeState::Playing) => MediaPlaybackStatus::Playing,
-            (_, PlaybackRuntimeState::Paused) => MediaPlaybackStatus::Paused,
-            (_, PlaybackRuntimeState::Stopped) => MediaPlaybackStatus::Stopped,
-        };
-        if self.status != status {
-            self.smtc.SetPlaybackStatus(status)?;
-            self.status = status;
-        }
-
-        match payload.metadata {
-            MetadataUpdate::Unchanged => {}
-            MetadataUpdate::Set(track) => {
-                self.duration = TimeSpan {
-                    Duration: track.duration_ms.max(0).saturating_mul(10_000),
-                };
-                self.set_metadata(&track)?;
-            }
-            MetadataUpdate::Clear => {
-                self.duration = TimeSpan::default();
-                let updater = self.smtc.DisplayUpdater()?;
-                updater.ClearAll()?;
-                updater.Update()?;
-                return self.set_timeline(Duration::ZERO);
-            }
-        }
-
-        self.set_timeline(payload.position)
-    }
-
-    fn set_metadata(&self, track: &PlaybackTrack) -> Result<()> {
-        let updater = self.smtc.DisplayUpdater()?;
-        updater.ClearAll()?;
-        updater.SetType(MediaPlaybackType::Music)?;
-
-        let music = updater.MusicProperties()?;
-        music.SetTitle(&HSTRING::from(track.title.trim()))?;
-        music.SetArtist(&HSTRING::from(track.artist.trim()))?;
-        music.SetAlbumArtist(&HSTRING::from(track.artist.trim()))?;
-        music.SetAlbumTitle(&HSTRING::from(track.album.trim()))?;
-
-        let cover = track
-            .cover
-            .as_deref()
-            .filter(|bytes| !bytes.is_empty())
-            .map(thumbnail);
-        commit_metadata(
-            cover,
-            |reference| updater.SetThumbnail(reference),
-            || updater.Update(),
+        let smtc = &self.smtc;
+        self.state.apply(
+            payload,
+            |status| {
+                smtc.SetPlaybackStatus(match status {
+                    None => MediaPlaybackStatus::Closed,
+                    Some(PlaybackRuntimeState::Playing) => MediaPlaybackStatus::Playing,
+                    Some(PlaybackRuntimeState::Paused) => MediaPlaybackStatus::Paused,
+                    Some(PlaybackRuntimeState::Stopped) => MediaPlaybackStatus::Stopped,
+                })
+            },
+            |track| set_metadata(smtc, track),
+            |position, ticks| set_timeline(smtc, position, TimeSpan { Duration: ticks }),
         )
     }
+}
 
-    fn set_timeline(&self, position: Duration) -> Result<()> {
-        let position = i64::try_from(position.as_micros().saturating_mul(10)).unwrap_or(i64::MAX);
-        let position = if self.duration.Duration > 0 {
-            position.min(self.duration.Duration)
-        } else {
-            position
-        };
+fn set_metadata(smtc: &SystemMediaTransportControls, track: Option<&PlaybackTrack>) -> Result<()> {
+    let updater = smtc.DisplayUpdater()?;
+    updater.ClearAll()?;
+    let Some(track) = track else {
+        return updater.Update();
+    };
+    updater.SetType(MediaPlaybackType::Music)?;
 
-        let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
-        timeline.SetStartTime(TimeSpan::default())?;
-        timeline.SetMinSeekTime(TimeSpan::default())?;
-        timeline.SetEndTime(self.duration)?;
-        timeline.SetMaxSeekTime(self.duration)?;
-        timeline.SetPosition(TimeSpan { Duration: position })?;
-        self.smtc.UpdateTimelineProperties(&timeline)
-    }
+    let music = updater.MusicProperties()?;
+    music.SetTitle(&HSTRING::from(track.title.trim()))?;
+    music.SetArtist(&HSTRING::from(track.artist.trim()))?;
+    music.SetAlbumArtist(&HSTRING::from(track.artist.trim()))?;
+    music.SetAlbumTitle(&HSTRING::from(track.album.trim()))?;
+
+    let cover = track
+        .cover
+        .as_deref()
+        .filter(|bytes| !bytes.is_empty())
+        .map(thumbnail);
+    commit_metadata(
+        cover,
+        |reference| updater.SetThumbnail(reference),
+        || updater.Update(),
+    )
+}
+
+fn set_timeline(
+    smtc: &SystemMediaTransportControls,
+    position: Duration,
+    duration: TimeSpan,
+) -> Result<()> {
+    let position = i64::try_from(position.as_micros().saturating_mul(10)).unwrap_or(i64::MAX);
+    let position = if duration.Duration > 0 {
+        position.min(duration.Duration)
+    } else {
+        position
+    };
+
+    let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
+    timeline.SetStartTime(TimeSpan::default())?;
+    timeline.SetMinSeekTime(TimeSpan::default())?;
+    timeline.SetEndTime(duration)?;
+    timeline.SetMaxSeekTime(duration)?;
+    timeline.SetPosition(TimeSpan { Duration: position })?;
+    smtc.UpdateTimelineProperties(&timeline)
 }
 
 /// 创建缩略图和向 SMTC 设置缩略图都可能失败，均不应阻断文本提交。

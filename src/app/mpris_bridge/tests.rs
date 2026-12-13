@@ -4,6 +4,11 @@ use crate::render::wake::WakeSignal;
 use std::sync::Arc;
 use std::time::Duration;
 
+// WinRT 适配层只在 Windows 编译；提交与重试顺序可在所有平台验证。
+#[cfg(not(windows))]
+#[path = "../../../windows/smtc/sync.rs"]
+mod smtc_sync;
+
 fn song(id: &str) -> MetadataUpdate {
     MetadataUpdate::Set(PlaybackTrack {
         song_id: id.into(),
