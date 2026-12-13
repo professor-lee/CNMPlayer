@@ -267,14 +267,14 @@ impl App {
                     self.scroll_settings_modal(false);
                     return;
                 }
-                self.handle_content_scroll(col, row, false).await;
+                self.handle_content_scroll(col, row, false);
             }
             MouseEventKind::ScrollDown => {
                 if self.overlay.is_some() {
                     self.scroll_settings_modal(true);
                     return;
                 }
-                self.handle_content_scroll(col, row, true).await;
+                self.handle_content_scroll(col, row, true);
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if matches!(self.overlay, Some(Overlay::SearchBox)) {
@@ -386,7 +386,7 @@ impl App {
         .any(|rect| rect.contains(col, row))
     }
 
-    async fn handle_content_scroll(&mut self, col: u16, row: u16, forward: bool) {
+    fn handle_content_scroll(&mut self, col: u16, row: u16, forward: bool) {
         if self.overlay.is_some() || self.player_bar_contains(col, row) {
             return;
         }
@@ -394,7 +394,7 @@ impl App {
         match self.page {
             Page::Search => {
                 if forward {
-                    self.advance_search_focus().await;
+                    self.advance_search_focus(1);
                 } else {
                     let _ = self.search.focus_prev();
                 }
@@ -590,7 +590,7 @@ impl App {
             Overlay::SettingsLyrics => self.handle_settings_lyrics_key(key),
             Overlay::SettingsDownload => self.handle_settings_download_key(key).await,
             Overlay::SettingsAbout => self.handle_settings_about_key(key),
-            Overlay::SearchBox => self.handle_search_box_key(key).await,
+            Overlay::SearchBox => self.handle_search_box_key(key),
         }
     }
 
@@ -654,7 +654,7 @@ impl App {
                 self.should_quit = true;
             }
             KeybindAction::PageUp => self.quick_page_up_hotkey().await,
-            KeybindAction::PageDown => self.quick_page_down_hotkey().await,
+            KeybindAction::PageDown => self.quick_page_down_hotkey(),
             KeybindAction::Prev => self.play_previous_hotkey().await,
             KeybindAction::Next => self.play_next_hotkey().await,
             KeybindAction::TogglePlayPause => self.toggle_play_pause_hotkey().await,
@@ -699,21 +699,9 @@ impl App {
         }
     }
 
-    async fn quick_page_down_hotkey(&mut self) {
+    fn quick_page_down_hotkey(&mut self) {
         match self.page {
-            Page::Search => {
-                let step = self.search.page_items();
-                for _ in 0..step {
-                    let before_idx = self.search.focused_idx;
-                    let before_len = self.search.results().len();
-                    self.advance_search_focus().await;
-                    if self.search.focused_idx == before_idx
-                        && self.search.results().len() == before_len
-                    {
-                        break;
-                    }
-                }
-            }
+            Page::Search => self.advance_search_focus(self.search.page_items()),
             Page::Playlist => {
                 let step = self.browse.playlist.visible_rows.max(1);
                 for _ in 0..step {

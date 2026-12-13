@@ -1,6 +1,7 @@
 use super::App;
 use super::Overlay;
 use super::Page;
+use super::api::ApiState;
 use super::author::AuthorFetchTask;
 use super::author::AuthorState;
 use super::author::fetch_author_page_by_id;
@@ -18,25 +19,28 @@ use super::response::first_non_empty;
 use super::response::parse_usize_value;
 use super::response::parse_value_as_string;
 use super::response::response_code;
-use super::response::response_message;
 use super::text::char_count;
 use super::text::char_index_for_display_column;
+use super::text::lang_text;
 use super::tracks::format_duration;
 use super::tracks::parse_artists;
+use crate::data::config::Language;
 use crate::render::motion::Curve;
+use crate::render::wake::WakeSignal;
 use crate::status;
-use anyhow::Result;
-use anyhow::anyhow;
+use compio::runtime::JoinHandle;
 use cria::ApiResponse;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
+use futures::channel::oneshot;
 use serde_json::Value;
 use std::ops::Range;
 use std::time::Duration;
 use std::time::Instant;
 
 const SEARCH_RESULT_PAGE_SIZE: usize = 100;
+const SEARCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 无后缀（混合）搜索里作者 / 歌单分区只取最相关的少量条目，不参与分页。
 const MIXED_AUX_RESULT_LIMIT: usize = 5;
@@ -124,7 +128,7 @@ impl SearchScope {
         }
     }
 
-    /// NCM cloudsearch 的 `type`；`Mixed` 由 `execute_search` 拆成多请求，没有单一 id。
+    /// NCM cloudsearch 的 `type`；`Mixed` 首屏拆成多请求，没有单一 id。
     pub(super) fn search_type(self) -> Option<i32> {
         match self {
             Self::Mixed => None,
@@ -135,13 +139,13 @@ impl SearchScope {
         }
     }
 
-    pub(super) fn display_name(self) -> &'static str {
+    fn display_name(self, language: Language) -> &'static str {
         match self {
-            Self::Mixed => "综合",
-            Self::Single => "单曲",
-            Self::Album => "专辑",
-            Self::Author => "作者",
-            Self::Playlist => "歌单",
+            Self::Mixed => lang_text(language, "综合", "Mixed"),
+            Self::Single => lang_text(language, "单曲", "Songs"),
+            Self::Album => lang_text(language, "专辑", "Albums"),
+            Self::Author => lang_text(language, "作者", "Artists"),
+            Self::Playlist => lang_text(language, "歌单", "Playlists"),
         }
     }
 }
@@ -240,34 +244,192 @@ fn followed_author_has_more(page: &FollowedAuthorPage, next_offset: usize) -> bo
     page.fetched_count >= SEARCH_RESULT_PAGE_SIZE
 }
 
-/// 混合搜索的辅助分区：请求失败或非 200 时退化为空分区（该分区不显示），
-/// 不影响单曲分区，也不把整次搜索判为失败。
-fn parse_optional_search_section(
-    response: Result<ApiResponse>,
-    scope: SearchScope,
-) -> Vec<SearchItem> {
-    match response {
-        Ok(response) if response_code(&response) == 200 => parse_search_items(&response, scope),
-        Ok(response) => {
-            log::warn!(
-                "{} 分区搜索失败({}): {}",
-                scope.display_name(),
-                response_code(&response),
-                response_message(&response)
-            );
-            Vec::new()
-        }
-        Err(err) => {
-            log::warn!("{} 分区搜索失败: {}", scope.display_name(), err);
-            Vec::new()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchRequest {
+    First,
+    /// advance 是已越过当前列表末尾、等下一页到达后再执行的移动量。
+    More {
+        offset: usize,
+        advance: usize,
+    },
+}
+
+#[derive(Debug)]
+enum SearchError {
+    Timeout,
+    Network(anyhow::Error),
+    Rejected(i64, Option<String>),
+    Interrupted,
+}
+
+impl SearchError {
+    fn message(&self, language: Language) -> String {
+        match self {
+            Self::Timeout => lang_text(language, "请求超时", "Request timed out").to_string(),
+            Self::Network(error) => format!(
+                "{}: {error}",
+                lang_text(language, "网络请求失败", "Network request failed")
+            ),
+            Self::Rejected(code, message) => format!(
+                "{}({code}): {}",
+                lang_text(language, "请求失败", "Request failed"),
+                message.as_deref().unwrap_or_else(|| lang_text(
+                    language,
+                    "未知错误",
+                    "Unknown error"
+                ))
+            ),
+            Self::Interrupted => lang_text(
+                language,
+                "搜索任务异常结束",
+                "Search task ended unexpectedly",
+            )
+            .to_string(),
         }
     }
+}
+
+#[derive(Default)]
+struct SearchPage {
+    items: Vec<SearchItem>,
+    next_offset: usize,
+    has_more: bool,
+    warnings: Vec<(SearchScope, SearchError)>,
+}
+
+// 搜索结果包含不可克隆的封面状态，只有搜索页一个消费者。句柄与单次结果通道
+// 同属控制器；替换查询、离页或登出时丢弃句柄即取消任务，旧通道不会被复用。
+struct PendingSearch {
+    generation: u64,
+    request: SearchRequest,
+    rx: oneshot::Receiver<Result<SearchPage, SearchError>>,
+    _task: JoinHandle<()>,
+}
+
+async fn search_response(
+    timeout: Duration,
+    request: impl Future<Output = anyhow::Result<ApiResponse>>,
+) -> Result<ApiResponse, SearchError> {
+    let response = compio::time::timeout(timeout, request)
+        .await
+        .map_err(|_| SearchError::Timeout)?
+        .map_err(SearchError::Network)?;
+    let code = response_code(&response);
+    if code != 200 {
+        return Err(SearchError::Rejected(
+            code,
+            first_non_empty(&response.body, &["/msg", "/message"]),
+        ));
+    }
+    Ok(response)
+}
+
+fn parse_search_page(
+    response: &ApiResponse,
+    keywords: &str,
+    scope: SearchScope,
+    offset: usize,
+) -> SearchPage {
+    if is_followed_author_query(keywords, scope) {
+        let page = parse_followed_author_page(response);
+        // 接口的偏移按原始返回数推进，而非成功解析的作者数。
+        let next_offset = offset.saturating_add(page.fetched_count);
+        return SearchPage {
+            has_more: followed_author_has_more(&page, next_offset),
+            next_offset,
+            items: page.items,
+            ..SearchPage::default()
+        };
+    }
+    let items = parse_search_items(response, scope);
+    SearchPage {
+        next_offset: offset.saturating_add(items.len()),
+        has_more: items.len() >= SEARCH_RESULT_PAGE_SIZE,
+        items,
+        ..SearchPage::default()
+    }
+}
+
+/// 辅助分区失败不影响单曲；游标只统计末尾的单曲分区。
+fn merge_mixed_search(
+    songs: Result<ApiResponse, SearchError>,
+    artists: Result<ApiResponse, SearchError>,
+    playlists: Result<ApiResponse, SearchError>,
+) -> Result<SearchPage, SearchError> {
+    let songs = songs?;
+    let mut page = SearchPage::default();
+    for (scope, result) in [
+        (SearchScope::Author, artists),
+        (SearchScope::Playlist, playlists),
+    ] {
+        match result {
+            Ok(response) => page.items.extend(parse_search_items(&response, scope)),
+            Err(error) => page.warnings.push((scope, error)),
+        }
+    }
+    let songs = parse_search_items(&songs, SearchScope::Single);
+    page.next_offset = songs.len();
+    page.has_more = songs.len() >= SEARCH_RESULT_PAGE_SIZE;
+    page.items.extend(songs);
+    Ok(page)
+}
+
+async fn fetch_search_page(
+    mut api: ApiState,
+    keywords: String,
+    scope: SearchScope,
+    request: SearchRequest,
+) -> Result<SearchPage, SearchError> {
+    if scope == SearchScope::Mixed && request == SearchRequest::First {
+        let mut artists_api = api.clone();
+        let mut playlists_api = api.clone();
+        // 各自限时；辅助请求超时不能让已成功的单曲请求也变成失败。
+        let (songs, artists, playlists) = futures::join!(
+            search_response(
+                SEARCH_REQUEST_TIMEOUT,
+                api.search(&keywords, 1, SEARCH_RESULT_PAGE_SIZE, 0),
+            ),
+            search_response(
+                SEARCH_REQUEST_TIMEOUT,
+                artists_api.search(&keywords, 100, MIXED_AUX_RESULT_LIMIT, 0),
+            ),
+            search_response(
+                SEARCH_REQUEST_TIMEOUT,
+                playlists_api.search(&keywords, 1000, MIXED_AUX_RESULT_LIMIT, 0),
+            ),
+        );
+        return merge_mixed_search(songs, artists, playlists);
+    }
+
+    let offset = match request {
+        SearchRequest::First => 0,
+        SearchRequest::More { offset, .. } => offset,
+    };
+    let page_scope = match scope {
+        SearchScope::Mixed => SearchScope::Single,
+        other => other,
+    };
+    let response = search_response(SEARCH_REQUEST_TIMEOUT, async {
+        if is_followed_author_query(&keywords, page_scope) {
+            api.artist_sublist(SEARCH_RESULT_PAGE_SIZE, offset).await
+        } else {
+            api.search(
+                &keywords,
+                page_scope.search_type().unwrap_or(1),
+                SEARCH_RESULT_PAGE_SIZE,
+                offset,
+            )
+            .await
+        }
+    })
+    .await?;
+    Ok(parse_search_page(&response, &keywords, page_scope, offset))
 }
 
 /// 分区解析器：把 `result.<key>` 的数组转成条目。
 type SearchSectionParser = fn(&[Value]) -> Vec<SearchItem>;
 
-/// 按 scope 取对应分区并解析。`Mixed` 没有单一条目种类（由 `execute_mixed_search` 合并三段）。
+/// 按 scope 取对应分区并解析。`Mixed` 没有单一条目种类（由 `merge_mixed_search` 合并三段）。
 fn parse_search_items(response: &ApiResponse, scope: SearchScope) -> Vec<SearchItem> {
     let Some(result) = response.body.get("result") else {
         return Vec::new();
@@ -433,38 +595,65 @@ fn parse_playlist_items(items: &[Value]) -> Vec<SearchItem> {
 }
 
 impl App {
-    pub(super) async fn advance_search_focus(&mut self) {
-        if self.search.is_empty() {
-            return;
+    pub(super) fn advance_search_focus(&mut self, steps: usize) {
+        if let Some(request) = self.search.advance(steps) {
+            self.dispatch_search_page(request);
         }
+    }
 
-        if self.search.focus_next() {
-            if self.search.focused_idx + 1 == self.search.results().len() {
-                match self.load_more_search_results().await {
-                    Ok(_) => {}
-                    Err(err) => {
-                        status::error(format!(
-                            "{}: {err}",
-                            self.lang_text("加载更多失败", "Failed to load more results")
-                        ));
+    fn dispatch_search_page(&mut self, request: SearchRequest) {
+        let (keywords, _) = parse_search_input(&self.search.query);
+        let fetch = fetch_search_page(self.api.clone(), keywords, self.search.scope, request);
+        self.search.start(request, self.wake.clone(), fetch);
+    }
+
+    pub(super) fn tick_search_fetch(&mut self) {
+        let active = self.page == Page::Search && !self.should_quit;
+        let Some((request, result)) = self.search.poll(active) else {
+            return;
+        };
+        let language = self.config.language;
+        let mut page = match result {
+            Ok(page) => page,
+            Err(error) => {
+                // 首屏派发时已经清空旧结果；分页失败不改变列表、游标或重试资格。
+                let action = match request {
+                    SearchRequest::First => self.lang_text("搜索失败", "Search failed"),
+                    SearchRequest::More { .. } => {
+                        self.lang_text("加载更多失败", "Failed to load more results")
                     }
-                }
+                };
+                status::error(format!("{action}: {}", error.message(language)));
+                return;
             }
-            return;
+        };
+        for (scope, error) in &page.warnings {
+            log::warn!(
+                "{} {}: {}",
+                scope.display_name(language),
+                self.lang_text("分区搜索失败", "section search failed"),
+                error.message(language)
+            );
         }
-
-        let before = self.search.results().len();
-        match self.load_more_search_results().await {
-            Ok(added) if added > 0 => {
-                self.search.set_focus(before);
+        // 只有仍属于当前页面的结果才允许派发头像请求。
+        self.load_search_item_covers(&mut page.items);
+        let exhausted = page.items.is_empty() && !page.has_more;
+        let next = self.search.apply_page(request, page);
+        let scope = self.search.scope.display_name(language);
+        let count = self.search.len();
+        let message = match (language, request) {
+            (Language::Zh, SearchRequest::First) => format!("{scope} 搜索完成，共 {count} 条"),
+            (Language::En, SearchRequest::First) => {
+                format!("{scope} search complete: {count} results")
             }
-            Ok(_) => {}
-            Err(err) => {
-                status::error(format!(
-                    "{}: {err}",
-                    self.lang_text("加载更多失败", "Failed to load more results")
-                ));
-            }
+            (Language::Zh, _) if exhausted => format!("{scope} 搜索结果已全部加载，共 {count} 条"),
+            (Language::En, _) if exhausted => format!("{scope}: all {count} results loaded"),
+            (Language::Zh, _) => format!("{scope} 已加载 {count} 条"),
+            (Language::En, _) => format!("{scope}: {count} results loaded"),
+        };
+        status::info(message);
+        if let Some(next) = next {
+            self.dispatch_search_page(next);
         }
     }
 
@@ -615,7 +804,7 @@ impl App {
         }
     }
 
-    pub(super) async fn handle_search_box_key(&mut self, key: KeyEvent) {
+    pub(super) fn handle_search_box_key(&mut self, key: KeyEvent) {
         // 可输入的字符优先当作文本，即使搜索框键被重绑成单个字母也能正常打字。
         let typed_char = matches!(key.code, KeyCode::Char(_))
             && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT);
@@ -627,7 +816,7 @@ impl App {
 
         match key.code {
             KeyCode::Esc => self.close_overlay(),
-            KeyCode::Enter => self.execute_search_from_box().await,
+            KeyCode::Enter => self.execute_search_from_box(),
             KeyCode::Backspace => self.input.backspace(),
             KeyCode::Delete => self.input.delete(),
             KeyCode::Left => self.input.move_cursor(-1),
@@ -708,10 +897,11 @@ impl App {
     pub(super) async fn handle_search_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Left => {
+                self.search.pending = None;
                 self.page = self.search_return_page;
             }
             KeyCode::Tab | KeyCode::Down => {
-                self.advance_search_focus().await;
+                self.advance_search_focus(1);
             }
             KeyCode::BackTab | KeyCode::Up => {
                 let _ = self.search.focus_prev();
@@ -735,128 +925,25 @@ impl App {
         self.overlay = Some(Overlay::SearchBox);
     }
 
-    async fn execute_search_from_box(&mut self) {
+    fn execute_search_from_box(&mut self) {
         let raw_query = self.input.search_box_input.trim().to_string();
-        let (keywords, filter) = parse_search_input(&raw_query);
-        if keywords.is_empty() && !is_followed_author_query(&keywords, filter) {
+        let (keywords, scope) = parse_search_input(&raw_query);
+        if keywords.is_empty() && !is_followed_author_query(&keywords, scope) {
             status::info(self.lang_text("请输入搜索关键词", "Please enter search keywords"));
             return;
         }
 
-        self.search.query = raw_query;
-        if let Err(err) = self.execute_search().await {
-            status::error(format!(
-                "{}: {err}",
-                self.lang_text("搜索失败", "Search failed")
-            ));
-            self.search.set_results(Vec::new(), 0, false);
+        if self.search.begin_query(raw_query, &keywords, scope) {
+            self.search_item_hits.clear();
+            self.search_item_download_hits.clear();
+            self.last_content_click = None;
+            let request = SearchRequest::First;
+            let fetch = fetch_search_page(self.api.clone(), keywords, scope, request);
+            self.search.start(request, self.wake.clone(), fetch);
         }
         self.playlist_section_return_snapshot = None;
         self.page = Page::Search;
         self.close_overlay();
-    }
-
-    async fn execute_search(&mut self) -> Result<()> {
-        let (keywords, scope) = parse_search_input(&self.search.query);
-        let followed_author_query = is_followed_author_query(&keywords, scope);
-        if keywords.is_empty() && !followed_author_query {
-            status::info(self.lang_text("请输入搜索关键词", "Please enter search keywords"));
-            self.search.set_results(Vec::new(), 0, false);
-            return Ok(());
-        }
-
-        self.search.scope = scope;
-        self.search.next_offset = 0;
-        self.search.has_more = true;
-
-        if scope == SearchScope::Mixed {
-            return self.execute_mixed_search(&keywords).await;
-        }
-
-        let response = if followed_author_query {
-            self.api.artist_sublist(SEARCH_RESULT_PAGE_SIZE, 0).await?
-        } else {
-            let search_type = scope.search_type().unwrap_or(1);
-            self.api
-                .search(&keywords, search_type, SEARCH_RESULT_PAGE_SIZE, 0)
-                .await?
-        };
-        let code = response_code(&response);
-        if code != 200 {
-            return Err(anyhow!(
-                "请求失败({}): {}",
-                code,
-                response_message(&response)
-            ));
-        }
-
-        if followed_author_query {
-            let page = parse_followed_author_page(&response);
-            let count = page.items.len();
-            let next_offset = page.fetched_count;
-            let has_more = followed_author_has_more(&page, next_offset);
-            let mut items = page.items;
-            self.load_search_item_covers(&mut items);
-            self.search.set_results(items, next_offset, has_more);
-            status::info(format!(
-                "{} 搜索完成，共 {} 条",
-                scope.display_name(),
-                count
-            ));
-            return Ok(());
-        }
-
-        let mut items = parse_search_items(&response, scope);
-        let count = items.len();
-        self.load_search_item_covers(&mut items);
-        self.search
-            .set_results(items, count, count >= SEARCH_RESULT_PAGE_SIZE);
-        status::info(format!(
-            "{} 搜索完成，共 {} 条",
-            scope.display_name(),
-            count
-        ));
-        Ok(())
-    }
-
-    /// 无后缀搜索：并发拉取作者 / 歌单 / 单曲，按 作者 → 歌单 → 单曲 拼接。
-    /// 辅助分区（作者 / 歌单）失败只让该分区为空，不影响单曲结果；只有分页游标跟着单曲走。
-    async fn execute_mixed_search(&mut self, keywords: &str) -> Result<()> {
-        let mut artists_api = self.api.clone();
-        let mut playlists_api = self.api.clone();
-        let (songs, artists, playlists) = futures::join!(
-            self.api.search(keywords, 1, SEARCH_RESULT_PAGE_SIZE, 0),
-            artists_api.search(keywords, 100, MIXED_AUX_RESULT_LIMIT, 0),
-            playlists_api.search(keywords, 1000, MIXED_AUX_RESULT_LIMIT, 0),
-        );
-
-        let songs = songs?;
-        let code = response_code(&songs);
-        if code != 200 {
-            let message = response_message(&songs);
-            return Err(anyhow!(
-                "{}({}): {}",
-                self.lang_text("请求失败", "Request failed"),
-                code,
-                message
-            ));
-        }
-
-        let mut items = parse_optional_search_section(artists, SearchScope::Author);
-        items.extend(parse_optional_search_section(
-            playlists,
-            SearchScope::Playlist,
-        ));
-        let song_items = parse_search_items(&songs, SearchScope::Single);
-        let song_count = song_items.len();
-        items.extend(song_items);
-
-        self.load_search_item_covers(&mut items);
-        let total = items.len();
-        self.search
-            .set_results(items, song_count, song_count >= SEARCH_RESULT_PAGE_SIZE);
-        status::info(format!("搜索完成，共 {} 条", total));
-        Ok(())
     }
 
     /// 作者条目要渲染头像：结果落定时一次性发起封面请求（复用封面管线）。
@@ -870,115 +957,9 @@ impl App {
             }
         }
     }
-
-    async fn load_more_search_results(&mut self) -> Result<usize> {
-        if !self.search.has_more {
-            return Ok(0);
-        }
-
-        let (keywords, scope) = parse_search_input(&self.search.query);
-        let followed_author_query = is_followed_author_query(&keywords, scope);
-        if keywords.is_empty() && !followed_author_query {
-            return Ok(0);
-        }
-
-        // 混合搜索只有末尾的单曲分区可继续分页；辅助分区固定取最相关若干条。
-        let search_type = if scope == SearchScope::Mixed {
-            1
-        } else {
-            scope.search_type().unwrap_or(1)
-        };
-        let response = if followed_author_query {
-            self.api
-                .artist_sublist(SEARCH_RESULT_PAGE_SIZE, self.search.next_offset)
-                .await?
-        } else {
-            self.api
-                .search(
-                    &keywords,
-                    search_type,
-                    SEARCH_RESULT_PAGE_SIZE,
-                    self.search.next_offset,
-                )
-                .await?
-        };
-        let code = response_code(&response);
-        if code != 200 {
-            return Err(anyhow!(
-                "请求失败({}): {}",
-                code,
-                response_message(&response)
-            ));
-        }
-
-        if followed_author_query {
-            let mut page = parse_followed_author_page(&response);
-            // 追加的条目同样要发起头像请求，否则第二页起的作者卡片没有头像。
-            self.load_search_item_covers(&mut page.items);
-            let fetched_count = page.fetched_count;
-            let added = page.items.len();
-            let next_offset = self.search.next_offset.saturating_add(fetched_count);
-            let has_more = followed_author_has_more(&page, next_offset);
-            self.search.append_results(page.items);
-            self.search.next_offset = next_offset;
-            self.search.has_more = has_more;
-
-            if added == 0 {
-                if self.search.has_more {
-                    status::info(format!(
-                        "{} 已加载 {} 条",
-                        scope.display_name(),
-                        self.search.len()
-                    ));
-                } else {
-                    status::info(format!(
-                        "{} 搜索结果已全部加载，共 {} 条",
-                        scope.display_name(),
-                        self.search.len()
-                    ));
-                }
-                return Ok(0);
-            }
-
-            status::info(format!(
-                "{} 已加载 {} 条",
-                scope.display_name(),
-                self.search.len()
-            ));
-            return Ok(added);
-        }
-
-        // 混合搜索的分页页就是单曲分区。
-        let page_scope = match scope {
-            SearchScope::Mixed => SearchScope::Single,
-            other => other,
-        };
-        let mut items = parse_search_items(&response, page_scope);
-        self.load_search_item_covers(&mut items);
-        let added = self.search.append_results(items);
-        self.search.next_offset = self.search.next_offset.saturating_add(added);
-        self.search.has_more = added >= SEARCH_RESULT_PAGE_SIZE;
-
-        if added == 0 {
-            self.search.has_more = false;
-            status::info(format!(
-                "{} 搜索结果已全部加载，共 {} 条",
-                scope.display_name(),
-                self.search.len()
-            ));
-            return Ok(0);
-        }
-
-        status::info(format!(
-            "{} 已加载 {} 条",
-            scope.display_name(),
-            self.search.len()
-        ));
-        Ok(added)
-    }
 }
 
-/// 搜索页控制器：持有结果、焦点、分页游标和渲染布局索引。
+/// 搜索页控制器：持有结果、焦点、分页游标、在途请求和渲染布局索引。
 pub(crate) struct SearchController {
     pub(super) query: String,
     pub(crate) focused_idx: usize,
@@ -995,6 +976,7 @@ pub(crate) struct SearchController {
     card_total_rows: usize,
     item_ordinals: Vec<usize>,
     generation: u64,
+    pending: Option<PendingSearch>,
 }
 
 impl Default for SearchController {
@@ -1015,11 +997,105 @@ impl Default for SearchController {
             card_total_rows: 0,
             item_ordinals: Vec::new(),
             generation: next_list_generation(),
+            pending: None,
         }
     }
 }
 
 impl SearchController {
+    fn begin_query(&mut self, query: String, keywords: &str, scope: SearchScope) -> bool {
+        let duplicate = self.scope == scope
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.request == SearchRequest::First)
+            && (self.query == query || parse_search_input(&self.query).0 == keywords);
+        self.query = query;
+        if duplicate {
+            return false;
+        }
+        self.scope = scope;
+        self.set_results(Vec::new(), 0, false);
+        true
+    }
+
+    fn start(
+        &mut self,
+        request: SearchRequest,
+        wake: WakeSignal,
+        fetch: impl Future<Output = Result<SearchPage, SearchError>> + 'static,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        let task = compio::runtime::spawn(async move {
+            let result = fetch.await;
+            if tx.send(result).is_ok() {
+                wake.notify();
+            }
+        });
+        self.pending = Some(PendingSearch {
+            generation: self.generation,
+            request,
+            rx,
+            _task: task,
+        });
+    }
+
+    fn poll(&mut self, active: bool) -> Option<(SearchRequest, Result<SearchPage, SearchError>)> {
+        let pending = self.pending.as_mut()?;
+        if !active
+            || pending.generation != self.generation
+            || matches!(pending.request, SearchRequest::More { offset, .. } if offset != self.next_offset)
+        {
+            self.pending = None;
+            return None;
+        }
+        let result = match pending.rx.try_recv() {
+            Ok(result) => result?,
+            Err(_) => Err(SearchError::Interrupted),
+        };
+        let request = pending.request;
+        self.pending = None;
+        Some((request, result))
+    }
+
+    /// 移到末行时预取；已经在末行时才把后续移动记到在途分页上。
+    fn advance(&mut self, mut steps: usize) -> Option<SearchRequest> {
+        if steps == 0 || self.is_empty() {
+            return None;
+        }
+        while steps > 0 && self.focus_next() {
+            steps -= 1;
+        }
+        if !self.has_more || self.focused_idx + 1 != self.len() {
+            return None;
+        }
+        if let Some(pending) = &mut self.pending {
+            if let SearchRequest::More { advance, .. } = &mut pending.request {
+                *advance = advance.saturating_add(steps);
+            }
+            return None;
+        }
+        Some(SearchRequest::More {
+            offset: self.next_offset,
+            advance: steps,
+        })
+    }
+
+    fn apply_page(&mut self, request: SearchRequest, page: SearchPage) -> Option<SearchRequest> {
+        match request {
+            SearchRequest::First => self.set_results(page.items, page.next_offset, page.has_more),
+            SearchRequest::More { advance, .. } => {
+                let added = self.append_results(page.items);
+                self.next_offset = page.next_offset;
+                self.has_more = page.has_more;
+                if added > 0 && advance > 0 {
+                    return self.advance(advance);
+                }
+            }
+        }
+        None
+    }
+
     fn rebuild_layout_index(&mut self) {
         self.compact_layout_index.clear();
         self.card_layout_index.clear();
@@ -1167,6 +1243,14 @@ impl SearchController {
     }
 
     pub(super) fn set_focus(&mut self, index: usize) {
+        // 用户已重新选择焦点：保留预取，但不可再执行此前越界的向下移动。
+        if let Some(PendingSearch {
+            request: SearchRequest::More { advance, .. },
+            ..
+        }) = &mut self.pending
+        {
+            *advance = 0;
+        }
         if self.results.is_empty() {
             self.focused_idx = 0;
             self.scroll_rows = 0;
@@ -1186,12 +1270,9 @@ impl SearchController {
     }
 
     pub(super) fn focus_prev(&mut self) -> bool {
-        if self.results.is_empty() || self.focused_idx == 0 {
-            return false;
-        }
-        self.focused_idx -= 1;
-        self.ensure_focus_visible();
-        true
+        let moved = self.focused_idx > 0;
+        self.set_focus(self.focused_idx.saturating_sub(1));
+        moved
     }
 
     pub(crate) fn set_results(
@@ -1200,6 +1281,7 @@ impl SearchController {
         next_offset: usize,
         has_more: bool,
     ) {
+        self.pending = None;
         self.results = results;
         self.focused_idx = 0;
         self.next_offset = next_offset;

@@ -503,6 +503,7 @@ impl App {
         self.tick_theme_transition(now);
         self.tick_home_sidebar_fetch();
         self.tick_home_sidebar_page_fetch();
+        self.tick_search_fetch();
         self.tick_author_fetch();
         self.tick_playlist_fetch();
         self.tick_private_roam_mode_switch();
