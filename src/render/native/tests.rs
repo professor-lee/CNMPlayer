@@ -80,9 +80,21 @@ fn raster_draw_and_kitty_retirement_restore_the_input_cursor_in_the_same_batch()
             covers.end_frame();
             covers.compose(&mut Buffer::empty(full.area));
         }
+        let cursor = Position::new(5, 1);
+        // Without VT, Crossterm moves the real Windows console cursor instead
+        // of writing ANSI to the supplied buffer. Check the backend position.
+        #[cfg(windows)]
+        if !crossterm::ansi_support::supports_ansi() {
+            let mut backend = ratatui::backend::TestBackend::new(6, 4);
+            covers.layer.flush(&mut backend, Some(cursor)).unwrap();
+            backend.assert_cursor_position(cursor);
+            backend.set_cursor_position((0, 0)).unwrap();
+            covers.layer.flush(&mut backend, Some(cursor)).unwrap();
+            backend.assert_cursor_position((0, 0));
+            continue;
+        }
         let mut bytes = Vec::new();
         let mut backend = CrosstermBackend::new(&mut bytes);
-        let cursor = Position::new(5, 1);
         covers.layer.flush(&mut backend, Some(cursor)).unwrap();
         let batch = String::from_utf8(bytes).unwrap();
         assert!(batch.contains(if protocol == GraphicsProtocol::Kitty {
