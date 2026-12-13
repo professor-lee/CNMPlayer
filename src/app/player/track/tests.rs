@@ -31,11 +31,12 @@ impl Gate {
                     .timed_out()
             );
         }
+        *open = false;
     }
 
     fn release(&self) {
         *self.open.lock() = true;
-        self.wake.notify_all();
+        self.wake.notify_one();
     }
 }
 
@@ -67,7 +68,7 @@ impl Source for ProbeSource {
     }
 
     fn total_duration(&self) -> Option<Duration> {
-        Some(Duration::from_secs(10))
+        Some(Duration::from_secs(120))
     }
 
     fn try_seek(&mut self, target: Duration) -> std::result::Result<(), SeekError> {
@@ -128,29 +129,37 @@ fn pull(output: &mut MixerSource) {
 fn paused_seek_coalesces_drag_and_keeps_actual_position() {
     let (probe, mut output) = Probe::new();
     let track = probe.track(1);
-    track.seek(Duration::from_secs(1));
+    track.seek(Duration::from_secs(10));
+    probe.gate.release();
+    pull(&mut output);
+    assert_eq!(probe.event(), (1, Duration::from_secs(10)));
+    track.seek(Duration::from_secs(30));
     let render = std::thread::spawn(move || {
         pull(&mut output);
         output
     });
-    assert_eq!(probe.event(), (1, Duration::from_secs(1)));
-    for seconds in [2, 3, 4] {
+    assert_eq!(probe.event(), (1, Duration::from_secs(30)));
+    for seconds in [45, 60, 90] {
         track.seek(Duration::from_secs(seconds));
     }
-    assert_eq!(track.position(), Duration::ZERO);
-    assert_eq!(track.display_position(), Duration::from_secs(4));
+    assert_eq!(track.position(), Duration::from_secs(10));
+    assert_eq!(track.display_position(), Duration::from_secs(90));
+    probe.gate.release();
+    assert_eq!(probe.event(), (1, Duration::from_secs(90)));
+    // 90 秒尚未完成，相对寻址应基于已到达的 30 秒，而非 10 秒或预览值。
+    assert_eq!(track.position(), Duration::from_secs(30));
+    assert_eq!(track.display_position(), Duration::from_secs(90));
     probe.gate.release();
     let mut output = render.join().unwrap();
-    assert_eq!(probe.event(), (1, Duration::from_secs(4)));
     assert!(probe.events.try_recv().is_err());
     assert_eq!(track.state(), AudioPlayerState::Paused);
-    assert_eq!(track.position(), Duration::from_secs(4));
+    assert_eq!(track.position(), Duration::from_secs(90));
     assert_eq!(track.pending_target(), None);
     pull(&mut output);
-    assert_eq!(track.position(), Duration::from_secs(4));
+    assert_eq!(track.position(), Duration::from_secs(90));
     track.play();
     pull(&mut output);
-    assert!(track.position() > Duration::from_secs(4));
+    assert!(track.position() > Duration::from_secs(90));
 }
 
 #[test]
@@ -170,9 +179,10 @@ fn cancelled_seek_cannot_overwrite_a_new_track_or_revive_a_stopped_one() {
     let new = probe.track(2);
     new.seek(Duration::from_secs(3));
     probe.gate.release();
+    assert_eq!(probe.event(), (2, Duration::from_secs(3)));
+    probe.gate.release();
     let mut output = render.join().unwrap();
     pull(&mut output);
-    assert_eq!(probe.event(), (2, Duration::from_secs(3)));
     assert!(probe.events.try_recv().is_err());
     assert_eq!(old.position(), Duration::ZERO);
     assert_eq!(old.state(), AudioPlayerState::Stopped);

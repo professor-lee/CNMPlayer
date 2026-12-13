@@ -43,6 +43,8 @@ impl Track {
             move |source| {
                 let mut state = motion.lock();
                 while !state.stopped {
+                    // 下一次跳转也可能阻塞；先发布当前实际位置，显示仍以最新意图为准。
+                    state.position = source.inner().get_pos();
                     let Some(target) = state.queued.take() else {
                         break;
                     };
@@ -53,9 +55,6 @@ impl Track {
                     let _ = source.try_seek(target);
                     state = motion.lock();
                     state.in_flight = None;
-                }
-                if !state.stopped {
-                    state.position = source.inner().get_pos();
                 }
                 source.set_paused(state.stopped || state.paused || output_paused());
             },
