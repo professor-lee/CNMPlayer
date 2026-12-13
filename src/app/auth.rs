@@ -33,13 +33,26 @@ use std::time::UNIX_EPOCH;
 
 const LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const QR_POLL_INTERVAL: Duration = Duration::from_millis(1400);
+const QR_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QrRefresh {
+    Manual,
+    Automatic,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoginAction {
-    Refresh,
+    Refresh(QrRefresh),
     Poll,
     Credentials,
     Captcha,
+}
+
+impl LoginAction {
+    fn is_automatic(self) -> bool {
+        matches!(self, Self::Poll | Self::Refresh(QrRefresh::Automatic))
+    }
 }
 
 #[derive(Clone)]
@@ -94,6 +107,8 @@ pub(crate) struct LoginState {
     /// 上一次写进日志的二维码轮询结果；轮询每 1.4 秒一次，结果不变就不再重复写。
     qr_last_report: Option<String>,
     qr_last_poll_at: Option<Instant>,
+    /// 过期后换码失败才计时；此时没有可轮询的 key。
+    qr_retry_at: Option<Instant>,
     pending: Option<LoginTask>,
     /// 登出清档由持久化队列异步执行，重新登录时不能抢在清档前读回旧账号队列。
     allow_playback_restore: bool,
@@ -112,6 +127,7 @@ impl Default for LoginState {
             qr_url: String::new(),
             qr_last_report: None,
             qr_last_poll_at: None,
+            qr_retry_at: None,
             pending: None,
             allow_playback_restore: true,
         }
@@ -122,6 +138,7 @@ impl LoginState {
     fn set_method(&mut self, method: LoginMethod) {
         if self.method != method {
             self.pending = None;
+            self.qr_retry_at = None;
             self.method = method;
             self.focus_index = 0;
         }
@@ -137,17 +154,20 @@ impl LoginState {
         // 槽位本身就是代次。轮询不能抢占任何请求；重复提交不重复发短信或登录。
         // 显式换码则必须作废旧轮询，包括已经完成、尚未被 tick 取出的结果。
         if let Some(pending) = &self.pending
-            && (action == LoginAction::Poll
-                || (pending.action == action && action != LoginAction::Refresh))
+            && (action.is_automatic()
+                || (pending.action == action && action != LoginAction::Refresh(QrRefresh::Manual)))
         {
             return;
         }
         match action {
-            LoginAction::Refresh => {
+            LoginAction::Refresh(mode) => {
+                if mode == QrRefresh::Manual || self.qr_retry_at.is_none() {
+                    self.qr_last_report = None;
+                }
                 self.qr_key.clear();
                 self.qr_url.clear();
-                self.qr_last_report = None;
                 self.qr_last_poll_at = None;
+                self.qr_retry_at = None;
             }
             LoginAction::Poll => self.qr_last_poll_at = Some(Instant::now()),
             LoginAction::Credentials | LoginAction::Captcha => {}
@@ -170,10 +190,21 @@ impl LoginState {
                 api.accept_login_cookies(attempt);
                 Ok(update.clone())
             }
-            Err(error) => Err(error.clone()),
+            Err(error) => {
+                if action == LoginAction::Refresh(QrRefresh::Automatic) {
+                    self.qr_retry_at = Some(Instant::now() + QR_RETRY_DELAY);
+                }
+                Err(error.clone())
+            }
         };
         self.pending = None;
         Some((action, result))
+    }
+
+    fn qr_retry_due(&self, now: Instant) -> bool {
+        self.method == LoginMethod::Qr
+            && self.pending.is_none()
+            && self.qr_retry_at.is_some_and(|deadline| now >= deadline)
     }
 
     fn qr_poll_due(&self, now: Instant) -> bool {
@@ -528,7 +559,7 @@ impl App {
         };
         if keybind_matches(KEY_LOGIN_QR, key) {
             self.login.set_method(LoginMethod::Qr);
-            self.refresh_qr_login();
+            self.refresh_qr_login(QrRefresh::Manual);
             return;
         }
         if keybind_matches(KEY_LOGIN_ACCOUNT, key) {
@@ -608,12 +639,12 @@ impl App {
         self.playback.clear_like_state();
         self.playback.clear_queue();
 
-        self.refresh_qr_login();
+        self.refresh_qr_login(QrRefresh::Manual);
     }
 
     fn submit_login_action(&mut self) {
         match (self.login.method, self.login.focus_index) {
-            (LoginMethod::Qr, 0) => self.refresh_qr_login(),
+            (LoginMethod::Qr, 0) => self.refresh_qr_login(QrRefresh::Manual),
             (LoginMethod::Qr, _) => self.check_qr_status_and_login(),
             (_, 0 | 1) => self.login.next_focus(),
             (LoginMethod::Username, _) => self.submit_username_login(),
@@ -622,12 +653,14 @@ impl App {
         }
     }
 
-    fn refresh_qr_login(&mut self) {
+    fn refresh_qr_login(&mut self, mode: QrRefresh) {
         let lang = self.config.language;
-        self.login
-            .start(LoginAction::Refresh, &self.api, lang, async move |api| {
-                fetch_qr_login_code(api, lang).await.map(LoginUpdate::Qr)
-            });
+        self.login.start(
+            LoginAction::Refresh(mode),
+            &self.api,
+            lang,
+            async move |api| fetch_qr_login_code(api, lang).await.map(LoginUpdate::Qr),
+        );
     }
 
     /// 应用一个刚拿到的登录二维码（手动刷新与启动初始化共用）。
@@ -636,6 +669,7 @@ impl App {
         self.login.qr_url = code.url;
         self.login.qr_last_report = None;
         self.login.qr_last_poll_at = None;
+        self.login.qr_retry_at = None;
         status::info(if self.login.qr_url.is_empty() {
             self.lang_text(
                 "二维码已刷新，请按 Enter 轮询状态",
@@ -771,7 +805,7 @@ impl App {
         if let Some((action, result)) = self.login.take_ready(&self.api) {
             match result {
                 Err(error) => {
-                    if action != LoginAction::Poll || self.login.qr_result_changed(&error) {
+                    if !action.is_automatic() || self.login.qr_result_changed(&error) {
                         status::error(error);
                     }
                 }
@@ -781,7 +815,7 @@ impl App {
                         "二维码已过期，正在自动刷新",
                         "QR code expired; refreshing automatically",
                     ));
-                    self.refresh_qr_login();
+                    self.refresh_qr_login(QrRefresh::Automatic);
                 }
                 Ok(LoginUpdate::Waiting(text)) => {
                     if self.login.qr_result_changed(text) {
@@ -800,7 +834,10 @@ impl App {
                 }
             }
         }
-        if self.login.qr_poll_due(Instant::now()) {
+        let now = Instant::now();
+        if self.login.qr_retry_due(now) {
+            self.refresh_qr_login(QrRefresh::Automatic);
+        } else if self.login.qr_poll_due(now) {
             self.check_qr_status_and_login();
         }
     }

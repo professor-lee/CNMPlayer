@@ -358,6 +358,7 @@ Keys that close a modal follow their slot: the settings modal closes on `keybind
 Login page:
 
 - `F1` refresh the QR code, `F2` account login, `F3` phone login
+- Expired QR codes refresh automatically. If that fails, the player waits 5 seconds before retrying. Press `F1` to refresh immediately or switch login methods to cancel the retry.
 - `Tab` / `Down` next field, `Shift+Tab` / `Up` previous field, `Enter` confirm or submit
 - `Q` quits while no username / password field is focused
 

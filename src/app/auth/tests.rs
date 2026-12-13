@@ -3,7 +3,9 @@ use super::LoginMethod;
 use super::LoginState;
 use super::LoginUpdate;
 use super::QR_POLL_INTERVAL;
+use super::QR_RETRY_DELAY;
 use super::QrLoginCode;
+use super::QrRefresh;
 use super::run_login_request;
 use crate::app::api::ApiState;
 use crate::data::config::Language;
@@ -41,7 +43,8 @@ async fn completed_poll_cannot_log_in_after_explicit_refresh() {
     });
     wait_ready(&current).await;
     assert!(other_worker.session_cookie().is_none());
-    login.start(LoginAction::Refresh, &current, Language::En, async |_| {
+    let refresh = LoginAction::Refresh(QrRefresh::Manual);
+    login.start(refresh, &current, Language::En, async |_| {
         Ok(LoginUpdate::Qr(QrLoginCode {
             key: "new".to_owned(),
             url: String::new(),
@@ -50,10 +53,75 @@ async fn completed_poll_cannot_log_in_after_explicit_refresh() {
     assert!(!login.qr_poll_due(Instant::now() + QR_POLL_INTERVAL));
     wait_ready(&current).await;
     assert!(
-        matches!(login.take_ready(&current), Some((LoginAction::Refresh, Ok(LoginUpdate::Qr(code)))) if code.key == "new")
+        matches!(login.take_ready(&current), Some((action, Ok(LoginUpdate::Qr(code)))) if action == refresh && code.key == "new")
     );
     assert!(other_worker.session_cookie().is_none());
     assert!(login.take_ready(&current).is_none());
+}
+
+async fn fail_refresh(login: &mut LoginState, current: &ApiState, mode: QrRefresh) -> String {
+    login.start(
+        LoginAction::Refresh(mode),
+        current,
+        Language::En,
+        async |_| anyhow::bail!("offline"),
+    );
+    wait_ready(current).await;
+    let Some((LoginAction::Refresh(actual), Err(error))) = login.take_ready(current) else {
+        panic!("expected a failed refresh");
+    };
+    assert!(actual == mode);
+    error
+}
+
+#[compio::test]
+async fn expired_qr_retries_without_polling_the_old_key_or_repeating_errors() {
+    let current = api(None);
+    let mut login = LoginState {
+        qr_key: "expired".to_owned(),
+        qr_url: "old".to_owned(),
+        ..LoginState::default()
+    };
+    for first in [true, false] {
+        let before = Instant::now();
+        let error = fail_refresh(&mut login, &current, QrRefresh::Automatic).await;
+        assert_eq!(login.qr_result_changed(&error), first);
+        assert!(login.qr_key.is_empty() && login.qr_url.is_empty());
+        let deadline = login.qr_retry_at.unwrap();
+        assert!(deadline >= before + QR_RETRY_DELAY);
+        assert!(!login.qr_retry_due(deadline - Duration::from_millis(1)));
+        assert!(login.qr_retry_due(deadline));
+        assert!(!login.qr_poll_due(deadline));
+    }
+    let renew = LoginAction::Refresh(QrRefresh::Automatic);
+    login.start(renew, &current, Language::En, async |_| {
+        Ok(LoginUpdate::Qr(QrLoginCode {
+            key: "replacement".to_owned(),
+            url: String::new(),
+        }))
+    });
+    wait_ready(&current).await;
+    let later = Instant::now() + QR_RETRY_DELAY;
+    assert!(!login.qr_retry_due(later));
+    let Some((_, Ok(LoginUpdate::Qr(code)))) = login.take_ready(&current) else {
+        panic!("expected the replacement QR code");
+    };
+    assert_eq!(code.key, "replacement");
+    assert!(!login.qr_retry_due(later));
+}
+
+#[compio::test]
+async fn switching_methods_or_refreshing_manually_cancels_qr_retry() {
+    let current = api(None);
+    let mut login = LoginState::default();
+    fail_refresh(&mut login, &current, QrRefresh::Automatic).await;
+    login.set_method(LoginMethod::Phone);
+    login.set_method(LoginMethod::Qr);
+    assert!(!login.qr_retry_due(Instant::now() + QR_RETRY_DELAY));
+
+    fail_refresh(&mut login, &current, QrRefresh::Automatic).await;
+    fail_refresh(&mut login, &current, QrRefresh::Manual).await;
+    assert!(!login.qr_retry_due(Instant::now() + QR_RETRY_DELAY));
 }
 
 #[compio::test]

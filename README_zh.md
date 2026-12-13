@@ -358,6 +358,7 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 登录页：
 
 - `F1` 刷新二维码，`F2` 账号登录，`F3` 手机号登录
+- 二维码过期后自动换码。换码失败时，等待 5 秒再试；按 `F1` 可立即刷新，切换登录方式会取消重试。
 - `Tab` / `Down` 下一个字段，`Shift+Tab` / `Up` 上一个字段，`Enter` 确认或提交
 - 用户名 / 密码输入框未聚焦时 `Q` 退出
 
