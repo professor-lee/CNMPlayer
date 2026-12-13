@@ -467,12 +467,16 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
 
         if clock.due(Instant::now()) {
             app.update_main_spectrum(Instant::now())?;
+            let mut cursor = None;
             terminal.draw(|frame| {
                 ui::draw(frame, app);
-                ui::draw_settings(frame, app);
+                cursor = ui::draw_settings(frame, app);
                 app.covers.pipeline.compose(frame.buffer_mut());
             })?;
-            app.covers.pipeline.layer.flush(terminal.backend_mut())?;
+            app.covers
+                .pipeline
+                .layer
+                .flush(terminal.backend_mut(), cursor)?;
             app.covers.prepare();
             app.page_transition_presented(Instant::now());
             clock.presented(Instant::now());
@@ -542,7 +546,7 @@ fn capture_host_snapshot<B: Backend>(
     app.covers.poll();
     let snapshot = render::snapshot::capture(terminal, |frame| {
         ui::draw(frame, app);
-        ui::draw_settings(frame, app);
+        let _ = ui::draw_settings(frame, app);
     })?;
     app.covers.prepare();
     Ok(snapshot)

@@ -57,9 +57,47 @@ fn composed(
 fn output(layer: &Layer) -> Vec<u8> {
     let mut bytes = Vec::new();
     layer
-        .flush(&mut ratatui::backend::CrosstermBackend::new(&mut bytes))
+        .flush(
+            &mut ratatui::backend::CrosstermBackend::new(&mut bytes),
+            None,
+        )
         .unwrap();
     bytes
+}
+
+#[test]
+fn raster_draw_and_kitty_retirement_restore_the_input_cursor_in_the_same_batch() {
+    use ratatui::backend::CrosstermBackend;
+    for protocol in [
+        GraphicsProtocol::Sixel,
+        GraphicsProtocol::Iterm2,
+        GraphicsProtocol::Kitty,
+    ] {
+        let (mut covers, key) = source(protocol);
+        let full = composed(&covers, key, 0, 0, None);
+        if protocol == GraphicsProtocol::Kitty {
+            covers.begin_frame();
+            covers.end_frame();
+            covers.compose(&mut Buffer::empty(full.area));
+        }
+        let mut bytes = Vec::new();
+        let mut backend = CrosstermBackend::new(&mut bytes);
+        let cursor = Position::new(5, 1);
+        covers.layer.flush(&mut backend, Some(cursor)).unwrap();
+        let batch = String::from_utf8(bytes).unwrap();
+        assert!(batch.contains(if protocol == GraphicsProtocol::Kitty {
+            "a=d,d=I"
+        } else {
+            "\x1b7"
+        }));
+        assert!(batch.ends_with("\x1b[2;6H"), "{protocol:?}");
+        let mut idle = Vec::new();
+        covers
+            .layer
+            .flush(&mut CrosstermBackend::new(&mut idle), Some(cursor))
+            .unwrap();
+        assert!(idle.is_empty());
+    }
 }
 
 #[test]
@@ -142,7 +180,7 @@ fn leaving_a_raster_cover_repaints_text_and_blank_columns_through_terminal_diff(
                 covers.compose(f.buffer_mut());
             })
             .unwrap();
-        covers.layer.flush(terminal.backend_mut()).unwrap();
+        covers.layer.flush(terminal.backend_mut(), None).unwrap();
         terminal
             .draw(|f| {
                 f.buffer_mut()[(1, 1)].set_char('T');

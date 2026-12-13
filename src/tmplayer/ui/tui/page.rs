@@ -327,7 +327,7 @@ pub(super) fn draw_page_reveal_with_snapshot<B: ratatui::backend::Backend>(
         slide_page_from_bottom(f.buffer_mut(), progress, host_snapshot);
         covers.compose(f.buffer_mut());
     })?;
-    covers.layer.flush(terminal.backend_mut())?;
+    covers.layer.flush(terminal.backend_mut(), None)?;
     Ok(layout_out)
 }
 

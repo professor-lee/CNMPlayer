@@ -10,7 +10,7 @@ use image::{DynamicImage, RgbaImage};
 use ratatui::{
     backend::Backend,
     buffer::{Buffer, Cell, CellDiffOption},
-    layout::Rect,
+    layout::{Position, Rect},
     style::Color,
 };
 use std::{
@@ -358,7 +358,11 @@ impl Layer {
         s.clips.retain(|(key, _)| s.images.contains_key(&key.id));
     }
 
-    pub(crate) fn flush<B: Backend>(&self, backend: &mut B) -> Result<(), B::Error> {
+    pub(crate) fn flush<B: Backend>(
+        &self,
+        backend: &mut B,
+        cursor: Option<Position>,
+    ) -> Result<(), B::Error> {
         let mut scene = self.0.borrow_mut();
         if scene.output.is_empty() {
             return Ok(());
@@ -366,6 +370,11 @@ impl Layer {
         // Separate draws force a cursor move even for adjacent one-column fragments.
         for (x, y, data) in scene.output.drain(..) {
             backend.draw(std::iter::once((x, y, data.as_ref())))?;
+        }
+        // draw moves before writing the payload. Restore the frame's input cursor
+        // once per batch without querying stdin while EventStream owns it.
+        if let Some(position) = cursor {
+            backend.set_cursor_position(position)?;
         }
         backend.flush()
     }
