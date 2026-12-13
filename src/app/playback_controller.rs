@@ -612,14 +612,9 @@ impl App {
         self.playback.playback_index = Some(index);
         self.track_private_roam_playback(&track);
 
-        let enriched = track.clone();
-        if let Some(slot) = self.playback.playback_queue.get_mut(index) {
-            slot.cover = enriched.cover.clone();
-        }
+        self.playback.now_playing = Some(track.clone());
         self.trim_non_current_cover_memory(index);
-        self.playback.now_playing = Some(enriched.clone());
         self.refresh_now_playing_like_state();
-        self.playback.playback_index = Some(index);
         if self.playback.playback_repeat_mode == PlaybackRepeatMode::Shuffle {
             // 点播等不经洗牌序列的切歌也要先对账，播放记忆才记下正确的历史。
             self.playback
@@ -740,22 +735,23 @@ impl App {
             wake.notify();
         });
 
+        let buffering = format!(
+            "{}: {} - {}",
+            self.lang_text("正在缓冲", "Buffering"),
+            track.title,
+            track.artist
+        );
         self.playback.pending_start = Some(PendingPlayback {
             generation,
             start_paused: false,
-            track: enriched,
+            track,
             rx,
             _task: task,
             cancel: None,
             retrying,
         });
         self.playback.playback_state = PlaybackRuntimeState::Stopped;
-        status::info(format!(
-            "{}: {} - {}",
-            self.lang_text("正在缓冲", "Buffering"),
-            track.title,
-            track.artist
-        ));
+        status::info(buffering);
     }
 
     fn poll_pending_start(&mut self) {
@@ -1140,14 +1136,76 @@ impl App {
     }
 }
 
+/// 播放队列与全屏元数据共用的变更序号。读取永远不扫描曲目或歌词。
+/// 不提供 DerefMut：修改队列必须显式经过变更入口。
+#[derive(Default)]
+pub(super) struct PlaybackQueue {
+    tracks: Vec<PlaybackTrack>,
+    revision: u64,
+    cover: Option<Arc<[u8]>>,
+}
+
+impl std::ops::Deref for PlaybackQueue {
+    type Target = [PlaybackTrack];
+
+    fn deref(&self) -> &Self::Target {
+        &self.tracks
+    }
+}
+
+impl PlaybackQueue {
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn advance_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn replace(&mut self, tracks: Vec<PlaybackTrack>) {
+        self.tracks = tracks;
+        self.cover = None;
+        self.advance_revision();
+    }
+
+    /// 仅在已确认写入时调用，包括当前歌曲切换和异步元数据回填。
+    pub(super) fn edit(&mut self) -> &mut Vec<PlaybackTrack> {
+        self.advance_revision();
+        &mut self.tracks
+    }
+
+    pub(super) fn cover(&self) -> Option<&Arc<[u8]>> {
+        self.cover.as_ref()
+    }
+
+    pub(super) fn set_cover(&mut self, cover: Option<Arc<[u8]>>) {
+        match (&self.cover, &cover) {
+            (None, None) => return,
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new) => return,
+            _ => {}
+        }
+        self.cover = cover;
+        self.advance_revision();
+    }
+}
+
+impl Extend<PlaybackTrack> for PlaybackQueue {
+    fn extend<T: IntoIterator<Item = PlaybackTrack>>(&mut self, tracks: T) {
+        let previous_len = self.tracks.len();
+        self.tracks.extend(tracks);
+        if self.tracks.len() != previous_len {
+            self.advance_revision();
+        }
+    }
+}
+
 pub(crate) struct PlaybackController {
     pub(super) audio_player: AudioPlayer,
     pub(crate) now_playing: Option<PlaybackTrack>,
     pub(crate) now_playing_liked: bool,
     pub(super) like_machine: LikeMachine,
-    pub(super) playback_queue: Vec<PlaybackTrack>,
+    pub(super) playback_queue: PlaybackQueue,
     pub(super) playback_queue_cover_url: Option<String>,
-    pub(super) playback_queue_cover: Option<Arc<[u8]>>,
     pub(super) playback_queue_source_id: Option<String>,
     pub(super) playback_index: Option<usize>,
     pub(crate) playback_repeat_mode: PlaybackRepeatMode,
@@ -1172,9 +1230,8 @@ impl PlaybackController {
             now_playing: None,
             now_playing_liked: false,
             like_machine: LikeMachine::default(),
-            playback_queue: Vec::new(),
+            playback_queue: PlaybackQueue::default(),
             playback_queue_cover_url: None,
-            playback_queue_cover: None,
             playback_queue_source_id: None,
             playback_index: None,
             playback_repeat_mode: PlaybackRepeatMode::Sequence,
@@ -1193,8 +1250,9 @@ impl PlaybackController {
 
     /// 全屏入口与后续快照共用：来源封面未就绪时使用歌曲封面，不保留旧队列的图。
     pub(super) fn fullscreen_playlist_cover(&self) -> Option<Arc<[u8]>> {
-        self.playback_queue_cover
-            .clone()
+        self.playback_queue
+            .cover()
+            .cloned()
             .or_else(|| {
                 self.playback_queue
                     .first()
@@ -1253,12 +1311,11 @@ impl PlaybackController {
         self.cancel_pending_start();
         self.shuffle.reset();
         self.roam_append = None;
-        self.playback_queue.clear();
+        self.playback_queue.replace(Vec::new());
         self.playback_index = None;
         self.playback_state = PlaybackRuntimeState::Stopped;
         self.playback_repeat_mode = PlaybackRepeatMode::Sequence;
         self.playback_queue_cover_url = None;
-        self.playback_queue_cover = None;
         self.playback_queue_source_id = None;
         self.restoring_memory = false;
         self.pagination = None;
@@ -1278,12 +1335,14 @@ impl PlaybackController {
         self.cancel_pending_start();
         self.shuffle.reset();
         self.roam_append = None;
-        self.playback_queue = queue;
+        self.playback_queue.replace(queue);
         self.playback_index = index;
         self.playback_queue_cover_url = cover_url;
-        self.playback_queue_cover = None;
         self.playback_queue_source_id = source_id;
         self.pagination = pagination;
         self.page_advance = false;
     }
 }
+
+#[cfg(test)]
+mod tests;

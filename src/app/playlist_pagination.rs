@@ -97,7 +97,7 @@ pub(super) fn apply_page(
     page: PlaylistPageFetch,
     browse: &mut super::playlist::PlaylistState,
     playback_pagination: Option<&PlaylistPagination>,
-    queue: &mut Vec<super::playback_controller::PlaybackTrack>,
+    queue: &mut impl Extend<super::playback_controller::PlaybackTrack>,
 ) -> bool {
     let playing = playback_pagination.is_some_and(|pager| pager.same_source(pagination));
     if playing {

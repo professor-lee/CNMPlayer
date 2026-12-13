@@ -17,6 +17,8 @@ use crate::render::frame_clock::FrameClock;
 use crate::render::mark_animation_end_frame;
 use anyhow::Result;
 use app::App;
+use app::playback_controller::PlaybackRepeatMode;
+use app::playback_controller::PlaybackRuntimeState;
 use compio::fs::{create_dir_all, remove_file};
 use compio::runtime::spawn;
 use compio::time::sleep;
@@ -38,6 +40,27 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+
+impl From<PlaybackRuntimeState> for tmplayer::HostPlaybackState {
+    fn from(state: PlaybackRuntimeState) -> Self {
+        match state {
+            PlaybackRuntimeState::Playing => Self::Playing,
+            PlaybackRuntimeState::Paused => Self::Paused,
+            PlaybackRuntimeState::Stopped => Self::Stopped,
+        }
+    }
+}
+
+impl From<PlaybackRepeatMode> for tmplayer::HostRepeatMode {
+    fn from(mode: PlaybackRepeatMode) -> Self {
+        match mode {
+            PlaybackRepeatMode::Sequence => Self::Sequence,
+            PlaybackRepeatMode::Shuffle => Self::Shuffle,
+            PlaybackRepeatMode::LoopAll => Self::LoopAll,
+            PlaybackRepeatMode::LoopOne => Self::LoopOne,
+        }
+    }
+}
 
 struct AppFullscreenBridge<'a> {
     app: &'a mut App,
@@ -68,31 +91,8 @@ impl tmplayer::HostPlaybackBridge for AppFullscreenBridge<'_> {
         tmplayer::HostPlaybackRuntimeSnapshot {
             current_index: runtime.current_index,
             current_liked: runtime.now_playing_liked,
-            state: match runtime.state {
-                app::playback_controller::PlaybackRuntimeState::Playing => {
-                    tmplayer::HostPlaybackState::Playing
-                }
-                app::playback_controller::PlaybackRuntimeState::Paused => {
-                    tmplayer::HostPlaybackState::Paused
-                }
-                app::playback_controller::PlaybackRuntimeState::Stopped => {
-                    tmplayer::HostPlaybackState::Stopped
-                }
-            },
-            repeat_mode: match runtime.repeat_mode {
-                app::playback_controller::PlaybackRepeatMode::Sequence => {
-                    tmplayer::HostRepeatMode::Sequence
-                }
-                app::playback_controller::PlaybackRepeatMode::Shuffle => {
-                    tmplayer::HostRepeatMode::Shuffle
-                }
-                app::playback_controller::PlaybackRepeatMode::LoopAll => {
-                    tmplayer::HostRepeatMode::LoopAll
-                }
-                app::playback_controller::PlaybackRepeatMode::LoopOne => {
-                    tmplayer::HostRepeatMode::LoopOne
-                }
-            },
+            state: runtime.state.into(),
+            repeat_mode: runtime.repeat_mode.into(),
             position: runtime.position,
             volume: runtime.volume,
             seeking: runtime.seeking,
@@ -117,91 +117,28 @@ impl tmplayer::HostPlaybackBridge for AppFullscreenBridge<'_> {
 
     fn snapshot(&mut self) -> tmplayer::HostPlaybackSnapshot {
         let snapshot = self.app.fullscreen_playback_snapshot();
-
-        if snapshot.now_playing.is_none() {
+        let Some(now) = snapshot.now_playing else {
             return tmplayer::HostPlaybackSnapshot {
                 playlist_cover: snapshot.playlist_cover,
-                playlist: Vec::new(),
-                current_index: None,
-                current_track: None,
                 current_liked: snapshot.now_playing_liked,
-                state: tmplayer::HostPlaybackState::Stopped,
-                repeat_mode: match snapshot.repeat_mode {
-                    app::playback_controller::PlaybackRepeatMode::Sequence => {
-                        tmplayer::HostRepeatMode::Sequence
-                    }
-                    app::playback_controller::PlaybackRepeatMode::Shuffle => {
-                        tmplayer::HostRepeatMode::Shuffle
-                    }
-                    app::playback_controller::PlaybackRepeatMode::LoopAll => {
-                        tmplayer::HostRepeatMode::LoopAll
-                    }
-                    app::playback_controller::PlaybackRepeatMode::LoopOne => {
-                        tmplayer::HostRepeatMode::LoopOne
-                    }
-                },
-                position: Duration::from_secs(0),
+                repeat_mode: snapshot.repeat_mode.into(),
+                ..Default::default()
             };
-        }
-
-        let playlist = snapshot
-            .queue
-            .iter()
-            .map(|track| tmplayer::FullscreenPlaylistItemSeed {
-                id: Some(track.song_id.clone()),
-                title: track.title.clone(),
-                artist: track.artist.clone(),
-                album: track.album.clone(),
-                duration: Duration::from_millis(track.duration_ms.max(0) as u64),
-            })
-            .collect::<Vec<_>>();
-
-        let current_track =
-            snapshot
-                .now_playing
-                .as_ref()
-                .map(|track| tmplayer::FullscreenTrackSeed {
-                    playlist_index: snapshot.current_index,
-                    title: track.title.clone(),
-                    artist: track.artist.clone(),
-                    album: track.album.clone(),
-                    duration: Duration::from_millis(track.duration_ms.max(0) as u64),
-                    liked: snapshot.now_playing_liked,
-                    cover: track.cover.clone(),
-                    lyrics: track.lyrics.clone(),
-                });
-
+        };
         tmplayer::HostPlaybackSnapshot {
-            playlist,
+            playlist: snapshot
+                .queue
+                .iter()
+                .map(tmplayer::FullscreenPlaylistItemSeed::from)
+                .collect(),
             current_index: snapshot.current_index,
             playlist_cover: snapshot.playlist_cover,
-            current_track,
+            current_track: Some(
+                now.fullscreen_track_seed(snapshot.current_index, snapshot.now_playing_liked),
+            ),
             current_liked: snapshot.now_playing_liked,
-            state: match snapshot.state {
-                app::playback_controller::PlaybackRuntimeState::Playing => {
-                    tmplayer::HostPlaybackState::Playing
-                }
-                app::playback_controller::PlaybackRuntimeState::Paused => {
-                    tmplayer::HostPlaybackState::Paused
-                }
-                app::playback_controller::PlaybackRuntimeState::Stopped => {
-                    tmplayer::HostPlaybackState::Stopped
-                }
-            },
-            repeat_mode: match snapshot.repeat_mode {
-                app::playback_controller::PlaybackRepeatMode::Sequence => {
-                    tmplayer::HostRepeatMode::Sequence
-                }
-                app::playback_controller::PlaybackRepeatMode::Shuffle => {
-                    tmplayer::HostRepeatMode::Shuffle
-                }
-                app::playback_controller::PlaybackRepeatMode::LoopAll => {
-                    tmplayer::HostRepeatMode::LoopAll
-                }
-                app::playback_controller::PlaybackRepeatMode::LoopOne => {
-                    tmplayer::HostRepeatMode::LoopOne
-                }
-            },
+            state: snapshot.state.into(),
+            repeat_mode: snapshot.repeat_mode.into(),
             position: snapshot.position,
         }
     }
