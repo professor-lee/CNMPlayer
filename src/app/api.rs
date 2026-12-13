@@ -643,13 +643,6 @@ impl ApiState {
             .0)
     }
 
-    /// Raw-bytes helper retained for cover transport tests.
-    #[cfg(test)]
-    pub(super) async fn fetch_cover_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        self.fetch_cover_bytes_with_timeout(url, COVER_NETWORK_TIMEOUT)
-            .await
-    }
-
     /// Playback cover path: request the CDN's display-sized artwork.
     pub(super) async fn fetch_display_cover_bytes(&self, url: &str) -> Result<Vec<u8>> {
         self.fetch_cover_bytes_with_timeout(&cover_url_for_display(url), COVER_NETWORK_TIMEOUT)

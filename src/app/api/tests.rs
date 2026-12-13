@@ -1,4 +1,11 @@
-use super::super::api::ApiState;
+use super::{ApiState, COVER_NETWORK_TIMEOUT};
+
+impl ApiState {
+    async fn fetch_cover_bytes(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        self.fetch_cover_bytes_with_timeout(url, COVER_NETWORK_TIMEOUT)
+            .await
+    }
+}
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpListener;
