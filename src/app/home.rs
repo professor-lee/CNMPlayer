@@ -64,7 +64,10 @@ impl HomeTile {
 
 fn load_home_tile_covers(api: &ApiState, tiles: &mut [HomeTile]) {
     for tile in tiles {
-        if let Some(url) = tile.cover_url.take() {
+        // 漫游使用本地队列的歌曲封面，由 sync_home_roam_tile_cover 同步。
+        if let Some(url) = tile.cover_url.take()
+            && tile.id.as_deref() != Some(HOME_PRIVATE_ROAM_TILE_ID)
+        {
             tile.cover.load(api.clone(), url);
         }
     }
@@ -85,7 +88,8 @@ impl Default for HomeState {
         Self {
             focused_idx: 0,
             columns: 1,
-            tiles: vec![HomeTile::placeholder_daily()],
+            // 启动预算耗尽时可能没有首页事件，固定入口不能等网络补齐。
+            tiles: prioritize_home_tiles(Vec::new(), false),
             scroll_row_offset: 0,
             visible_rows: 1,
             refresh: None,
@@ -184,13 +188,40 @@ impl HomeState {
         self.scroll_row_offset.min(self.max_scroll_row_offset())
     }
 
-    pub(super) fn set_tiles(&mut self, mut tiles: Vec<HomeTile>) {
-        if tiles.is_empty() {
-            tiles.push(HomeTile::placeholder_daily());
+    fn focused_tile(&self) -> Option<&HomeTile> {
+        self.tiles.get(self.focused_idx)
+    }
+
+    fn set_tiles(&mut self, mut tiles: Vec<HomeTile>) {
+        // Roam 事件可能早于 Home。交接已就绪或仍在途的封面；只有曲目 URL 改变才重取。
+        let is_roam = |tile: &&mut HomeTile| tile.id.as_deref() == Some(HOME_PRIVATE_ROAM_TILE_ID);
+        if let Some(previous) = self.tiles.iter_mut().find(is_roam)
+            && let Some(next) = tiles.iter_mut().find(is_roam)
+        {
+            next.cover = std::mem::take(&mut previous.cover);
         }
+        // 取结果抵达时的选择，而非发起刷新时的选择。雷达首次补齐 ID 前只能认固定标题。
+        self.focused_idx = self
+            .focused_tile()
+            .and_then(|focused| match &focused.id {
+                Some(id) => tiles.iter().position(|tile| tile.id.as_ref() == Some(id)),
+                None if HOME_PINNED_TITLES.contains(&focused.title.as_str()) => {
+                    tiles.iter().position(|tile| tile.title == focused.title)
+                }
+                None => None,
+            })
+            .unwrap_or(0);
         self.tiles = tiles;
-        self.focused_idx = 0;
-        self.scroll_row_offset = 0;
+        self.ensure_focus_visible();
+    }
+
+    fn hide_more_recommendations(&mut self) {
+        // 同时丢弃尚未消费的已完成结果，保留三块固定磁贴已有的 ID 和封面任务。
+        self.refresh = None;
+        self.tiles.truncate(HOME_PINNED_TITLES.len());
+        if self.focused_idx >= self.tiles.len() {
+            self.focused_idx = 0;
+        }
         self.ensure_focus_visible();
     }
 
@@ -376,7 +407,7 @@ async fn fetch_playlist_cover_url(api: &mut ApiState, playlist_id: &str) -> Opti
         .map(|s| s.to_string())
 }
 
-/// 首页推荐 tile：每日推荐 + 推荐歌单卡片，已按固定顺序排好。
+/// 首页推荐 tile：网络只补固定入口的 ID、封面与额外推荐。
 pub(super) async fn fetch_home_tiles(api: &mut ApiState, show_more: bool) -> Vec<HomeTile> {
     let mut daily_tile = HomeTile::placeholder_daily();
     if let Ok(response) = api.recommend_songs().await
@@ -414,8 +445,8 @@ pub(super) async fn fetch_home_tiles(api: &mut ApiState, show_more: bool) -> Vec
             HomeTile::from_recommendation(card.id, card.title, card.subtitle, card.cover_url);
 
         if pinned_title == Some("私人雷达")
-            && let Some(playlist_id) = tile.id.clone()
-            && let Some(cover_url) = fetch_playlist_cover_url(api, &playlist_id).await
+            && let Some(playlist_id) = tile.id.as_deref()
+            && let Some(cover_url) = fetch_playlist_cover_url(api, playlist_id).await
         {
             tile.cover_url = Some(cover_url);
         }
@@ -464,14 +495,8 @@ pub(super) fn prioritize_home_tiles(mut tiles: Vec<HomeTile>, show_more: bool) -
         }
     }
 
-    pinned.extend(tiles);
-
-    if !show_more && pinned.len() > HOME_PINNED_TITLES.len() {
-        pinned.truncate(HOME_PINNED_TITLES.len());
-    }
-
-    if pinned.is_empty() {
-        pinned.push(HomeTile::placeholder_daily());
+    if show_more {
+        pinned.extend(tiles);
     }
 
     pinned
@@ -586,16 +611,9 @@ impl App {
     }
 
     pub(super) fn enter_home_tile(&mut self) {
-        if self.browse.home.tiles.is_empty() {
+        let Some(tile) = self.browse.home.focused_tile() else {
             return;
-        }
-
-        let focused = self
-            .browse
-            .home
-            .focused_idx
-            .min(self.browse.home.tiles.len() - 1);
-        let tile = &self.browse.home.tiles[focused];
+        };
         let title = tile.title.clone();
         let fallback_cover_url = tile.cover.url.clone();
         let Some(playlist_id) = tile.id.clone() else {
@@ -670,11 +688,25 @@ impl App {
         self.open_browse_page(Page::Playlist);
     }
 
+    fn invalidate_home_tile_hits(&mut self) {
+        // 首页侧栏的双击序号单独编码，不影响侧栏和其他页面的连击。
+        if let Some((_, Page::Home, index)) = self.last_content_click
+            && index < self.browse.home.tiles.len()
+        {
+            self.last_content_click = None;
+        }
+        self.home_tile_hits.clear();
+    }
+
     pub(super) fn refresh_home_recommendations(&mut self) {
+        if !self.config.home_more_recommend {
+            self.invalidate_home_tile_hits();
+            self.browse.home.hide_more_recommendations();
+            return;
+        }
         let mut api = self.api.clone();
-        let show_more = self.config.home_more_recommend;
         self.browse.home.start_refresh(
-            async move { fetch_home_tiles(&mut api, show_more).await },
+            async move { fetch_home_tiles(&mut api, true).await },
             self.wake.clone(),
         );
     }
@@ -689,6 +721,7 @@ impl App {
 
     /// 应用首页推荐 tile（首页刷新与启动初始化共用）。
     pub(super) fn apply_home_tiles(&mut self, tiles: Vec<HomeTile>) {
+        self.invalidate_home_tile_hits();
         self.browse.home.set_tiles(tiles);
         // 私人漫游 tile 封面：未播放过时为首歌封面，播放后为最后播放歌曲的封面
         self.sync_home_roam_tile_cover();
