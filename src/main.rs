@@ -6,6 +6,7 @@ mod lyrics;
 mod mac;
 mod render;
 mod status;
+mod terminal;
 mod tmplayer;
 mod ui;
 #[cfg(windows)]
@@ -19,14 +20,7 @@ use app::App;
 use compio::fs::{create_dir_all, remove_file};
 use compio::runtime::spawn;
 use compio::time::sleep;
-use crossterm::cursor::Show;
-use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, MouseEventKind,
-};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
+use crossterm::event::{Event, EventStream, MouseEventKind};
 use data::config::Config;
 use data::theme_loader::ThemeLoader;
 use directories::BaseDirs;
@@ -37,7 +31,9 @@ use ratatui::backend::Backend;
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use see::unsync::Receiver;
-use std::io::{self, Stdout};
+#[cfg(unix)]
+use std::io;
+use std::io::Stdout;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::LazyLock;
@@ -398,13 +394,7 @@ async fn app_main() -> Result<()> {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            DisableMouseCapture,
-            LeaveAlternateScreen,
-            Show
-        );
+        terminal::restore_after_panic();
         status::error(format!("panic: {info}"));
         status::print_error_report(&LOG_PATH);
         default_hook(info);
@@ -421,32 +411,15 @@ async fn run() -> Result<()> {
         .unwrap_or_default();
     let mut app = App::new(config, theme).await?;
 
-    let mut terminal = init_terminal()?;
+    let guard = terminal::TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let run_result = run_app(&mut terminal, &mut app).await;
-    let restore_result = restore_terminal(&mut terminal);
+    drop(terminal);
+    let restore_result = guard.restore();
     let persistence_result = app.flush_persistence();
     run_result?;
     restore_result?;
     persistence_result
-}
-
-fn init_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    Ok(Terminal::new(backend)?)
-}
-
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )?;
-    terminal.show_cursor()?;
-    Ok(())
 }
 
 pub fn launch<F: Future + 'static>(future: F) {
