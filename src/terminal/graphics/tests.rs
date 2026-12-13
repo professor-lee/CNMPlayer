@@ -104,6 +104,29 @@ fn kitty_requires_transmission_and_placeholder_support() {
 }
 
 #[test]
+fn no_color_disables_only_kitty_even_after_positive_live_replies() {
+    use crate::data::config::{Config, GraphicsProtocol};
+    let replies =
+        b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32,e=T,U=1;OK\x1b\\\x1b]1337;Capabilities=F\x07\x1b[?62;4c";
+    for value in ["1", "0", " "] {
+        let vars = [("TERM", "xterm-kitty"), ("NO_COLOR", value)];
+        assert!(!resolve(&vars, b"").0.kitty);
+        let (caps, _) = resolve(&[("SSH_TTY", "pts"), ("NO_COLOR", value)], replies);
+        assert!(caps.iterm2 && caps.sixel && !caps.kitty);
+        let mut config = Config {
+            terminal: caps,
+            graphics_protocol: GraphicsProtocol::Kitty,
+            ..Config::default()
+        };
+        assert_eq!(config.cover_protocol(), GraphicsProtocol::Halfblocks);
+        assert_eq!(config.graphics_protocol, GraphicsProtocol::Kitty);
+        config.cycle_graphics(1);
+        assert_eq!(config.cover_protocol(), GraphicsProtocol::Iterm2);
+    }
+    assert!(resolve(&[("NO_COLOR", "")], replies).0.kitty);
+}
+
+#[test]
 fn explicit_negative_replies_win_over_environment() {
     let vars = [("TERM", "xterm-kitty"), ("TERM_FEATURES", "FSx")];
     let (caps, events) = resolve(

@@ -81,6 +81,7 @@ impl Capabilities {
 struct Probe {
     caps: Capabilities,
     blocked: bool,
+    no_color: bool,
     transmission: Option<bool>,
     placeholders: Option<bool>,
     legacy_kitty: bool,
@@ -98,6 +99,9 @@ impl Probe {
             probe.caps.tty = true;
             return probe;
         }
+        // Kitty placeholder IDs use the foreground RGB. Crossterm suppresses
+        // that channel for any nonempty NO_COLOR, including whitespace.
+        probe.no_color = env("NO_COLOR").is_some_and(|value| !value.is_empty());
         let program = get("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
         probe.caps.tmux = get("TMUX").is_some() || term.starts_with("tmux") || program == "tmux";
         // screen 不支持我们的 tmux 包装；SSH 和 tmux 的环境可能来自另一次连接。
@@ -129,7 +133,10 @@ impl Probe {
     }
 
     fn needs_placeholder_query(&self) -> bool {
-        self.transmission == Some(true) && !self.legacy_kitty && self.placeholders.is_none()
+        !self.no_color
+            && self.transmission == Some(true)
+            && !self.legacy_kitty
+            && self.placeholders.is_none()
     }
 
     fn finish(mut self) -> Capabilities {
@@ -137,7 +144,8 @@ impl Probe {
         let transmitted = self
             .transmission
             .unwrap_or(self.da1.is_none() && self.caps.kitty);
-        self.caps.kitty = transmitted && self.placeholders.unwrap_or(self.legacy_kitty);
+        self.caps.kitty =
+            !self.no_color && transmitted && self.placeholders.unwrap_or(self.legacy_kitty);
         if let Some(sixel) = self.da1 {
             self.caps.sixel = sixel;
         }
