@@ -200,8 +200,8 @@ pub(crate) struct App {
     pub(crate) about_egg: AboutEasterEgg,
     /// 当前登录态的会话 cookie（登录/恢复成功后才有值），兼作「已登录」标记。
     session_cookie: Option<String>,
-    /// 会话存档里最后写入的 cookie；ApiClient 合并服务端刷新后与它比较，变了才写盘。
-    persisted_session_cookie: Option<String>,
+    /// 仅由串行持久化线程核对并更新，提交任务不等于保存成功。
+    session_archive: session::SessionArchive,
     pub(crate) should_quit: bool,
     launch_fullscreen_requested: bool,
     pub(crate) vip_audio_unlocked: bool,
@@ -262,7 +262,10 @@ impl App {
         let mut headers = header::HeaderMap::new();
         headers.insert(
             header::USER_AGENT,
-            header::HeaderValue::from_static(concat!("Mozilla/5.0 CNMPlayer/", env!("CARGO_PKG_VERSION"))),
+            header::HeaderValue::from_static(concat!(
+                "Mozilla/5.0 CNMPlayer/",
+                env!("CARGO_PKG_VERSION")
+            )),
         );
         headers.insert(
             header::REFERER,
@@ -354,7 +357,7 @@ impl App {
             #[cfg(feature = "easter-egg")]
             about_egg: AboutEasterEgg::default(),
             session_cookie: None,
-            persisted_session_cookie: saved_cookie.clone(),
+            session_archive: session::SessionArchive::new(saved_cookie.clone()),
             should_quit: false,
             launch_fullscreen_requested: false,
             vip_audio_unlocked: false,
@@ -438,23 +441,12 @@ impl App {
             return;
         };
         self.session_cookie = Some(cookie.clone());
-        if self.persisted_session_cookie.as_deref() == Some(cookie.as_str()) {
-            return;
-        }
-        self.persisted_session_cookie = Some(cookie.clone());
-        let _ = self
-            .persistence
-            .enqueue_latest(PersistenceKey::Session, move || {
-                session::save_cookie(&cookie)
-            });
+        self.session_archive.submit(&self.persistence, Some(cookie));
     }
 
     /// 删除会话存档（登出或存档 cookie 被服务端拒绝）。
     fn clear_persisted_session(&mut self) {
-        self.persisted_session_cookie = None;
-        let _ = self
-            .persistence
-            .enqueue_latest(PersistenceKey::Session, session::clear_cookie);
+        self.session_archive.submit(&self.persistence, None);
     }
 
     /// 退出时写完排队的存档；尚未报告过的失败与运行中的保存失败同一文案。

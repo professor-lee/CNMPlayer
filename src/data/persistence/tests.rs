@@ -191,6 +191,35 @@ fn ordinary_queue_is_bounded_and_rejected_job_is_dropped() {
 }
 
 #[test]
+fn multiple_save_failures_survive_a_single_flush_and_are_not_repeated() {
+    let worker = PersistenceWorker::spawn("persistence-distinct").unwrap();
+    worker.enqueue(|| Err(anyhow::anyhow!("cover"))).unwrap();
+    worker.enqueue(|| Err(anyhow::anyhow!("cover"))).unwrap();
+    worker
+        .enqueue_latest(PersistenceKey::Session, || Err(anyhow::anyhow!("denied")))
+        .unwrap();
+    worker
+        .enqueue_latest(PersistenceKey::Config, || Err(anyhow::anyhow!("denied")))
+        .unwrap();
+    worker.enqueue(|| Err(anyhow::anyhow!("storage"))).unwrap();
+    let (tx, rx) = mpsc::channel();
+    worker
+        .enqueue(move || {
+            tx.send(()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    rx.recv().unwrap();
+    assert_eq!(worker.take_unreported_error().as_deref(), Some("cover"));
+    assert_eq!(
+        worker.flush().unwrap_err().to_string(),
+        "denied; denied; storage"
+    );
+    assert!(worker.take_unreported_error().is_none());
+    worker.flush().unwrap();
+}
+
+#[test]
 fn cloned_handle_rejects_after_shutdown() {
     let worker = PersistenceWorker::spawn("persistence-shutdown-test").unwrap();
     let handle = worker.handle();

@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 
 const ORDINARY_CAPACITY: usize = 32;
 const KEYED_CAPACITY: usize = 4;
+const ERROR_CAPACITY: usize = 64;
 
 type Job = Box<dyn FnOnce() -> Result<()> + Send + 'static>;
 
@@ -35,9 +36,10 @@ enum Item {
     Shutdown(Sender<()>),
 }
 
-/// 某个 epoch 的第一条失败；`reported` 表示已经交给调用方报告过。
+/// 同一批次内按任务类型和错误内容去重；容量耗尽后保留一条溢出提示。
 struct EpochError {
     epoch: u64,
+    key: Option<PersistenceKey>,
     message: String,
     reported: bool,
 }
@@ -231,7 +233,7 @@ fn submit_latest(shared: &Arc<Shared>, key: PersistenceKey, job: Job) -> Result<
         if keyed_count >= KEYED_CAPACITY {
             let message = format!("persistence keyed queue full (capacity {KEYED_CAPACITY})");
             let epoch = state.epoch;
-            record_error(&mut state, epoch, message.clone());
+            record_error(&mut state, epoch, Some(key), message.clone());
             return Err(anyhow!(message));
         }
     }
@@ -241,23 +243,28 @@ fn submit_latest(shared: &Arc<Shared>, key: PersistenceKey, job: Job) -> Result<
     Ok(())
 }
 
-fn record_error(state: &mut State, epoch: u64, message: String) {
-    if state.errors.iter().any(|entry| entry.epoch == epoch) {
+fn record_error(state: &mut State, epoch: u64, key: Option<PersistenceKey>, message: String) {
+    let mut count = 0;
+    for entry in state.errors.iter().filter(|entry| entry.epoch == epoch) {
+        if entry.key == key && entry.message == message {
+            return;
+        }
+        count += 1;
+    }
+    if count > ERROR_CAPACITY {
         return;
     }
-    let index = state
-        .errors
-        .iter()
-        .position(|entry| entry.epoch > epoch)
-        .unwrap_or(state.errors.len());
-    state.errors.insert(
-        index,
-        EpochError {
-            epoch,
-            message,
-            reported: false,
-        },
-    );
+    let message = if count == ERROR_CAPACITY {
+        crate::status::localized("另有保存失败未列出", "Additional save failures omitted").into()
+    } else {
+        message
+    };
+    state.errors.push(EpochError {
+        epoch,
+        key,
+        message,
+        reported: false,
+    });
 }
 
 fn worker_main(shared: Arc<Shared>) {
@@ -282,18 +289,22 @@ fn worker_loop(shared: &Arc<Shared>) {
         };
 
         match item {
-            Item::Ordinary { epoch, job } => run_job(shared, epoch, job),
-            Item::Keyed { epoch, job, .. } => run_job(shared, epoch, job),
+            Item::Ordinary { epoch, job } => run_job(shared, epoch, None, job),
+            Item::Keyed { epoch, key, job } => run_job(shared, epoch, Some(key), job),
             Item::Flush { epoch, done } => {
                 let error = {
                     let mut state = shared.state.lock();
-                    state
-                        .errors
-                        .iter()
-                        .position(|entry| entry.epoch == epoch)
-                        .map(|index| state.errors.remove(index))
-                        .filter(|entry| !entry.reported)
-                        .map(|entry| entry.message)
+                    let mut messages = Vec::new();
+                    state.errors.retain_mut(|entry| {
+                        if entry.epoch != epoch {
+                            return true;
+                        }
+                        if !entry.reported {
+                            messages.push(std::mem::take(&mut entry.message));
+                        }
+                        false
+                    });
+                    (!messages.is_empty()).then(|| messages.join("; "))
                 };
                 let _ = done.send(error);
             }
@@ -308,7 +319,7 @@ fn worker_loop(shared: &Arc<Shared>) {
     }
 }
 
-fn run_job(shared: &Arc<Shared>, epoch: u64, job: Job) {
+fn run_job(shared: &Arc<Shared>, epoch: u64, key: Option<PersistenceKey>, job: Job) {
     let error = match job() {
         Ok(()) => return,
         Err(error) => format!("{error:#}"),
@@ -316,7 +327,7 @@ fn run_job(shared: &Arc<Shared>, epoch: u64, job: Job) {
     // 失败由调用方经 `take_unreported_error` / `flush` 报告一次，这里只留调试日志，避免重复。
     log::debug!("persistence worker job failed: {error}");
     let mut state = shared.state.lock();
-    record_error(&mut state, epoch, error);
+    record_error(&mut state, epoch, key, error);
 }
 
 fn worker_stopped_error(state: &State) -> anyhow::Error {
