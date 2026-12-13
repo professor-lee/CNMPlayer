@@ -1,6 +1,6 @@
 #!/bin/sh
 # CNMPlayer installer: GNU/Linux (glibc) and macOS. No sudo, no profile edits.
-# Usage: curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh | sh
+# Usage: curl -fsSL https://cnmplayer.professorlee.work/install.sh | sh
 # Env:   CNMPLAYER_VERSION (vX.Y.Z, default latest), CNMPLAYER_INSTALL_DIR.
 # Each install keeps a private version directory under the bin directory and
 # switches the cnmplayer symlink once, after checksum, archive and notices are

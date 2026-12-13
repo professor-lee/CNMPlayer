@@ -78,6 +78,10 @@ impl tmplayer::HostPlaybackBridge for AppFullscreenBridge<'_> {
         capture_host_snapshot(terminal, self.app)
     }
 
+    fn image_layer(&self) -> crate::render::native::Layer {
+        self.app.covers.pipeline.layer.clone()
+    }
+
     fn wake_signal(&self) -> crate::render::wake::WakeSignal {
         self.app.wake.clone()
     }
@@ -351,6 +355,8 @@ async fn run() -> Result<()> {
     let guard = terminal::TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let run_result = run_app(&mut terminal, &mut app).await;
+    let release = app.covers.pipeline.layer.release(terminal.backend_mut());
+    let run_result = run_result.and(release.map_err(Into::into));
     drop(terminal);
     let restore_result = guard.restore();
     if run_result.is_err() {
@@ -390,36 +396,45 @@ where
     rx
 }
 
-fn input_event() -> impl Stream<Item = impl AsyncFn(&mut App)> {
-    EventStream::new().filter_map(async |x| {
-        let x = x.ok()?;
-        match x {
-            Event::Key(_) | Event::Resize(_, _) => (),
-            Event::Mouse(e)
-                if matches!(
-                    e.kind,
-                    MouseEventKind::Down(_)
-                        | MouseEventKind::Up(_)
-                        | MouseEventKind::Drag(_)
-                        | MouseEventKind::ScrollUp
-                        | MouseEventKind::ScrollDown
-                ) => {}
-            _ => return None,
-        }
-        let d = async move |app: &mut App| {
+fn input_event(early: Vec<Event>) -> impl Stream<Item = impl AsyncFn(&mut App)> {
+    futures::stream::iter(early.into_iter().map(Ok))
+        .chain(EventStream::new())
+        .filter_map(async |x| {
+            let x = x.ok()?;
             match x {
-                Event::Key(key) => app.handle_key(key).await,
-                Event::Mouse(mouse) => app.handle_mouse(mouse).await,
-                _ => {}
+                Event::Key(_) | Event::Resize(_, _) => (),
+                Event::Mouse(e)
+                    if matches!(
+                        e.kind,
+                        MouseEventKind::Down(_)
+                            | MouseEventKind::Up(_)
+                            | MouseEventKind::Drag(_)
+                            | MouseEventKind::ScrollUp
+                            | MouseEventKind::ScrollDown
+                    ) => {}
+                _ => return None,
+            }
+            let d = async move |app: &mut App| {
+                match x {
+                    Event::Key(key) => app.handle_key(key).await,
+                    Event::Mouse(mouse) => app.handle_mouse(mouse).await,
+                    Event::Resize(..) => app.config.terminal.refresh_size(),
+                    _ => {}
+                };
+                app.sync_on_change();
             };
-            app.sync_on_change();
-        };
-        Some(d)
-    })
+            Some(d)
+        })
 }
 
 async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Result<()> {
-    let mut input = pin!(input_event());
+    // The probe owns input only between the first loading frame and EventStream.
+    terminal.draw(|frame| ui::draw(frame, app))?;
+    let (capabilities, early) = compio::runtime::spawn_blocking(terminal::graphics::detect)
+        .await
+        .map_err(|_| anyhow::anyhow!("terminal detection task panicked"))?;
+    app.config.terminal = capabilities;
+    let mut input = pin!(input_event(early));
     let mut clock = FrameClock::new(app.config.ui_fps, Instant::now());
     let mut was_continuous = false;
 
@@ -452,10 +467,16 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
 
         if clock.due(Instant::now()) {
             app.update_main_spectrum(Instant::now())?;
+            let mut cursor = None;
             terminal.draw(|frame| {
                 ui::draw(frame, app);
-                ui::draw_settings(frame, app);
+                cursor = ui::draw_settings(frame, app);
+                app.covers.pipeline.compose(frame.buffer_mut());
             })?;
+            app.covers
+                .pipeline
+                .layer
+                .flush(terminal.backend_mut(), cursor)?;
             app.covers.prepare();
             app.page_transition_presented(Instant::now());
             clock.presented(Instant::now());
@@ -500,6 +521,7 @@ async fn launch_tmplayer_fullscreen(
             }
         };
     app.set_fullscreen_context(false);
+    app.config.terminal.refresh_size();
     app.reset_main_spectrum();
     match exit {
         Some(tmplayer::FullscreenExit::QuitApplication) => app.should_quit = true,
@@ -524,7 +546,7 @@ fn capture_host_snapshot<B: Backend>(
     app.covers.poll();
     let snapshot = render::snapshot::capture(terminal, |frame| {
         ui::draw(frame, app);
-        ui::draw_settings(frame, app);
+        let _ = ui::draw_settings(frame, app);
     })?;
     app.covers.prepare();
     Ok(snapshot)

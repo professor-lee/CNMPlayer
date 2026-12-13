@@ -29,11 +29,17 @@ impl<'a, B: Backend> Tui<'a, B>
 where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    pub fn new(terminal: &'a mut Terminal<B>, wake: WakeSignal) -> Self {
+    pub(crate) fn new(
+        terminal: &'a mut Terminal<B>,
+        wake: WakeSignal,
+        layer: crate::render::native::Layer,
+    ) -> Self {
+        let mut covers = CoverPipeline::new(wake);
+        covers.layer = layer;
         Self {
             terminal,
             should_quit: false,
-            covers: CoverPipeline::new(wake),
+            covers,
             sidebar: PlaylistDrawer::default(),
         }
     }

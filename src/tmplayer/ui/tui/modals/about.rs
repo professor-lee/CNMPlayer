@@ -1,6 +1,7 @@
 use super::super::layout::centered_rect;
 use crate::tmplayer::app::state::AppState;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use crate::tmplayer::data::about::about_version_line;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
@@ -36,8 +37,6 @@ pub(in crate::tmplayer::ui::tui) fn render_about_modal(
     render_about_braille(f, chunks[0], app);
     render_about_text(f, chunks[1], app);
 
-    let info = crate::tmplayer::data::about::about_info();
-    let version = format!("v{}", info.version);
     let y = area.y + area.height.saturating_sub(1);
     let version_area = Rect {
         x: area.x.saturating_add(1),
@@ -46,7 +45,7 @@ pub(in crate::tmplayer::ui::tui) fn render_about_modal(
         height: 1,
     };
     f.render_widget(
-        Paragraph::new(version).alignment(Alignment::Center).style(
+        Paragraph::new(about_version_line(app.theme.color_accent())).style(
             Style::default()
                 .fg(app.theme.color_subtext())
                 .bg(app.theme.color_surface()),

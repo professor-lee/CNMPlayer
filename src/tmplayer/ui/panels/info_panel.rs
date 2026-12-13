@@ -368,11 +368,10 @@ pub fn render(f: &mut Frame, area: Rect, window_width: u16, app: &mut AppState) 
 
     let l = layout(area, window_width);
 
-    // ASCII artwork is exclusively the Off renderer. Halfblocks paints only
-    // prepared colored cells; a missing image leaves this area blank.
+    // Only Off uses ASCII. The cover pipeline handles all color renderers.
     if l.cover.width > 0
         && l.cover.height > 0
-        && app.config.graphics_protocol == crate::data::config::GraphicsProtocol::Off
+        && app.config.cover_protocol() == crate::data::config::GraphicsProtocol::Off
     {
         let show_border = app.config.album_border;
 

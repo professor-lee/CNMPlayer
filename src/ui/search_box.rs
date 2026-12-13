@@ -9,16 +9,16 @@ use unicode_width::UnicodeWidthChar;
 
 pub const TARGET_HEIGHT: u16 = 3;
 
-pub fn draw_search_box_overlay(frame: &mut Frame, app: &App) {
+pub fn draw_search_box_overlay(frame: &mut Frame, app: &App) -> Option<ratatui::layout::Position> {
     let size = frame.area();
     if size.width < 20 || size.height < 2 {
-        return;
+        return None;
     }
 
     let visible_h = ((app.input.search_motion.value() * f32::from(TARGET_HEIGHT)).round() as u16)
         .min(size.height);
     if visible_h == 0 {
-        return;
+        return None;
     }
 
     let width = (size.width / 2).max(24).min(size.width.saturating_sub(2));
@@ -40,7 +40,7 @@ pub fn draw_search_box_overlay(frame: &mut Frame, app: &App) {
     );
 
     if visible_h < TARGET_HEIGHT {
-        return;
+        return None;
     }
 
     let inner = area.inner(ratatui::layout::Margin {
@@ -48,7 +48,7 @@ pub fn draw_search_box_overlay(frame: &mut Frame, app: &App) {
         vertical: 1,
     });
     if inner.width == 0 || inner.height == 0 {
-        return;
+        return None;
     }
 
     let input = app.input.search_box_input.clone();
@@ -94,7 +94,9 @@ pub fn draw_search_box_overlay(frame: &mut Frame, app: &App) {
     let cursor_x = inner
         .x
         .saturating_add(cursor_offset.min(inner.width.saturating_sub(1)));
-    frame.set_cursor_position((cursor_x, inner.y));
+    let cursor = (cursor_x, inner.y).into();
+    frame.set_cursor_position(cursor);
+    Some(cursor)
 }
 
 fn base_bg_style(app: &App) -> Style {

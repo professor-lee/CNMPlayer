@@ -3,6 +3,7 @@ pub mod cover_renderer;
 pub(crate) mod drawer;
 pub(crate) mod frame_clock;
 pub mod graphics_overlay;
+pub(crate) mod native;
 
 /// Mark one final dirty frame when a continuous animation ends.
 ///

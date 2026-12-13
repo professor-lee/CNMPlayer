@@ -151,24 +151,23 @@ Entering the mode closes the sidebar and any open overlay. Settings, the search 
 
 ## Installation
 
-### Install with curl
+### Install with curl or irm
 
-Linux and macOS, from an empty directory:
+Linux and macOS:
 
 ```sh
-curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh -o cnmplayer-install.sh && sh cnmplayer-install.sh
+curl -fsSL https://cnmplayer.professorlee.work/install.sh | sh
 ```
 
-Windows PowerShell (5.1 or later), from an empty directory; no Git Bash or WSL needed:
+Windows PowerShell 5.1 or PowerShell 7:
 
 ```powershell
-curl.exe -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -o cnmplayer-install.ps1
-if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
+irm https://cnmplayer.professorlee.work/install.ps1 | iex
 ```
 
-You can inspect the downloaded script before running it. It installs for the current user without changing `PATH`; follow the path hint it prints. Set `CNMPLAYER_VERSION` to an exact release tag or `CNMPLAYER_INSTALL_DIR` to choose a binary directory. To upgrade, run the installer again. It checks the archive against `SHA256SUMS` from the same tag. If PowerShell policy disallows scripts, use the ZIP below instead.
+These commands run the hosted scripts directly. You can inspect the [Unix](https://cnmplayer.professorlee.work/install.sh) and [PowerShell](https://cnmplayer.professorlee.work/install.ps1) scripts first. Both install for the current user and verify the downloaded archive against `SHA256SUMS` from the same GitHub Release. To upgrade, run the command again. Set `CNMPLAYER_VERSION` to pin a release tag or `CNMPLAYER_INSTALL_DIR` to choose an installation directory.
 
-These release URLs become available with the first tag containing the [Unix](packaging/install.sh) and [Windows](packaging/install.ps1) installers. Older releases (including `v0.7.5`) only provide Linux archives; the Unix installer can install those as well.
+On Windows the installer adds its directory to your user `PATH` and the current PowerShell session, without changing the system `PATH`. Run `cnmplayer` immediately. If your environment restricts scripts, use the ZIP below. Linux and macOS leave `PATH` unchanged and print a hint if needed.
 
 ### Arch Linux (AUR)
 
@@ -213,9 +212,9 @@ sudo apt install -y build-essential cmake pkg-config \
 
 `libchafa-dev` must be chafa ≥ 1.8.0 (the image renderer probes it through `pkg-config`), and `libclang-dev` plus `libpipewire-0.3-dev` are needed because the PipeWire audio backend generates bindings at build time. `libasound2-dev` is a build-time requirement only: `cpal` compiles its ALSA backend unconditionally on Linux, while playback itself goes through PipeWire.
 
-On Windows, `cargo build --release` needs the Rust MSVC toolchain and linker. chafa is not used there (cover art uses halfblocks), TLS uses SChannel and audio uses WASAPI.
+On Windows, `cargo build --release` needs the Rust MSVC toolchain and linker. Halfblocks do not use chafa. TLS uses SChannel and audio uses WASAPI.
 
-On macOS, `cargo build --release` needs Rust and the Xcode Command Line Tools. Cover art uses halfblocks, TLS uses the Security framework and audio uses CoreAudio.
+On macOS, `cargo build --release` needs Rust and the Xcode Command Line Tools. Halfblocks do not use chafa. TLS uses the Security framework and audio uses CoreAudio.
 
 ### Requirements
 
@@ -254,9 +253,9 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `theme` | `frappe` | Any theme key from `themes/*.toml` (20 built-ins, custom files picked up); a broken file falls back to the default |
 | `language` | `zh` | `zh`, `en` |
 | `visualize` | `bars` | `hidden` (shown as "Off" in settings), `lyrics` ("Lyrics"), `bars`, `oscilloscope`, `vector`; all visualizers are internal |
-| `transparent_background` | `true` | Use the terminal background |
+| `transparent_background` | `false` | Use the terminal background |
 | `album_border` | `true` | Border around the fullscreen cover |
-| `graphics_protocol` | `halfblocks` | `off` (ASCII art) or `halfblocks` (colored halfblock cover rendering; legacy `auto` / `sixel` / `kitty` / `iterm2` values load as this) |
+| `graphics_protocol` | `halfblocks` | `off` (character art), `halfblocks` (colored cells), `kitty`, `iterm2`, `sixel`. Legacy `auto` loads as halfblocks. |
 | `show_hints` | `true` | Hint line on the content pages and in the fullscreen page's panel border |
 | `page_lyrics` | `false` | Two-line lyrics overlay on the content pages |
 | `page_lyrics_drag` | `true` | Lyrics overlay can be dragged with the mouse |
@@ -393,10 +392,12 @@ Fullscreen page:
 
 ## Notes
 
-- There are no command line flags. The environment variables are `CNMPLAYER_ASSET_DIR` (asset root) and `COLORTERM` / `TERM` (color capability detection); on Windows, color detection also reads `WT_SESSION` (Windows Terminal), `TERM_PROGRAM` and `ConEmuANSI`, and defaults to true color when the console accepts VT sequences.
+- There are no CLI flags. `CNMPLAYER_ASSET_DIR` sets the asset root. Color detection uses `COLORTERM` and `TERM`, plus `WT_SESSION`, `TERM_PROGRAM` and `ConEmuANSI` on Windows.
+- Each launch checks GitHub for the latest stable release once during loading. The check times out after two seconds without retrying. Both Settings → About panels show a newer version at the bottom. No updates are downloaded or installed.
 - AUR packages are for Arch Linux. Media control is MPRIS on Linux, SMTC on Windows (Windows 10 1607 or later) and Now Playing on macOS; other platforms have none. On macOS the program body runs on a worker thread while the main thread runs the Cocoa event loop that Now Playing needs; the app adds no Dock icon and does not take focus from the terminal.
 - API responses and cover downloads have a 30-second deadline covering headers and the complete body; slow audio bodies stay cooperatively cancellable instead of imposing a total song-download deadline.
-- Cover art never falls back to ASCII art: at most a transient halfblock preview is shown while loading, and missing or failed artwork stays blank.
+- Startup checks `TERM_FEATURES`, terminal hints and live capability replies. Settings always offers Off and Halfblocks, plus native protocols available in this session. An unavailable choice falls back to Halfblocks, or Off on a plain console. Only an explicit change replaces the saved preference.
+- Color covers start with a coarse preview. Kitty requires Unicode image placeholders. iTerm2 and Sixel redraw visible regions around overlays. Multiplexer passthrough settings can limit graphics support.
 
 ## Tech Stack
 
@@ -406,7 +407,7 @@ Fullscreen page:
 - NetEase API client: [CRIA](https://github.com/alpaca-herd/cria) (crate `cria-api`, imported as `cria`), split out of this repository; see *Related Projects*
 - Playback: rodio + symphonia (mp3 / flac) over PipeWire (WASAPI on Windows, CoreAudio on macOS)
 - Metadata, artwork and download tags: image + qrcode + lofty
-- Image rendering: ratatui-image + chafa (built-in halfblocks on Windows and macOS)
+- Cover art: ratatui-image (chafa for halfblocks on Linux), Kitty, iTerm2 and Sixel
 - Visualization: internal Cava Rust spectrum port (realfft) fed by a shared playback PCM tap
 - System media control: mpris-server on Linux, SMTC through the `windows` crate on Windows, MPNowPlayingInfoCenter / MPRemoteCommandCenter through `objc2-media-player` on macOS
 - Fullscreen playback: embedded `src/tmplayer/` UI using host playback and shared configuration

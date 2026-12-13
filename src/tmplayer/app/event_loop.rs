@@ -407,7 +407,11 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     // No screen-mode changes here. Tui owns only fullscreen rendering resources.
-    let mut tui = Tui::new(terminal, host_bridge.wake_signal());
+    let mut tui = Tui::new(
+        terminal,
+        host_bridge.wake_signal(),
+        host_bridge.image_layer(),
+    );
     app.pcm_ring = Some(host_bridge.pcm_ring());
     let mut last_layout =
         play_page_transition(&mut tui, app, host_bridge, true, host_snapshot).await?;
@@ -466,7 +470,10 @@ where
                         }
                         state_changed = true;
                     }
-                    Event::Resize(_, _) => state_changed = true,
+                    Event::Resize(_, _) => {
+                        app.config.terminal.refresh_size();
+                        state_changed = true;
+                    }
                     _ => {}
                 }
             }
@@ -1309,7 +1316,7 @@ async fn apply_general_settings_delta(
             };
             app.config.language = app.language;
         }
-        1 => app.config.graphics_protocol = app.config.graphics_protocol.cycle(delta),
+        1 => app.config.cycle_graphics(delta),
         2 => app.config.show_hints = !app.config.show_hints,
         3 => app.config.small_window_display = !app.config.small_window_display,
         4 => app.config.home_more_recommend = !app.config.home_more_recommend,

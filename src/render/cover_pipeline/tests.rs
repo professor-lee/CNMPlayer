@@ -23,6 +23,7 @@ fn final_cells_reuse_content_and_resize_discards_old_geometry() {
     let mut covers = CoverPipeline::new(WakeSignal::default());
     let key = CoverKey {
         hash: 1,
+        format: Format::default(),
         width: 6,
         height: 3,
     };
@@ -62,6 +63,7 @@ fn failure_ends_loading_without_retries_and_superseded_preview_stays_absent() {
     let mut covers = CoverPipeline::new(WakeSignal::default());
     let old = CoverKey {
         hash: 1,
+        format: Format::default(),
         width: 4,
         height: 2,
     };
@@ -96,10 +98,11 @@ fn failure_ends_loading_without_retries_and_superseded_preview_stays_absent() {
 fn preview_is_colored_halfblocks_and_partial_paint_preserves_source_rows() {
     let key = CoverKey {
         hash: 1,
+        format: Format::default(),
         width: 6,
         height: 3,
     };
-    let preview = prepare_preview(&image(), key.width, key.height);
+    let preview = prepare_preview(&image(), key);
     assert!(preview.content.iter().all(|cell| cell.symbol() == "▀"));
     let mut covers = CoverPipeline::new(WakeSignal::default());
     covers.pending.insert(

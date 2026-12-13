@@ -129,6 +129,7 @@ impl CoverFetchState {
                 frame,
                 CoverKey {
                     hash: self.identity,
+                    format: covers.format,
                     width: area.width,
                     height: full_rows,
                 },

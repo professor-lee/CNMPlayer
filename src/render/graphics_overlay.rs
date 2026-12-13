@@ -1,20 +1,13 @@
-const CELL_W_PX: u32 = 8;
-const CELL_H_PX: u32 = 16;
+use super::cover_pipeline::CoverKey;
 
-pub fn cover_viewport(
-    image_w: u32,
-    image_h: u32,
-    target_w: u16,
-    target_h: u16,
-) -> (u32, u32, u32, u32) {
+pub(super) fn cover_viewport(image_w: u32, image_h: u32, key: CoverKey) -> (u32, u32, u32, u32) {
+    let (target_w, target_h) = key.pixels();
     if target_w == 0 || target_h == 0 || image_w == 0 || image_h == 0 {
         return (0, 0, image_w.max(1), image_h.max(1));
     }
 
     let image_ratio = image_w as f64 / image_h as f64;
-    // Cell geometry in terminal space: 2 columns ~= 1 row in physical size.
-    // Keep image aspect visually correct by using cell pixel ratio for viewport fitting.
-    let target_ratio = (target_w as f64 * CELL_W_PX as f64) / (target_h as f64 * CELL_H_PX as f64);
+    let target_ratio = target_w as f64 / target_h as f64;
 
     if (image_ratio - target_ratio).abs() < f64::EPSILON {
         return (0, 0, image_w, image_h);

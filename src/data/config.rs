@@ -7,15 +7,15 @@ use std::sync::LazyLock;
 const LEGACY_STARTUP_FOLDER_KEY: &str = concat!("default", "_opening", "_folder");
 const LEGACY_STARTUP_FOLDER_KEY_KEBAB: &str = concat!("default", "-opening", "-folder");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GraphicsProtocol {
     Off,
     #[serde(alias = "auto")]
-    #[serde(alias = "sixel")]
-    #[serde(alias = "kitty")]
-    #[serde(alias = "iterm2")]
     Halfblocks,
+    Kitty,
+    Iterm2,
+    Sixel,
 }
 
 impl Default for GraphicsProtocol {
@@ -25,25 +25,30 @@ impl Default for GraphicsProtocol {
 }
 
 impl GraphicsProtocol {
-    const ALL: [Self; 2] = [Self::Off, Self::Halfblocks];
+    const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Halfblocks,
+        Self::Kitty,
+        Self::Iterm2,
+        Self::Sixel,
+    ];
 
-    pub fn cycle(self, delta: i32) -> Self {
-        if delta == 0 {
-            return self;
+    fn supported(self, caps: crate::terminal::graphics::Capabilities) -> bool {
+        match self {
+            Self::Off | Self::Halfblocks => true,
+            Self::Kitty => caps.kitty,
+            Self::Iterm2 => caps.iterm2,
+            Self::Sixel => caps.sixel,
         }
-
-        let current = match self {
-            GraphicsProtocol::Off => 0,
-            GraphicsProtocol::Halfblocks => 1,
-        };
-        let next = (current + delta).rem_euclid(Self::ALL.len() as i32) as usize;
-        Self::ALL[next]
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
-            GraphicsProtocol::Off => "off",
-            GraphicsProtocol::Halfblocks => "Halfblocks",
+            Self::Off => "Off",
+            Self::Halfblocks => "Halfblocks",
+            Self::Kitty => "Kitty",
+            Self::Iterm2 => "iTerm2",
+            Self::Sixel => "Sixel",
         }
     }
 }
@@ -57,6 +62,11 @@ pub struct Config {
     pub transparent_background: bool,
     pub album_border: bool,
     pub graphics_protocol: GraphicsProtocol,
+    // Session-only, including in fullscreen's Config clone. Never persist a fallback.
+    #[serde(skip)]
+    pub(crate) terminal: crate::terminal::graphics::Capabilities,
+    #[serde(skip)]
+    pub(crate) tty_halfblocks: bool,
     pub bars_gap: bool,
     pub bar_number: BarNumber,
     pub bar_channels: BarChannels,
@@ -376,6 +386,31 @@ fn complete_missing_fields(user: &mut toml::Table, defaults: &toml::Table) -> bo
 }
 
 impl Config {
+    pub(crate) fn cover_protocol(&self) -> GraphicsProtocol {
+        if self.terminal.tty && !self.tty_halfblocks {
+            GraphicsProtocol::Off
+        } else if self.graphics_protocol.supported(self.terminal) {
+            self.graphics_protocol
+        } else {
+            GraphicsProtocol::Halfblocks
+        }
+    }
+
+    pub(crate) fn cycle_graphics(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let current = self.cover_protocol();
+        let mut choices = GraphicsProtocol::ALL
+            .into_iter()
+            .filter(|p| p.supported(self.terminal));
+        let count = choices.clone().count() as i32;
+        let index = choices.clone().position(|p| p == current).unwrap() as i32;
+        let next = (index + delta.rem_euclid(count)) % count;
+        self.graphics_protocol = choices.nth(next as usize).unwrap();
+        self.tty_halfblocks =
+            self.terminal.tty && self.graphics_protocol == GraphicsProtocol::Halfblocks;
+    }
     /// 权限属于本次会话，不能用临时降档覆盖用户偏好。
     pub(crate) fn playback_quality(&self, vip_unlocked: bool) -> AudioQuality {
         self.audio_quality.clamp_for_vip(vip_unlocked)
@@ -406,10 +441,6 @@ impl Config {
             toml::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
         let legacy_startup_folder_key_present = user.contains_key(LEGACY_STARTUP_FOLDER_KEY_KEBAB)
             || user.contains_key(LEGACY_STARTUP_FOLDER_KEY);
-        let graphics_protocol_needs_save = matches!(
-            user.get("graphics_protocol").and_then(toml::Value::as_str),
-            Some("auto" | "sixel" | "kitty" | "iterm2")
-        );
         let completed = complete_missing_fields(&mut user, &DEFAULT_CONFIG.table);
         let mut cfg: Config = toml::Value::Table(user)
             .try_into()
@@ -451,11 +482,7 @@ impl Config {
             migrated_legacy_sidebar = true;
         }
 
-        if completed
-            || graphics_protocol_needs_save
-            || legacy_startup_folder_key_present
-            || migrated_legacy_sidebar
-        {
+        if completed || legacy_startup_folder_key_present || migrated_legacy_sidebar {
             cfg.save_to_path(path)?;
         }
 

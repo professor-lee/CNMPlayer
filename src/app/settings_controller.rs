@@ -903,11 +903,8 @@ impl App {
                 self.persist_config();
             }
             1 => {
-                let next_protocol = self.config.graphics_protocol.cycle(delta);
-                if next_protocol != self.config.graphics_protocol {
-                    self.config.graphics_protocol = next_protocol;
-                    self.persist_config();
-                }
+                self.config.cycle_graphics(delta);
+                self.persist_config();
             }
             2 => {
                 self.config.show_hints = !self.config.show_hints;
