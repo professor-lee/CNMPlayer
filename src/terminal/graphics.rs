@@ -30,12 +30,13 @@ pub(crate) struct Capabilities {
 
 const TIMEOUT: Duration = Duration::from_millis(150);
 const QUERY: &str = concat!(
-    "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", // RGB 直传
-    "\x1b_Ga=q,i=32,e=T,U=1\x1b\\",               // Unicode 占位符
-    "\x1b[>q",                                    // XTVERSION（旧 Kitty 不支持 e=T）
-    "\x1b]1337;Capabilities\x1b\\",
+    "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
+    "\x1b[>q\x1b]1337;Capabilities\x1b\\",
     "\x1b[16t\x1b[c\x1b[5n",
 );
+// Pre-0.50 Kitty logs a malformed command for e=T. Query it only when the
+// transmission worked but we cannot establish support from the host/version.
+const PLACEHOLDER_QUERY: &str = "\x1b_Ga=q,i=32,e=T,U=1\x1b\\\x1b[5n";
 
 pub(crate) fn detect() -> (Capabilities, Vec<Event>) {
     let mut probe = Probe::environment(|name| std::env::var(name).ok());
@@ -53,10 +54,10 @@ pub(crate) fn detect() -> (Capabilities, Vec<Event>) {
         return (caps, events);
     }
     probe.caps.refresh_size();
-    if !probe.blocked {
-        let mut buffer = [0; 2048];
-        let len = exchange(probe.caps.tmux, &mut buffer, &mut events).unwrap_or(0);
-        probe.parse(&buffer[..len], &mut events);
+    if !probe.blocked
+        && let Err(err) = exchange(&mut probe, &mut events)
+    {
+        log::debug!("terminal graphics query: {err}");
     }
     (probe.finish(), events)
 }
@@ -125,6 +126,10 @@ impl Probe {
                 || get("KITTY_WINDOW_ID").is_some());
         probe.caps.kitty = probe.legacy_kitty;
         probe
+    }
+
+    fn needs_placeholder_query(&self) -> bool {
+        self.transmission == Some(true) && !self.legacy_kitty && self.placeholders.is_none()
     }
 
     fn finish(mut self) -> Capabilities {
@@ -241,6 +246,12 @@ impl Probe {
                         let minor = rest.split('.').next().and_then(|s| s.parse::<u16>().ok());
                         major.parse::<u16>().is_ok_and(|n| n > 0) || minor.is_some_and(|n| n >= 28)
                     }));
+            if name.starts_with("kitty")
+                || name.starts_with("wezterm")
+                || name.starts_with("konsole")
+            {
+                self.placeholders.get_or_insert(self.legacy_kitty);
+            }
             self.caps.iterm2 = ["iterm2", "wezterm", "mintty"]
                 .iter()
                 .any(|prefix| name.starts_with(*prefix));
@@ -267,30 +278,40 @@ fn features(value: &str) -> (bool, bool) {
     (sixel, file)
 }
 
-fn exchange(tmux: bool, buffer: &mut [u8], events: &mut Vec<Event>) -> io::Result<usize> {
+fn exchange(probe: &mut Probe, events: &mut Vec<Event>) -> io::Result<()> {
     let deadline = Instant::now() + TIMEOUT;
     #[cfg(unix)]
     let _input = platform::Nonblocking::new(libc::STDIN_FILENO)?;
     #[cfg(unix)]
     let _output = platform::Nonblocking::new(libc::STDOUT_FILENO)?;
-    if tmux {
-        // 只探测经透传能到达的外层终端，不读取/修改 tmux 配置。
-        let mut wrapped = String::with_capacity(2 * QUERY.len() + 10);
-        wrapped.push_str("\x1bPtmux;");
-        for ch in QUERY.chars() {
-            if ch == '\x1b' {
+    let mut ask = |probe: &mut Probe, query: &str| -> io::Result<()> {
+        let mut buffer = [0; 2048];
+        if probe.caps.tmux {
+            // 只探测经透传能到达的外层终端，不读取/修改 tmux 配置。
+            let mut wrapped = String::with_capacity(2 * query.len() + 10);
+            wrapped.push_str("\x1bPtmux;");
+            for ch in query.chars() {
+                if ch == '\x1b' {
+                    wrapped.push(ch);
+                }
                 wrapped.push(ch);
             }
-            wrapped.push(ch);
+            wrapped.push_str("\x1b\\");
+            platform::send(wrapped.as_bytes())?;
+        } else {
+            platform::send(query.as_bytes())?;
         }
-        wrapped.push_str("\x1b\\");
-        platform::send(wrapped.as_bytes())?;
-    } else {
-        platform::send(QUERY.as_bytes())?;
+        let n = collect(&mut buffer, deadline, Instant::now, |out, wait| {
+            platform::read(out, wait, events)
+        });
+        probe.parse(&buffer[..n], events);
+        Ok(())
+    };
+    ask(probe, QUERY)?;
+    if probe.needs_placeholder_query() && Instant::now() < deadline {
+        ask(probe, PLACEHOLDER_QUERY)?;
     }
-    Ok(collect(buffer, deadline, Instant::now, |out, wait| {
-        platform::read(out, wait, events)
-    }))
+    Ok(())
 }
 
 fn collect(

@@ -65,6 +65,25 @@ fn remote_and_multiplexed_sessions_require_live_evidence() {
 }
 
 #[test]
+fn feature_probe_is_needed_only_for_unidentified_graphics_terminals() {
+    for (name, expected) in [
+        ("kitty(0.49.2)", false),
+        ("kitty(0.27.0)", false),
+        ("WezTerm 20240203", false),
+        ("other", true),
+    ] {
+        let mut probe = Probe::environment(|_| None);
+        let reply = format!("\x1b_Gi=31;OK\x1b\\\x1bP>|{name}\x1b\\\x1b[?62c");
+        probe.parse(reply.as_bytes(), &mut Vec::new());
+        assert_eq!(probe.needs_placeholder_query(), expected, "{name}");
+        if expected {
+            probe.parse(b"\x1b_Gi=32,e=T,U=1;OK\x1b\\", &mut Vec::new());
+            assert!(probe.finish().kitty);
+        }
+    }
+}
+
+#[test]
 fn kitty_requires_transmission_and_placeholder_support() {
     let rgb = b"\x1b_Gi=31;OK\x1b\\";
     assert!(!resolve(&[("TERM_PROGRAM", "WezTerm")], rgb).0.kitty);
