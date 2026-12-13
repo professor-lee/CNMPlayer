@@ -46,6 +46,7 @@ cpal = { version = "0.18", features = ["pipewire"] }
 # 沉浸环绕声 杜比全景声 超清母带 flac !SVIP
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac"] }
 lofty = "0.25.4"
+tempfile = "3.27"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

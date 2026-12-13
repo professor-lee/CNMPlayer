@@ -10,6 +10,8 @@ on:
     branches: [develop]
     paths:
       - '.github/workflows/release.yml'
+      - '.github/scripts/publish_release.py'
+      - '.github/scripts/test_publish_release.py'
       - 'packaging/install.sh'
       - 'packaging/install.ps1'
     tags: ['v*']
@@ -65,6 +67,10 @@ jobs:
       - name: Record released commit
         id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Test release publication offline
+        if: github.event_name == 'push'
+        run: python3 .github/scripts/test_publish_release.py
 
   build:
     name: Build ${{ matrix.asset }}
@@ -250,15 +256,13 @@ jobs:
           name: release-dist
           path: dist
 
-      # create 已存在时回退为 upload，保证 re-run 幂等
+      # 首次连同全部资产创建；重跑仅补缺失，禁止改写已发布的内容。
       - name: Publish verified release files
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.guard.outputs.tag }}
-        run: |
-          (cd dist && sha256sum --check --strict SHA256SUMS)
-          gh release create "$TAG" --verify-tag --generate-notes dist/* \
-            || gh release upload "$TAG" --clobber dist/*
+        run: python3 .github/scripts/publish_release.py
 
   aur:
     name: Sync AUR packages

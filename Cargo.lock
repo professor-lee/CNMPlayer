@@ -666,6 +666,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
+ "tempfile",
  "toml",
  "unicode-width",
  "windows 0.62.2",

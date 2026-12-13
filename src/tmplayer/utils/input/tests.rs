@@ -1,5 +1,58 @@
-use super::*;
-use crossterm::event::{MouseEvent, MouseEventKind};
+use super::{Action, map_key, map_mouse};
+use crate::data::config::Config;
+use crate::tmplayer::app::state::Overlay;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+#[test]
+fn force_quit_precedes_every_overlay_and_colliding_bindings() {
+    let config = Config {
+        keybind_settings: "Ctrl+C".into(),
+        keybind_fullscreen_eq_reset: "Ctrl+C".into(),
+        ..Config::default()
+    };
+    let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    for overlay in [
+        Overlay::None,
+        Overlay::Playlist,
+        Overlay::SettingsModal,
+        Overlay::GeneralSettingsModal,
+        Overlay::MprisNameEditModal,
+        Overlay::BarSettingsModal,
+        Overlay::LyricsSettingsModal,
+        Overlay::DownloadSettingsModal,
+        Overlay::DownloadPathEditModal,
+        Overlay::AboutModal,
+        Overlay::HelpModal,
+        Overlay::EqModal,
+    ] {
+        assert_eq!(
+            map_key(key, overlay, &config),
+            Action::QuitApplication,
+            "{overlay:?}"
+        );
+    }
+}
+
+#[test]
+fn fullscreen_toggle_and_escape_keep_their_local_exit_semantics() {
+    let config = Config::default();
+    let toggle = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    for overlay in [Overlay::None, Overlay::Playlist] {
+        assert_eq!(map_key(toggle, overlay, &config), Action::Quit);
+    }
+    assert_eq!(
+        map_key(esc(), Overlay::Playlist, &config),
+        Action::CloseOverlay
+    );
+    for overlay in [
+        Overlay::SettingsModal,
+        Overlay::DownloadPathEditModal,
+        Overlay::MprisNameEditModal,
+    ] {
+        assert_eq!(map_key(toggle, overlay, &config), Action::None);
+        assert_eq!(map_key(esc(), overlay, &config), Action::CloseOverlay);
+    }
+}
 
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
     MouseEvent {

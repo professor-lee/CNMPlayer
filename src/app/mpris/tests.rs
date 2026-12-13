@@ -1,4 +1,47 @@
-use super::{MprisName, resolve_mpris_name};
+use super::{MprisName, metadata_update, resolve_mpris_name};
+use crate::app::mpris_bridge::MetadataUpdate;
+use crate::app::playback_controller::PlaybackTrack;
+
+#[test]
+fn logout_clears_metadata_once_and_replaying_the_same_song_exports_it_again() {
+    let mut last = None;
+    let mut track = PlaybackTrack {
+        song_id: "42".into(),
+        title: "第一首".into(),
+        artist: "歌手".into(),
+        album: "专辑".into(),
+        duration_ms: 120_000,
+        cover_url: None,
+        cover: None,
+        lyrics: None,
+    };
+    assert!(matches!(
+        metadata_update(&mut last, Some(&track)),
+        MetadataUpdate::Set(ref exported) if exported.title == "第一首"
+    ));
+    assert!(matches!(
+        metadata_update(&mut last, Some(&track)),
+        MetadataUpdate::Unchanged
+    ));
+    track.title = "修正后的标题".into();
+    assert!(matches!(
+        metadata_update(&mut last, Some(&track)),
+        MetadataUpdate::Set(ref exported) if exported.title == "修正后的标题"
+    ));
+    assert!(matches!(
+        metadata_update(&mut last, None),
+        MetadataUpdate::Clear
+    ));
+    assert!(last.is_none());
+    assert!(matches!(
+        metadata_update(&mut last, None),
+        MetadataUpdate::Unchanged
+    ));
+    assert!(matches!(
+        metadata_update(&mut last, Some(&track)),
+        MetadataUpdate::Set(ref exported) if exported.song_id == "42"
+    ));
+}
 
 #[test]
 fn mpris_name_templates_preserve_text_and_replace_only_the_supported_token() {

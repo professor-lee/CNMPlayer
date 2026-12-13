@@ -108,9 +108,10 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 
 - 下载到系统音乐目录下的 `cnmplayer/`（`download_path` 可改；系统没有音乐目录时回退 `~/Music/cnmplayer/`）
 - 入口：主程序单曲行上的下载按钮、全屏页标题行爱心左侧的按钮、`Ctrl+Alt+D`（主程序）与 `Ctrl+D`（全屏页）；再按一次会取消下载并删掉半成品文件
-- 同一时间只跑一个下载任务，多次触发会排队依次执行
+- 下载按顺序逐个执行。每次尝试使用独立临时文件，不覆盖已存在的目标文件。连续 15 秒未收到音频数据时重试，含首次在内最多尝试三次。
 - 文件名 `标题 - 作者 - 专辑.<mp3|flac>`，并写入标签：标题、作者、专辑、曲目号、日期、内嵌封面与歌词（无损写 Vorbis Comment，mp3 写 ID3v2）
-- 设置弹窗的「下载设置」可调下载音质与下载路径：绝对路径生效；留空或填字面量 `Null` 即禁用下载（界面不再显示下载入口，「音质」灰置）
+- 「下载设置」默认选择「跟随播放音质」，每次发起下载时使用当时的播放音质。也可以单独指定下载档位。已有的固定档位保持不变，恢复默认后改为跟随播放音质。
+- 下载路径须为绝对路径；留空或填字面量 `Null` 即禁用下载（界面不再显示下载入口，「音质」灰置）。
 
 ### 可视化
 
@@ -221,7 +222,7 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 - Linux 上的 PipeWire 音频（ALSA 后端已弃用），以及运行时的 chafa 共享库；macOS 不需要额外的运行时库
 - 播放与导航图标要求 Nerd Font；程序不根据 `TERM` 猜测字形是否可用
 
-系统默认输出设备切换或消失时（例如拔掉耳机），播放会暂停并保留进度，不会自动继续；按播放即在当前输出设备上继续。macOS 上如果已经没有任何输出设备，系统会停掉音频流；设备回来后按播放会换一条新的音频流，从原位置继续（仍没有设备时保持暂停，并提示没有可用的音频输出设备）。只有输出流真正失效才会停止播放，并作为报错记录（见下文）。
+默认输出设备切换或消失时，播放会暂停并保留进度，不会自动继续。按播放可在当前输出设备上继续。Windows 和 macOS 会在需要时重建设备流；仍无可用设备时保持暂停。不可恢复的输出错误会停止播放并记入退出报告。
 
 ## 首次运行与资源目录
 
@@ -270,8 +271,8 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 | `scrobble` | `false` | 通用设置 → 听歌上报：切歌、播放停止与退出时，把 20 秒以上的实际收听时长（暂停不计）上报网易云“听歌排行”；可能存在风控风险 |
 | `mpris_name` | `""` | 通用设置 → MPRIS服务名称（仅 Linux）：支持纯文本及 `@play`（当前曲名，暂停保留）；留空或无当前曲名时使用 `CNMPlayer`。Windows 与 macOS 上没有这一行：SMTC 的来源名取自应用注册信息，控制中心显示的应用名由系统按进程决定，都不读取这一项 |
 | `default_opening_title` | `""` | 替换登录页与加载页的 ASCII 标题，支持 `\n` |
-| `audio_quality` | `exhigh` | `standard`、`higher`、`exhigh`、`lossless`、`hires`、`jyeffect`、`sky`、`dolby`、`jymaster`；非 VIP 账号会被限制到 `exhigh` |
-| `download_audio_quality` | `exhigh` | 下载音质：与 `audio_quality` 同一套可选值，同样按 VIP 权限放开 |
+| `audio_quality` | `exhigh` | `standard`、`higher`、`exhigh`、`lossless`、`hires`、`jyeffect`、`sky`、`dolby`、`jymaster`；未确认 VIP 权限时最高使用 `exhigh`，不会改写偏好 |
+| `download_audio_quality` | `follow` | `follow` 跟随播放音质，或指定 `audio_quality` 的任一固定档位；同样受 VIP 权限限制 |
 | `download_path` | 未设置 | 下载目录（绝对路径，默认 `<系统音乐目录>/cnmplayer/`，没有音乐目录时回退 `~/Music/cnmplayer/`）；留空或填字面量 `Null`（不区分大小写）表示显式禁用下载 |
 | `playback_memory` | `false` | 持久化并恢复队列、索引与循环模式 |
 | `eq_bands_db` | 10 个 `0.0` | 均衡器各段增益（dB），在全屏 EQ 弹窗中调整 |
@@ -282,12 +283,12 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 | `ui_fps` | `60` | 正整数，控制主程序与全屏页连续动画的 UI 提交上限；输入/内容脏帧立即提交，空闲时按 1 秒心跳刷新。实际 FPS 取决于终端速度与处理开销 |
 | `cache.path` | 未设置 | 缓存目录覆盖（默认用系统缓存目录） |
 | `cache.clean_strategy` | `both` | `size`、`age`、`both` |
-| `cache.max_size_mb` | `500` | LRU 阶段的容量上限 |
+| `cache.max_size_mb` | `500` | 容量上限；超出时优先删除修改时间最早的文件 |
 | `cache.max_age_days` | `7` | 按时间清理阶段的有效期 |
 | `cache.clean_on_startup` | `true` | 启动时执行清理 |
 | `keybind_*` | 见下文 | 26 个可重绑快捷键 |
 
-清理按「先按时间、再按容量 LRU」两遍执行，且只统计目录下直属的文件。
+`both` 策略先按有效期、再按容量清理。两者都以文件修改时间为准，不按最近播放时间排序，只统计缓存目录下的直属文件。
 
 ## 快捷键
 
@@ -357,6 +358,7 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 登录页：
 
 - `F1` 刷新二维码，`F2` 账号登录，`F3` 手机号登录
+- 二维码过期后自动换码。换码失败时，等待 5 秒再试；按 `F1` 可立即刷新，切换登录方式会取消重试。
 - `Tab` / `Down` 下一个字段，`Shift+Tab` / `Up` 上一个字段，`Enter` 确认或提交
 - 用户名 / 密码输入框未聚焦时 `Q` 退出
 

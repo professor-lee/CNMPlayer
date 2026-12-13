@@ -30,115 +30,95 @@ impl KeyScope {
     }
 }
 
-/// 一个可重绑槽位。槽位序号 = 在 [`SLOTS`] 中的下标。
+/// 槽位序号只供当前进程的设置页使用；配置按字段名存储。
 pub(crate) struct KeySlot {
     zh: &'static str,
     en: &'static str,
+    group: KeyGroup,
     pub(crate) scope: KeyScope,
+    host_action: Option<KeybindAction>,
     pub(crate) get: fn(&Config) -> &String,
     pub(crate) get_mut: fn(&mut Config) -> &mut String,
 }
 
-macro_rules! slot {
-    ($field:ident, $scope:ident, $zh:literal, $en:literal) => {
-        KeySlot {
-            zh: $zh,
-            en: $en,
-            scope: KeyScope::$scope,
-            get: |config| &config.$field,
-            get_mut: |config| &mut config.$field,
+// 括号内为宿主全局动作。全屏键与仅由小窗口处理的键不进入全局分派。
+macro_rules! key_slots {
+    ($($group:ident {
+        $($field:ident: $scope:ident $(($action:ident))?, $zh:literal, $en:literal;)+
+    })+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum KeybindAction {
+            $($($($action,)?)+)+
         }
+
+        pub(crate) const SLOTS: &[KeySlot] = &[
+            $($(KeySlot {
+                zh: $zh,
+                en: $en,
+                group: KeyGroup::$group,
+                scope: KeyScope::$scope,
+                host_action: key_slots!(@action $($action)?),
+                get: |config| &config.$field,
+                get_mut: |config| &mut config.$field,
+            },)+)+
+        ];
     };
+    (@action $action:ident) => { Some(KeybindAction::$action) };
+    (@action) => { None };
 }
 
-pub(crate) const SLOTS: [KeySlot; 26] = [
-    slot!(keybind_search_box, Host, "搜索框", "Search Box"),
-    slot!(keybind_fullscreen, Both, "全屏播放页", "Fullscreen"),
-    slot!(keybind_settings, Both, "设置弹窗", "Settings"),
-    slot!(
-        keybind_sidebar,
-        Both,
-        "侧边栏 / 歌单浮层",
-        "Sidebar / Playlist Overlay"
-    ),
-    slot!(keybind_quit, Host, "退出应用", "Quit"),
-    slot!(keybind_page_up, Host, "快速上翻页", "Page Up"),
-    slot!(keybind_page_down, Host, "快速下翻页", "Page Down"),
-    slot!(keybind_prev, Host, "上一首", "Previous"),
-    slot!(keybind_next, Host, "下一首", "Next"),
-    slot!(keybind_toggle_play_pause, Host, "播放/暂停", "Play/Pause"),
-    slot!(keybind_fullscreen_prev, Fullscreen, "上一首", "Previous"),
-    slot!(keybind_fullscreen_next, Fullscreen, "下一首", "Next"),
-    slot!(
-        keybind_fullscreen_toggle_play_pause,
-        Fullscreen,
-        "播放/暂停",
-        "Play/Pause"
-    ),
-    slot!(
-        keybind_fullscreen_toggle_mode,
-        Fullscreen,
-        "循环模式切换",
-        "Repeat Mode"
-    ),
-    slot!(keybind_fullscreen_eq, Fullscreen, "均衡器", "Equalizer"),
-    slot!(
-        keybind_fullscreen_eq_reset,
-        Fullscreen,
-        "均衡器重置",
-        "Equalizer Reset"
-    ),
-    slot!(
-        keybind_toggle_like_fullscreen,
-        Fullscreen,
-        "收藏/取消收藏歌曲",
-        "Like/Unlike Song"
-    ),
-    slot!(keybind_toggle_mode, Host, "循环模式切换", "Repeat Mode"),
-    slot!(
-        keybind_toggle_like_collapsed,
-        Host,
-        "收藏/取消收藏歌曲",
-        "Like/Unlike Song"
-    ),
-    slot!(
-        keybind_small_window_toggle,
-        Host,
-        "小窗口面板切换",
-        "Small Window Switch"
-    ),
-    slot!(keybind_download, Host, "下载歌曲", "Download Song"),
-    slot!(
-        keybind_download_fullscreen,
-        Fullscreen,
-        "下载歌曲",
-        "Download Song"
-    ),
-    slot!(
-        keybind_toggle_subscribe,
-        Host,
-        "收藏歌手/歌单",
-        "Follow Artist/Collect Playlist"
-    ),
-    slot!(
-        keybind_fullscreen_open_artist,
-        Fullscreen,
-        "进入歌手页",
-        "Open Artist"
-    ),
-    slot!(
-        keybind_fullscreen_open_album,
-        Fullscreen,
-        "进入专辑页",
-        "Open Album"
-    ),
-    slot!(
-        keybind_private_roam_mode,
-        Host,
-        "私人漫游模式切换",
-        "Private Roam Mode"
-    ),
-];
+key_slots! {
+    General {
+        keybind_search_box: Host(SearchBox), "搜索框", "Search Box";
+        keybind_fullscreen: Both(Fullscreen), "全屏播放页", "Fullscreen";
+        keybind_settings: Both(Settings), "设置弹窗", "Settings";
+        keybind_sidebar: Both(Sidebar), "侧边栏 / 歌单浮层", "Sidebar / Playlist Overlay";
+        keybind_quit: Host(Quit), "退出应用", "Quit";
+        keybind_page_up: Host(PageUp), "快速上翻页", "Page Up";
+        keybind_page_down: Host(PageDown), "快速下翻页", "Page Down";
+    }
+    Playback {
+        keybind_prev: Host(Prev), "上一首", "Previous";
+        keybind_next: Host(Next), "下一首", "Next";
+        keybind_toggle_play_pause: Host(TogglePlayPause), "播放/暂停", "Play/Pause";
+        keybind_toggle_mode: Host(ToggleMode), "循环模式切换", "Repeat Mode";
+        keybind_private_roam_mode: Host(PrivateRoamMode), "私人漫游模式切换", "Private Roam Mode";
+        keybind_fullscreen_prev: Fullscreen, "上一首", "Previous";
+        keybind_fullscreen_next: Fullscreen, "下一首", "Next";
+        keybind_fullscreen_toggle_play_pause: Fullscreen, "播放/暂停", "Play/Pause";
+        keybind_fullscreen_toggle_mode: Fullscreen, "循环模式切换", "Repeat Mode";
+    }
+    Library {
+        keybind_toggle_like_collapsed: Host(ToggleLikeCollapsed), "收藏/取消收藏歌曲", "Like/Unlike Song";
+        keybind_toggle_like_fullscreen: Fullscreen, "收藏/取消收藏歌曲", "Like/Unlike Song";
+        keybind_toggle_subscribe: Host(ToggleSubscribe), "收藏歌手/歌单", "Follow Artist/Collect Playlist";
+        keybind_download: Host(Download), "下载歌曲", "Download Song";
+        keybind_download_fullscreen: Fullscreen, "下载歌曲", "Download Song";
+    }
+    Jump {
+        keybind_fullscreen_open_artist: Fullscreen, "进入歌手页", "Open Artist";
+        keybind_fullscreen_open_album: Fullscreen, "进入专辑页", "Open Album";
+    }
+    Equalizer {
+        keybind_fullscreen_eq: Fullscreen, "均衡器", "Equalizer";
+        keybind_fullscreen_eq_reset: Fullscreen, "均衡器重置", "Equalizer Reset";
+    }
+    Window {
+        keybind_small_window_toggle: Host, "小窗口面板切换", "Small Window Switch";
+    }
+}
+
+pub(crate) fn host_action(config: &Config, key: KeyEvent) -> Option<KeybindAction> {
+    let actual = key_event_to_keybind_text(key)?;
+    SLOTS
+        .iter()
+        .filter(|slot| slot.scope.host())
+        .find_map(|slot| {
+            let action = slot.host_action?;
+            let expected = normalize_keybind_text((slot.get)(config))?;
+            expected.eq_ignore_ascii_case(&actual).then_some(action)
+        })
+}
 
 pub(crate) const KEY_FORCE_QUIT: &str = "Ctrl+C";
 pub(crate) const KEY_TOGGLE_KEYBINDS: &str = "Ctrl+K";
@@ -169,7 +149,7 @@ pub(crate) const FIXED: [FixedKey; 9] = [
     FixedKey {
         zh: "强制退出",
         en: "Force Quit",
-        scope: KeyScope::Host,
+        scope: KeyScope::Both,
         keys: &[KEY_FORCE_QUIT],
     },
     FixedKey {
@@ -270,63 +250,6 @@ impl KeyRow {
     }
 }
 
-/// 按功能分组的展示顺序（与槽位序号无关；槽位序号不落盘，配置按字段名存）。
-const LAYOUT: &[(KeyGroup, &[KeyRow])] = &[
-    (
-        KeyGroup::General,
-        &[
-            KeyRow::Slot(0),
-            KeyRow::Slot(1),
-            KeyRow::Slot(2),
-            KeyRow::Slot(3),
-            KeyRow::Slot(4),
-            KeyRow::Slot(5),
-            KeyRow::Slot(6),
-        ],
-    ),
-    (
-        KeyGroup::Playback,
-        &[
-            KeyRow::Slot(7),
-            KeyRow::Slot(8),
-            KeyRow::Slot(9),
-            KeyRow::Slot(17),
-            KeyRow::Slot(25),
-            KeyRow::Slot(10),
-            KeyRow::Slot(11),
-            KeyRow::Slot(12),
-            KeyRow::Slot(13),
-        ],
-    ),
-    (
-        KeyGroup::Library,
-        &[
-            KeyRow::Slot(18),
-            KeyRow::Slot(16),
-            KeyRow::Slot(22),
-            KeyRow::Slot(20),
-            KeyRow::Slot(21),
-        ],
-    ),
-    (KeyGroup::Jump, &[KeyRow::Slot(23), KeyRow::Slot(24)]),
-    (KeyGroup::Equalizer, &[KeyRow::Slot(14), KeyRow::Slot(15)]),
-    (KeyGroup::Window, &[KeyRow::Slot(19)]),
-    (
-        KeyGroup::Fixed,
-        &[
-            KeyRow::Fixed(0),
-            KeyRow::Fixed(1),
-            KeyRow::Fixed(2),
-            KeyRow::Fixed(3),
-            KeyRow::Fixed(4),
-            KeyRow::Fixed(5),
-            KeyRow::Fixed(6),
-            KeyRow::Fixed(7),
-            KeyRow::Fixed(8),
-        ],
-    ),
-];
-
 /// 列表展示在哪一侧：主程序列出全部键，全屏页只列全屏页可用的键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyView {
@@ -336,17 +259,21 @@ pub(crate) enum KeyView {
 
 fn build_rows(keep: fn(KeyScope) -> bool) -> Vec<KeyRow> {
     let mut rows = Vec::new();
-    for (group, entries) in LAYOUT {
-        let mut kept = entries
-            .iter()
-            .copied()
-            .filter(|row| row.scope().is_some_and(keep))
-            .peekable();
-        // 整组都不在这一侧生效时连标题一起省掉。
-        if kept.peek().is_some() {
-            rows.push(KeyRow::Header(*group));
-            rows.extend(kept);
+    let slots = SLOTS
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| (slot.group, KeyRow::Slot(i)));
+    let fixed = (0..FIXED.len()).map(|i| (KeyGroup::Fixed, KeyRow::Fixed(i)));
+    let mut previous = None;
+    for (group, row) in slots.chain(fixed) {
+        if !row.scope().is_some_and(keep) {
+            continue;
         }
+        if previous != Some(group) {
+            rows.push(KeyRow::Header(group));
+            previous = Some(group);
+        }
+        rows.push(row);
     }
     rows
 }

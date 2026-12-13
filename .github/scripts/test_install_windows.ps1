@@ -211,6 +211,45 @@ Test-Case 'install directory containing spaces works' {
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'CNMPlayer Test'))) 'path must not be split'
 }
 
+Test-Case 'relative install directory follows PowerShell rather than the process' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $location = Join-Path $root 'shell location'
+    $process = Join-Path $root 'process location'
+    New-Item -ItemType Directory -Path $location, $process | Out-Null
+    $saved = [System.Environment]::CurrentDirectory
+    Push-Location -LiteralPath $location
+    try {
+        [System.Environment]::CurrentDirectory = $process
+        $env:CNMPLAYER_INSTALL_DIR = './new folder/../player files'
+        $expected = Join-Path $location 'player files'
+        $wrong = Join-Path $process 'player files'
+        $result = Invoke-CNMPlayerInstaller
+        Assert-Equal $expected $result.InstallDir 'PowerShell-relative destination'
+        Assert-True (Test-Path -LiteralPath (Join-Path $expected 'cnmplayer.exe')) 'installed at shell location'
+        Assert-True (-not (Test-Path -LiteralPath $wrong)) 'process directory untouched'
+        [System.IO.File]::WriteAllText($result.BinaryPath, 'user edit')
+        $script:Uris.Clear()
+        Assert-Throws { Invoke-CNMPlayerInstaller } 'modified' 'ownership checked at shell location'
+        Assert-Equal 0 $script:Uris.Count 'refused before download'
+        Assert-Equal 'user edit' ([System.IO.File]::ReadAllText($result.BinaryPath)) 'user edit preserved'
+        Assert-True (-not (Test-Path -LiteralPath $wrong)) 'no fallback to process directory'
+    }
+    finally {
+        Pop-Location
+        [System.Environment]::CurrentDirectory = $saved
+    }
+}
+
+Test-Case 'non-filesystem install targets are refused before download' {
+    param($root)
+    Init $root
+    $env:CNMPLAYER_INSTALL_DIR = 'Env:\CNMPLAYER_INSTALL_DIR'
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'Invalid CNMPLAYER_INSTALL_DIR' 'non-filesystem provider'
+    Assert-Equal 0 $script:Uris.Count 'no download attempted'
+}
+
 Test-Case 'reinstall upgrades in place through the same command' {
     param($root)
     Init $root

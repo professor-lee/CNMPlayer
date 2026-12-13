@@ -32,17 +32,8 @@ pub(super) fn response_code(response: &ApiResponse) -> i64 {
 }
 
 pub(super) fn response_message(response: &ApiResponse) -> String {
-    if let Some(message) = response.body.get("msg").and_then(|value| value.as_str()) {
-        return message.to_string();
-    }
-    if let Some(message) = response
-        .body
-        .get("message")
-        .and_then(|value| value.as_str())
-    {
-        return message.to_string();
-    }
-    "未知错误".to_string()
+    first_non_empty(&response.body, &["/msg", "/message"])
+        .unwrap_or_else(|| crate::status::localized("未知错误", "Unknown error").to_owned())
 }
 
 pub(super) fn parse_usize_value(value: Option<&Value>) -> Option<usize> {
@@ -85,3 +76,6 @@ pub(super) fn first_non_empty(value: &Value, pointers: &[&str]) -> Option<String
     }
     None
 }
+
+#[cfg(test)]
+mod tests;

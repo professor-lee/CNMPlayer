@@ -1,4 +1,64 @@
-use super::*;
+use super::{
+    KeyGroup, KeyRow, KeyView, KeybindAction, SLOTS, first_focusable, host_action, key_rows,
+    row_text, step_focus,
+};
+use crate::data::config::{Config, Language};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+#[test]
+fn host_shortcuts_can_share_fullscreen_bindings_without_losing_the_host_action() {
+    let config = Config {
+        keybind_download: "Left".into(),
+        keybind_fullscreen_prev: "Left".into(),
+        keybind_toggle_like_collapsed: "Space".into(),
+        keybind_fullscreen_toggle_play_pause: "Space".into(),
+        ..Config::default()
+    };
+    for (code, expected) in [
+        (KeyCode::Left, KeybindAction::Download),
+        (KeyCode::Char(' '), KeybindAction::ToggleLikeCollapsed),
+        (KeyCode::Char('l'), KeybindAction::ToggleSubscribe),
+        (KeyCode::Char('m'), KeybindAction::PrivateRoamMode),
+    ] {
+        let event = KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(host_action(&config, event), Some(expected), "{code:?}");
+    }
+}
+
+#[test]
+fn fullscreen_download_and_small_window_toggle_do_not_claim_host_global_input() {
+    let config = Config {
+        keybind_download: "F7".into(),
+        keybind_download_fullscreen: "Ctrl+D".into(),
+        keybind_small_window_toggle: "F8".into(),
+        ..Config::default()
+    };
+    let download = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert_eq!(host_action(&config, download), None);
+    assert_eq!(
+        host_action(&config, KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)),
+        None
+    );
+    let config = Config {
+        keybind_download: "Ctrl+D".into(),
+        ..config
+    };
+    assert_eq!(
+        host_action(&config, download),
+        Some(KeybindAction::Download)
+    );
+}
+
+#[test]
+fn both_help_views_show_force_quit() {
+    let config = Config::default();
+    for view in [KeyView::Host, KeyView::Fullscreen] {
+        assert!(key_rows(view).iter().any(|&row| {
+            matches!(row, KeyRow::Fixed(_))
+                && row_text(row, &config, Language::En, view) == "Force Quit: Ctrl+C"
+        }));
+    }
+}
 
 /// 主程序列表必须恰好列出每个槽位一次：漏掉的槽位改不了，重复的会让同一键出现两行。
 #[test]
@@ -89,17 +149,41 @@ fn focus_steps_skip_headers_and_wrap() {
 fn host_view_qualifies_one_sided_slot_names() {
     let config = Config::default();
     let lang = Language::Zh;
-    let host_prev = row_text(KeyRow::Slot(7), &config, lang, KeyView::Host);
-    let fs_prev = row_text(KeyRow::Slot(10), &config, lang, KeyView::Host);
+    let row = |binding: &String| {
+        KeyRow::Slot(
+            SLOTS
+                .iter()
+                .position(|slot| std::ptr::eq((slot.get)(&config), binding))
+                .unwrap(),
+        )
+    };
+    let host_prev = row_text(row(&config.keybind_prev), &config, lang, KeyView::Host);
+    let fs_prev = row_text(
+        row(&config.keybind_fullscreen_prev),
+        &config,
+        lang,
+        KeyView::Host,
+    );
     assert_ne!(host_prev, fs_prev);
     assert!(host_prev.contains("（主程序）"), "{host_prev}");
     assert!(fs_prev.contains("（全屏）"), "{fs_prev}");
     assert_eq!(
-        row_text(KeyRow::Slot(10), &config, lang, KeyView::Fullscreen),
+        row_text(
+            row(&config.keybind_fullscreen_prev),
+            &config,
+            lang,
+            KeyView::Fullscreen
+        ),
         format!("上一首: {}", config.keybind_fullscreen_prev)
     );
     assert!(
-        !row_text(KeyRow::Slot(1), &config, lang, KeyView::Host).contains('（'),
+        !row_text(
+            row(&config.keybind_fullscreen),
+            &config,
+            lang,
+            KeyView::Host
+        )
+        .contains('（'),
         "两侧生效的槽位不加后缀"
     );
 }

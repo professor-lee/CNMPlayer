@@ -6,6 +6,7 @@ mod lyrics;
 mod mac;
 mod render;
 mod status;
+mod terminal;
 mod tmplayer;
 mod ui;
 #[cfg(windows)]
@@ -16,17 +17,12 @@ use crate::render::frame_clock::FrameClock;
 use crate::render::mark_animation_end_frame;
 use anyhow::Result;
 use app::App;
+use app::playback_controller::PlaybackRepeatMode;
+use app::playback_controller::PlaybackRuntimeState;
 use compio::fs::{create_dir_all, remove_file};
 use compio::runtime::spawn;
 use compio::time::sleep;
-use crossterm::cursor::Show;
-use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, MouseEventKind,
-};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
+use crossterm::event::{Event, EventStream, MouseEventKind};
 use data::config::Config;
 use data::theme_loader::ThemeLoader;
 use directories::BaseDirs;
@@ -37,11 +33,34 @@ use ratatui::backend::Backend;
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use see::unsync::Receiver;
-use std::io::{self, Stdout};
+#[cfg(unix)]
+use std::io;
+use std::io::Stdout;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+impl From<PlaybackRuntimeState> for tmplayer::HostPlaybackState {
+    fn from(state: PlaybackRuntimeState) -> Self {
+        match state {
+            PlaybackRuntimeState::Playing => Self::Playing,
+            PlaybackRuntimeState::Paused => Self::Paused,
+            PlaybackRuntimeState::Stopped => Self::Stopped,
+        }
+    }
+}
+
+impl From<PlaybackRepeatMode> for tmplayer::HostRepeatMode {
+    fn from(mode: PlaybackRepeatMode) -> Self {
+        match mode {
+            PlaybackRepeatMode::Sequence => Self::Sequence,
+            PlaybackRepeatMode::Shuffle => Self::Shuffle,
+            PlaybackRepeatMode::LoopAll => Self::LoopAll,
+            PlaybackRepeatMode::LoopOne => Self::LoopOne,
+        }
+    }
+}
 
 struct AppFullscreenBridge<'a> {
     app: &'a mut App,
@@ -72,31 +91,8 @@ impl tmplayer::HostPlaybackBridge for AppFullscreenBridge<'_> {
         tmplayer::HostPlaybackRuntimeSnapshot {
             current_index: runtime.current_index,
             current_liked: runtime.now_playing_liked,
-            state: match runtime.state {
-                app::playback_controller::PlaybackRuntimeState::Playing => {
-                    tmplayer::HostPlaybackState::Playing
-                }
-                app::playback_controller::PlaybackRuntimeState::Paused => {
-                    tmplayer::HostPlaybackState::Paused
-                }
-                app::playback_controller::PlaybackRuntimeState::Stopped => {
-                    tmplayer::HostPlaybackState::Stopped
-                }
-            },
-            repeat_mode: match runtime.repeat_mode {
-                app::playback_controller::PlaybackRepeatMode::Sequence => {
-                    tmplayer::HostRepeatMode::Sequence
-                }
-                app::playback_controller::PlaybackRepeatMode::Shuffle => {
-                    tmplayer::HostRepeatMode::Shuffle
-                }
-                app::playback_controller::PlaybackRepeatMode::LoopAll => {
-                    tmplayer::HostRepeatMode::LoopAll
-                }
-                app::playback_controller::PlaybackRepeatMode::LoopOne => {
-                    tmplayer::HostRepeatMode::LoopOne
-                }
-            },
+            state: runtime.state.into(),
+            repeat_mode: runtime.repeat_mode.into(),
             position: runtime.position,
             volume: runtime.volume,
             seeking: runtime.seeking,
@@ -121,91 +117,28 @@ impl tmplayer::HostPlaybackBridge for AppFullscreenBridge<'_> {
 
     fn snapshot(&mut self) -> tmplayer::HostPlaybackSnapshot {
         let snapshot = self.app.fullscreen_playback_snapshot();
-
-        if snapshot.now_playing.is_none() {
+        let Some(now) = snapshot.now_playing else {
             return tmplayer::HostPlaybackSnapshot {
                 playlist_cover: snapshot.playlist_cover,
-                playlist: Vec::new(),
-                current_index: None,
-                current_track: None,
                 current_liked: snapshot.now_playing_liked,
-                state: tmplayer::HostPlaybackState::Stopped,
-                repeat_mode: match snapshot.repeat_mode {
-                    app::playback_controller::PlaybackRepeatMode::Sequence => {
-                        tmplayer::HostRepeatMode::Sequence
-                    }
-                    app::playback_controller::PlaybackRepeatMode::Shuffle => {
-                        tmplayer::HostRepeatMode::Shuffle
-                    }
-                    app::playback_controller::PlaybackRepeatMode::LoopAll => {
-                        tmplayer::HostRepeatMode::LoopAll
-                    }
-                    app::playback_controller::PlaybackRepeatMode::LoopOne => {
-                        tmplayer::HostRepeatMode::LoopOne
-                    }
-                },
-                position: Duration::from_secs(0),
+                repeat_mode: snapshot.repeat_mode.into(),
+                ..Default::default()
             };
-        }
-
-        let playlist = snapshot
-            .queue
-            .iter()
-            .map(|track| tmplayer::FullscreenPlaylistItemSeed {
-                id: Some(track.song_id.clone()),
-                title: track.title.clone(),
-                artist: track.artist.clone(),
-                album: track.album.clone(),
-                duration: Duration::from_millis(track.duration_ms.max(0) as u64),
-            })
-            .collect::<Vec<_>>();
-
-        let current_track =
-            snapshot
-                .now_playing
-                .as_ref()
-                .map(|track| tmplayer::FullscreenTrackSeed {
-                    playlist_index: snapshot.current_index,
-                    title: track.title.clone(),
-                    artist: track.artist.clone(),
-                    album: track.album.clone(),
-                    duration: Duration::from_millis(track.duration_ms.max(0) as u64),
-                    liked: snapshot.now_playing_liked,
-                    cover: track.cover.clone(),
-                    lyrics: track.lyrics.clone(),
-                });
-
+        };
         tmplayer::HostPlaybackSnapshot {
-            playlist,
+            playlist: snapshot
+                .queue
+                .iter()
+                .map(tmplayer::FullscreenPlaylistItemSeed::from)
+                .collect(),
             current_index: snapshot.current_index,
             playlist_cover: snapshot.playlist_cover,
-            current_track,
+            current_track: Some(
+                now.fullscreen_track_seed(snapshot.current_index, snapshot.now_playing_liked),
+            ),
             current_liked: snapshot.now_playing_liked,
-            state: match snapshot.state {
-                app::playback_controller::PlaybackRuntimeState::Playing => {
-                    tmplayer::HostPlaybackState::Playing
-                }
-                app::playback_controller::PlaybackRuntimeState::Paused => {
-                    tmplayer::HostPlaybackState::Paused
-                }
-                app::playback_controller::PlaybackRuntimeState::Stopped => {
-                    tmplayer::HostPlaybackState::Stopped
-                }
-            },
-            repeat_mode: match snapshot.repeat_mode {
-                app::playback_controller::PlaybackRepeatMode::Sequence => {
-                    tmplayer::HostRepeatMode::Sequence
-                }
-                app::playback_controller::PlaybackRepeatMode::Shuffle => {
-                    tmplayer::HostRepeatMode::Shuffle
-                }
-                app::playback_controller::PlaybackRepeatMode::LoopAll => {
-                    tmplayer::HostRepeatMode::LoopAll
-                }
-                app::playback_controller::PlaybackRepeatMode::LoopOne => {
-                    tmplayer::HostRepeatMode::LoopOne
-                }
-            },
+            state: snapshot.state.into(),
+            repeat_mode: snapshot.repeat_mode.into(),
             position: snapshot.position,
         }
     }
@@ -398,13 +331,7 @@ async fn app_main() -> Result<()> {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            DisableMouseCapture,
-            LeaveAlternateScreen,
-            Show
-        );
+        terminal::restore_after_panic();
         status::error(format!("panic: {info}"));
         status::print_error_report(&LOG_PATH);
         default_hook(info);
@@ -421,32 +348,24 @@ async fn run() -> Result<()> {
         .unwrap_or_default();
     let mut app = App::new(config, theme).await?;
 
-    let mut terminal = init_terminal()?;
+    let guard = terminal::TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let run_result = run_app(&mut terminal, &mut app).await;
-    let restore_result = restore_terminal(&mut terminal);
+    drop(terminal);
+    let restore_result = guard.restore();
+    if run_result.is_err() {
+        app.shutdown_downloads().await;
+    }
     let persistence_result = app.flush_persistence();
+    // app_main 只报告返回的首个错误；不能因此漏掉退出时最后一条写盘失败。
+    if (run_result.is_err() || restore_result.is_err())
+        && let Err(error) = &persistence_result
+    {
+        status::error(format!("{error:#}"));
+    }
     run_result?;
     restore_result?;
     persistence_result
-}
-
-fn init_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    Ok(Terminal::new(backend)?)
-}
-
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )?;
-    terminal.show_cursor()?;
-    Ok(())
 }
 
 pub fn launch<F: Future + 'static>(future: F) {
@@ -526,6 +445,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
         if app.should_quit {
             app.persist_playback_memory_on_exit();
             app.persist_session_cookie();
+            app.shutdown_downloads().await;
             app.flush_listen_session_on_exit().await;
             break Ok(());
         }
@@ -582,6 +502,7 @@ async fn launch_tmplayer_fullscreen(
     app.set_fullscreen_context(false);
     app.reset_main_spectrum();
     match exit {
+        Some(tmplayer::FullscreenExit::QuitApplication) => app.should_quit = true,
         Some(tmplayer::FullscreenExit::BackToHostOpenSettings) => {
             app.open_settings_from_fullscreen()
         }

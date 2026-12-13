@@ -108,9 +108,10 @@ Artists and playlists are capped at the 5 most relevant hits and never paginate;
 
 - Songs are saved to `cnmplayer/` inside the system music directory (`download_path` overrides it; falls back to `~/Music/cnmplayer/`)
 - Entry points: the download button on single-song rows in the host, the button left of the heart on the fullscreen title row, `Ctrl+Alt+D` (host) and `Ctrl+D` (fullscreen); pressing again cancels the download and removes the partial file
-- One download runs at a time; extra requests queue up and run in order
+- Downloads run in order, one at a time. Each attempt uses its own temporary file and never replaces an existing destination. A transfer that receives no audio data for 15 seconds is retried, up to three attempts in total.
 - File name is `Title - Artist - Album.<mp3|flac>`, with tags written in: title, artists, album, track number, date, embedded cover and lyrics (Vorbis Comment for lossless, ID3v2 for mp3)
-- Download quality and path live in the "Download Settings" page: an absolute path enables downloads; an empty value or the literal `Null` disables them (the download buttons disappear and the quality row greys out)
+- Download Settings defaults to “Follow playback quality”. Each download uses the playback quality selected when you request it. You can choose a fixed quality instead. Existing fixed settings are preserved; restoring defaults switches back to following playback.
+- Use an absolute download path. An empty value or the literal `Null` disables downloads (the download buttons disappear and the quality row greys out).
 
 ### Visualization
 
@@ -221,7 +222,7 @@ On macOS, `cargo build --release` needs Rust and the Xcode Command Line Tools. C
 - Linux with PipeWire for audio (the ALSA backend is deprecated), and the chafa shared library at runtime; macOS needs no extra runtime library
 - A Nerd Font is required for the playback and navigation icons; the application never guesses glyph availability from `TERM`
 
-When the system default output changes or disappears (for example, unplugging headphones), playback pauses and keeps its position. It does not resume on its own; press play to continue on the current output. On macOS, if no output is left at all, the system stops the output stream; pressing play once an output is back opens a new stream and continues from the same position (with no output it stays paused and reports that no audio output device is available). Only real output-stream failures stop playback; the failure is reported as an error (see below).
+When the default output changes or disappears, playback pauses and keeps its position. It does not resume automatically. Press play to continue on the current output. Windows and macOS reopen an invalidated stream on demand. If no device is available, playback stays paused. A fatal output error stops playback and is included in the error report.
 
 ## First Run and Asset Root
 
@@ -270,8 +271,8 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `scrobble` | `false` | General Settings → Scrobble to NetEase: report each listen of 20 s or more (paused time excluded) to NetEase listening history when switching songs, when playback stops and on exit; may carry account risk-control risk |
 | `mpris_name` | `""` | General Settings → MPRIS Service Name (Linux only): plain text or `@play` for the current title (retained while paused); empty input or no current title uses `CNMPlayer`. Windows and macOS have no such row: SMTC takes the source name from the app registration and Control Center takes the app name from the process, so neither reads this value |
 | `default_opening_title` | `""` | Replaces the ASCII banner on the login and loading pages; supports `\n` |
-| `audio_quality` | `exhigh` | `standard`, `higher`, `exhigh`, `lossless`, `hires`, `jyeffect`, `sky`, `dolby`, `jymaster`; clamped to `exhigh` without VIP |
-| `download_audio_quality` | `exhigh` | Download quality: same option set as `audio_quality`, VIP-aware as well |
+| `audio_quality` | `exhigh` | `standard`, `higher`, `exhigh`, `lossless`, `hires`, `jyeffect`, `sky`, `dolby`, `jymaster`; capped at `exhigh` until VIP access is confirmed, without changing your preference |
+| `download_audio_quality` | `follow` | `follow` uses the playback quality. Any fixed `audio_quality` level is also accepted, subject to the same VIP limits. |
 | `download_path` | unset | Download directory (absolute; defaults to `<music dir>/cnmplayer/`, falling back to `~/Music/cnmplayer/`); an empty value or the literal `Null` (case-insensitive) disables downloads |
 | `playback_memory` | `false` | Persist and restore the queue, index and repeat mode |
 | `eq_bands_db` | 10 × `0.0` | EQ gains in dB, edited from the fullscreen EQ modal |
@@ -282,12 +283,12 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `ui_fps` | `60` | Positive integer cap for continuous UI animation on the host and the fullscreen page. Dirty input/content updates are submitted immediately; idle surfaces wake on a one-second heartbeat. Actual FPS depends on terminal speed and processing cost |
 | `cache.path` | unset | Cache directory override (defaults to the OS cache directory) |
 | `cache.clean_strategy` | `both` | `size`, `age`, `both` |
-| `cache.max_size_mb` | `500` | Size ceiling for the LRU pass |
+| `cache.max_size_mb` | `500` | Size limit; remove the oldest modified files first |
 | `cache.max_age_days` | `7` | Age limit for the TTL pass |
 | `cache.clean_on_startup` | `true` | Run the cleanup while starting |
 | `keybind_*` | see below | 26 rebindable shortcuts |
 
-Cleanup runs as an age pass followed by a size LRU pass, and only looks at files directly inside the directory.
+With `both`, cleanup applies the age limit first, then the size limit. Both use file modification time, not the last playback time, and consider only files directly in the cache directory.
 
 ## Keyboard Shortcuts
 
@@ -357,6 +358,7 @@ Keys that close a modal follow their slot: the settings modal closes on `keybind
 Login page:
 
 - `F1` refresh the QR code, `F2` account login, `F3` phone login
+- Expired QR codes refresh automatically. If that fails, the player waits 5 seconds before retrying. Press `F1` to refresh immediately or switch login methods to cancel the retry.
 - `Tab` / `Down` next field, `Shift+Tab` / `Up` previous field, `Enter` confirm or submit
 - `Q` quits while no username / password field is focused
 

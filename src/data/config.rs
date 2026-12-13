@@ -78,9 +78,8 @@ pub struct Config {
     /// 歌词刷新间隔 = 全局帧间隔 × 该倍率（1 = 跟随 `ui_fps`）。
     pub lyric_frame_divisor: u32,
     pub audio_quality: AudioQuality,
-    /// 下载音频档位，默认值由内嵌配置模板提供。
-    pub download_audio_quality: AudioQuality,
-    /// None 使用系统音乐目录下的 cnmplayer/，无音乐目录时回退 ~/Music/。
+    pub download_audio_quality: DownloadQuality,
+    /// 缺省使用系统音乐目录；显式空串或 Null 禁用，其他值必须是绝对路径。
     pub download_path: Option<String>,
     pub playback_memory: bool,
     pub show_hints: bool,
@@ -239,8 +238,7 @@ pub enum AudioQuality {
 }
 
 impl AudioQuality {
-    pub const FREE_LEVELS: [Self; 3] = [Self::Standard, Self::Higher, Self::Exhigh];
-    pub const ALL_LEVELS: [Self; 9] = [
+    const ALL_LEVELS: [Self; 9] = [
         Self::Standard,
         Self::Higher,
         Self::Exhigh,
@@ -277,20 +275,51 @@ impl AudioQuality {
         }
     }
 
-    pub fn cycle(self, delta: i32, vip_unlocked: bool) -> Self {
-        let options: &[Self] = if vip_unlocked {
+    fn levels(vip_unlocked: bool) -> &'static [Self] {
+        if vip_unlocked {
             &Self::ALL_LEVELS
         } else {
-            &Self::FREE_LEVELS
-        };
+            &Self::ALL_LEVELS[..=Self::Exhigh as usize]
+        }
+    }
 
-        let current = self.clamp_for_vip(vip_unlocked);
-        let index = options
-            .iter()
-            .position(|item| *item == current)
-            .unwrap_or(0) as i32;
-        let next = (index + delta).rem_euclid(options.len() as i32) as usize;
-        options[next]
+    pub fn cycle(self, delta: i32, vip_unlocked: bool) -> Self {
+        let options = Self::levels(vip_unlocked);
+        let current = self.clamp_for_vip(vip_unlocked) as i32;
+        options[(current + delta).rem_euclid(options.len() as i32) as usize]
+    }
+}
+
+/// `follow` 仅是下载偏好，不是可发送给音频 API 的档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadQuality {
+    #[serde(rename = "follow")]
+    Follow,
+    #[serde(untagged)]
+    Fixed(AudioQuality),
+}
+
+impl DownloadQuality {
+    pub(crate) fn cycle(self, delta: i32, vip_unlocked: bool) -> Self {
+        let levels = AudioQuality::levels(vip_unlocked);
+        let current = match self {
+            Self::Follow => 0,
+            Self::Fixed(level) => level.clamp_for_vip(vip_unlocked) as i32 + 1,
+        };
+        match (current + delta).rem_euclid(levels.len() as i32 + 1) {
+            0 => Self::Follow,
+            next => Self::Fixed(levels[next as usize - 1]),
+        }
+    }
+}
+
+/// 只解析已经提供的值。缺少该键与显式禁用的含义不同。
+pub(crate) fn configured_download_directory(raw: &str) -> Option<&std::path::Path> {
+    let value = raw.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("Null") {
+        None
+    } else {
+        Some(std::path::Path::new(value))
     }
 }
 
@@ -347,6 +376,18 @@ fn complete_missing_fields(user: &mut toml::Table, defaults: &toml::Table) -> bo
 }
 
 impl Config {
+    /// 权限属于本次会话，不能用临时降档覆盖用户偏好。
+    pub(crate) fn playback_quality(&self, vip_unlocked: bool) -> AudioQuality {
+        self.audio_quality.clamp_for_vip(vip_unlocked)
+    }
+
+    pub(crate) fn download_quality(&self, vip_unlocked: bool) -> AudioQuality {
+        match self.download_audio_quality {
+            DownloadQuality::Follow => self.playback_quality(vip_unlocked),
+            DownloadQuality::Fixed(level) => level.clamp_for_vip(vip_unlocked),
+        }
+    }
+
     pub fn load_or_default() -> Result<Self> {
         LazyLock::force(&DEFAULT_CONFIG);
         assets::ensure_assets_ready()?;
@@ -373,6 +414,25 @@ impl Config {
         let mut cfg: Config = toml::Value::Table(user)
             .try_into()
             .with_context(|| format!("parse {}", path.display()))?;
+        if let Some(raw) = &mut cfg.download_path {
+            match configured_download_directory(raw) {
+                None => *raw = "Null".to_owned(),
+                Some(dir) if !dir.is_absolute() => {
+                    let reason = match cfg.language {
+                        Language::Zh => "download_path 必须是绝对路径、空字符串或 Null",
+                        Language::En => {
+                            "download_path must be an absolute path, an empty string, or Null"
+                        }
+                    };
+                    anyhow::bail!("{reason}: {}", path.display());
+                }
+                Some(_) => {
+                    if raw.len() != raw.trim().len() {
+                        *raw = raw.trim().to_owned();
+                    }
+                }
+            }
+        }
 
         anyhow::ensure!(
             cfg.ui_fps != 0,

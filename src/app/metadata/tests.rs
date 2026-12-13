@@ -119,10 +119,17 @@ fn track(song_id: &str) -> PlaybackTrack {
     }
 }
 
+fn queue_with_song(song_id: &str) -> PlaybackQueue {
+    let mut queue = PlaybackQueue::default();
+    queue.replace(vec![track(song_id)]);
+    queue
+}
+
 #[test]
 fn known_absence_suppresses_current_and_queue_retries() {
     let mut current = Some(track("song"));
-    let mut queue = vec![track("song")];
+    let mut queue = queue_with_song("song");
+    let revision = queue.revision();
     let mut inflight = Some("song".into());
     apply_lyric_result(
         LyricFetchResult {
@@ -147,6 +154,7 @@ fn known_absence_suppresses_current_and_queue_retries() {
             .is_empty()
     );
     assert!(queue[0].lyrics.as_ref().unwrap().is_empty());
+    assert_ne!(queue.revision(), revision);
     let now = Instant::now();
     assert!(!lyric_fetch_due(current.as_ref(), None, None, now));
     assert!(!lyric_fetch_due(Some(&queue[0]), None, None, now));
@@ -155,7 +163,8 @@ fn known_absence_suppresses_current_and_queue_retries() {
 #[test]
 fn failed_lyrics_remain_eligible_after_existing_retry_delay() {
     let mut current = Some(track("song"));
-    let mut queue = vec![track("song")];
+    let mut queue = queue_with_song("song");
+    let revision = queue.revision();
     let mut inflight = Some("song".into());
     apply_lyric_result(
         LyricFetchResult {
@@ -171,6 +180,7 @@ fn failed_lyrics_remain_eligible_after_existing_retry_delay() {
     );
     assert!(current.as_ref().unwrap().lyrics.is_none());
     assert!(queue[0].lyrics.is_none());
+    assert_eq!(queue.revision(), revision);
     assert!(inflight.is_none());
     let attempted = Instant::now();
     assert!(!lyric_fetch_due(
@@ -199,7 +209,8 @@ fn failed_lyrics_remain_eligible_after_existing_retry_delay() {
 fn stale_lyrics_cannot_poison_current_or_queue_absence_cache() {
     for (song_id, generation) in [("song", 3), ("old-song", 4)] {
         let mut current = Some(track("song"));
-        let mut queue = vec![track("song")];
+        let mut queue = queue_with_song("song");
+        let revision = queue.revision();
         let mut inflight = Some("song".into());
         apply_lyric_result(
             LyricFetchResult {
@@ -215,6 +226,7 @@ fn stale_lyrics_cannot_poison_current_or_queue_absence_cache() {
         );
         assert!(current.unwrap().lyrics.is_none());
         assert!(queue[0].lyrics.is_none());
+        assert_eq!(queue.revision(), revision);
         assert_eq!(inflight.as_deref(), Some("song"));
     }
 }
@@ -222,7 +234,7 @@ fn stale_lyrics_cannot_poison_current_or_queue_absence_cache() {
 #[test]
 fn lyric_result_does_not_overwrite_existing_or_unrelated_queue_lyrics() {
     let mut current = Some(track("song"));
-    let mut queue = vec![track("another-song")];
+    let mut queue = queue_with_song("another-song");
     let mut inflight = Some("song".into());
     apply_lyric_result(
         LyricFetchResult {
@@ -253,4 +265,42 @@ fn lyric_result_does_not_overwrite_existing_or_unrelated_queue_lyrics() {
         Some(0),
     );
     assert_eq!(current.unwrap().lyrics.unwrap()[0].text, "existing");
+}
+
+#[test]
+fn accepted_lyrics_refresh_fullscreen_but_repeated_results_do_not() {
+    let mut current = Some(track("song"));
+    let mut queue = queue_with_song("song");
+    let mut inflight = Some("song".into());
+    let before = queue.revision();
+    let lyrics = parse_lyric_response(&json!({"lrc": {"lyric": "[00:01.00]hello"}})).unwrap();
+    apply_lyric_result(
+        LyricFetchResult {
+            song_id: "song".into(),
+            generation: 7,
+            lyrics: Some(lyrics),
+        },
+        7,
+        &mut inflight,
+        &mut current,
+        &mut queue,
+        Some(0),
+    );
+    let accepted = queue.revision();
+    assert_ne!(accepted, before);
+    assert_eq!(queue[0].lyrics.as_ref().unwrap()[0].text, "hello");
+    apply_lyric_result(
+        LyricFetchResult {
+            song_id: "song".into(),
+            generation: 7,
+            lyrics: Some(Vec::new()),
+        },
+        7,
+        &mut inflight,
+        &mut current,
+        &mut queue,
+        Some(0),
+    );
+    assert_eq!(queue.revision(), accepted);
+    assert_eq!(current.unwrap().lyrics.unwrap()[0].text, "hello");
 }

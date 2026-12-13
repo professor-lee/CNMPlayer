@@ -48,17 +48,11 @@ pub(in crate::tmplayer::ui::tui) fn render_download_settings_modal(
     let buff = app.theme.color_buff();
     let surface = app.theme.color_surface();
 
-    let quality_label = match app.config.download_audio_quality {
-        crate::data::config::AudioQuality::Standard => lang_text(app, "标准", "Standard"),
-        crate::data::config::AudioQuality::Higher => lang_text(app, "较高", "Higher"),
-        crate::data::config::AudioQuality::Exhigh => lang_text(app, "极高", "Exhigh"),
-        crate::data::config::AudioQuality::Lossless => lang_text(app, "无损", "Lossless"),
-        crate::data::config::AudioQuality::Hires => "Hi-Res",
-        crate::data::config::AudioQuality::Jyeffect => lang_text(app, "高清环绕声", "JYEffect"),
-        crate::data::config::AudioQuality::Sky => lang_text(app, "沉浸环绕声", "Sky"),
-        crate::data::config::AudioQuality::Dolby => lang_text(app, "杜比全景声", "Dolby"),
-        crate::data::config::AudioQuality::Jymaster => lang_text(app, "超清母带", "JYMaster"),
-    };
+    let quality_label = crate::ui::settings::download_quality_label(
+        app.language,
+        app.config.download_audio_quality,
+        app.vip_audio_unlocked,
+    );
     let path_prefix = format!("{}: ", lang_text(app, "下载路径", "Download Path"));
     let path_display = app.download_display_path();
     let reset_label = if app.download_reset_armed {

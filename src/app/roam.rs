@@ -500,10 +500,11 @@ impl App {
         let new_queue_items = self.browse.private_roam.append_tracks(fetched);
 
         // Queue ownership, not the visible page, decides whether playback extends.
-        if self.playback_queue_is_roam() {
-            self.playback.playback_queue.extend(new_queue_items);
+        if self.playback_queue_is_roam() && !new_queue_items.is_empty() {
+            let queue = self.playback.playback_queue.edit();
+            queue.extend(new_queue_items);
             bound_private_roam_queue(
-                &mut self.playback.playback_queue,
+                queue,
                 &mut self.playback.playback_index,
                 self.playback.playback_queue_source_id.as_deref(),
                 &mut self.playback.page_advance,
@@ -550,7 +551,7 @@ impl App {
             if self.playback_queue_is_roam()
                 && self.playback.playback_queue_cover_url.as_deref() != Some(cover.as_str())
             {
-                self.playback.playback_queue_cover = None;
+                self.playback.playback_queue.set_cover(None);
             }
             if self.playback_queue_is_roam() {
                 self.playback.playback_queue_cover_url = Some(cover);
@@ -729,10 +730,11 @@ impl App {
             let upcoming = self.browse.private_roam.tracks[skip..]
                 .iter()
                 .filter_map(PlaybackTrack::from_playlist_track);
-            self.playback.playback_queue.truncate(current + 1);
-            self.playback.playback_queue.extend(upcoming);
+            let queue = self.playback.playback_queue.edit();
+            queue.truncate(current + 1);
+            queue.extend(upcoming);
             bound_private_roam_queue(
-                &mut self.playback.playback_queue,
+                queue,
                 &mut self.playback.playback_index,
                 self.playback.playback_queue_source_id.as_deref(),
                 &mut self.playback.page_advance,

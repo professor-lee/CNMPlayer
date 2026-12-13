@@ -1,12 +1,11 @@
 use super::App;
 use super::Overlay;
 use super::Page;
-use super::keybinds::KeybindAction;
-use super::keybinds::keybind_matches;
 use super::presentation::SmallWindowMode;
 use super::search_controller::SEARCH_BOX_ANIM_DURATION;
 use super::sidebar::HomeSidebarHit;
 use super::sidebar::HomeSidebarSection;
+use crate::data::keymap::{KeybindAction, host_action, keybind_matches};
 use crate::render::motion::Curve;
 use crate::render::motion::Toggle;
 use crate::ui::page_lyrics;
@@ -120,10 +119,7 @@ impl App {
 
         if self.page_transition_active()
             && !(key.code == KeyCode::Esc && self.page_transition_can_go_back())
-            && !matches!(
-                self.keybind_action_from_event(key),
-                Some(KeybindAction::Quit)
-            )
+            && host_action(&self.config, key) != Some(KeybindAction::Quit)
         {
             return;
         }
@@ -160,10 +156,7 @@ impl App {
         if self.page == Page::Loading {
             // 加载页不响应页面快捷键，但退出键必须留着：初始化万一被网络
             // 拖住，用户不能只剩 Ctrl+C。
-            if matches!(
-                self.keybind_action_from_event(key),
-                Some(KeybindAction::Quit)
-            ) {
+            if host_action(&self.config, key) == Some(KeybindAction::Quit) {
                 self.should_quit = true;
             }
             return;
@@ -174,7 +167,7 @@ impl App {
         }
 
         match self.page {
-            Page::Login => self.handle_login_key(key).await,
+            Page::Login => self.handle_login_key(key),
             Page::Loading => {}
             Page::Home => self.handle_home_key(key).await,
             Page::Playlist => self.handle_playlist_key(key).await,
@@ -191,7 +184,7 @@ impl App {
             return;
         }
 
-        let Some(action) = self.keybind_action_from_event(key) else {
+        let Some(action) = host_action(&self.config, key) else {
             return;
         };
         match action {
@@ -267,14 +260,14 @@ impl App {
                     self.scroll_settings_modal(false);
                     return;
                 }
-                self.handle_content_scroll(col, row, false).await;
+                self.handle_content_scroll(col, row, false);
             }
             MouseEventKind::ScrollDown => {
                 if self.overlay.is_some() {
                     self.scroll_settings_modal(true);
                     return;
                 }
-                self.handle_content_scroll(col, row, true).await;
+                self.handle_content_scroll(col, row, true);
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if matches!(self.overlay, Some(Overlay::SearchBox)) {
@@ -386,7 +379,7 @@ impl App {
         .any(|rect| rect.contains(col, row))
     }
 
-    async fn handle_content_scroll(&mut self, col: u16, row: u16, forward: bool) {
+    fn handle_content_scroll(&mut self, col: u16, row: u16, forward: bool) {
         if self.overlay.is_some() || self.player_bar_contains(col, row) {
             return;
         }
@@ -394,7 +387,7 @@ impl App {
         match self.page {
             Page::Search => {
                 if forward {
-                    self.advance_search_focus().await;
+                    self.advance_search_focus(1);
                 } else {
                     let _ = self.search.focus_prev();
                 }
@@ -590,30 +583,14 @@ impl App {
             Overlay::SettingsLyrics => self.handle_settings_lyrics_key(key),
             Overlay::SettingsDownload => self.handle_settings_download_key(key).await,
             Overlay::SettingsAbout => self.handle_settings_about_key(key),
-            Overlay::SearchBox => self.handle_search_box_key(key).await,
+            Overlay::SearchBox => self.handle_search_box_key(key),
         }
     }
 
     async fn try_handle_configured_hotkey(&mut self, key: KeyEvent) -> bool {
-        let Some(action) = self.keybind_action_from_event(key) else {
+        let Some(action) = host_action(&self.config, key) else {
             return false;
         };
-
-        if matches!(
-            action,
-            KeybindAction::ToggleLikeFullscreen
-                | KeybindAction::FullscreenPrev
-                | KeybindAction::FullscreenNext
-                | KeybindAction::FullscreenTogglePlayPause
-                | KeybindAction::FullscreenToggleMode
-                | KeybindAction::FullscreenEq
-                | KeybindAction::FullscreenEqReset
-                | KeybindAction::SmallWindowToggle
-                | KeybindAction::FullscreenOpenArtist
-                | KeybindAction::FullscreenOpenAlbum
-        ) {
-            return false;
-        }
         // 只在私人漫游页生效；其它页面继续按页面导航处理。
         if matches!(action, KeybindAction::PrivateRoamMode) && !self.private_roam_page_active() {
             return false;
@@ -654,25 +631,14 @@ impl App {
                 self.should_quit = true;
             }
             KeybindAction::PageUp => self.quick_page_up_hotkey().await,
-            KeybindAction::PageDown => self.quick_page_down_hotkey().await,
+            KeybindAction::PageDown => self.quick_page_down_hotkey(),
             KeybindAction::Prev => self.play_previous_hotkey().await,
             KeybindAction::Next => self.play_next_hotkey().await,
             KeybindAction::TogglePlayPause => self.toggle_play_pause_hotkey().await,
             KeybindAction::ToggleMode => self.cycle_repeat_mode_hotkey(),
-            KeybindAction::FullscreenPrev => {}
-            KeybindAction::FullscreenNext => {}
-            KeybindAction::FullscreenTogglePlayPause => {}
-            KeybindAction::FullscreenToggleMode => {}
-            KeybindAction::FullscreenEq => {}
-            KeybindAction::FullscreenEqReset => {}
-            KeybindAction::ToggleLikeFullscreen => {}
             KeybindAction::ToggleLikeCollapsed => self.toggle_like_hotkey(),
-            KeybindAction::SmallWindowToggle => {}
             KeybindAction::Download => self.download_focused_song().await,
-            // 全屏页专用：宿主侧不处理（与其余 Fullscreen* 动作同理）。
-            KeybindAction::DownloadFullscreen => {}
             KeybindAction::ToggleSubscribe => self.toggle_subscription_hotkey(),
-            KeybindAction::FullscreenOpenArtist | KeybindAction::FullscreenOpenAlbum => {}
             KeybindAction::PrivateRoamMode => self.cycle_private_roam_mode_hotkey(),
         }
     }
@@ -699,21 +665,9 @@ impl App {
         }
     }
 
-    async fn quick_page_down_hotkey(&mut self) {
+    fn quick_page_down_hotkey(&mut self) {
         match self.page {
-            Page::Search => {
-                let step = self.search.page_items();
-                for _ in 0..step {
-                    let before_idx = self.search.focused_idx;
-                    let before_len = self.search.results().len();
-                    self.advance_search_focus().await;
-                    if self.search.focused_idx == before_idx
-                        && self.search.results().len() == before_len
-                    {
-                        break;
-                    }
-                }
-            }
+            Page::Search => self.advance_search_focus(self.search.page_items()),
             Page::Playlist => {
                 let step = self.browse.playlist.visible_rows.max(1);
                 for _ in 0..step {

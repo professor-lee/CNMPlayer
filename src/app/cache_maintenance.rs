@@ -89,23 +89,6 @@ impl CacheMaintenance {
             log::warn!("cache maintenance worker unavailable: {error}");
         }
     }
-
-    #[cfg(test)]
-    fn flush(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut state = self.shared.state.lock();
-        while state.running {
-            assert!(
-                !self
-                    .shared
-                    .settled
-                    .wait_until(&mut state, deadline)
-                    .timed_out(),
-                "cache maintenance did not settle"
-            );
-        }
-        assert!(state.pending.is_empty());
-    }
 }
 
 impl Drop for CacheLease {

@@ -41,7 +41,6 @@ pub(crate) mod tracks;
 #[cfg(feature = "easter-egg")]
 use self::about::AboutEasterEgg;
 use self::api::ApiState;
-use self::auth::LoginMethod;
 use self::auth::LoginState;
 use self::browse_controller::BrowseController;
 use self::cache_maintenance::CacheMaintenance;
@@ -200,8 +199,8 @@ pub(crate) struct App {
     pub(crate) about_egg: AboutEasterEgg,
     /// 当前登录态的会话 cookie（登录/恢复成功后才有值），兼作「已登录」标记。
     session_cookie: Option<String>,
-    /// 会话存档里最后写入的 cookie；ApiClient 合并服务端刷新后与它比较，变了才写盘。
-    persisted_session_cookie: Option<String>,
+    /// 仅由串行持久化线程核对并更新，提交任务不等于保存成功。
+    session_archive: session::SessionArchive,
     pub(crate) should_quit: bool,
     launch_fullscreen_requested: bool,
     pub(crate) vip_audio_unlocked: bool,
@@ -211,7 +210,6 @@ pub(crate) struct App {
     /// 作者页的上一级：从搜索页进是搜索页，从全屏页点作者名进是首页。
     author_return_page: Page,
     playlist_section_return_snapshot: Option<PlaylistState>,
-    qr_last_poll_at: Option<Instant>,
     last_global_hotkey_at: Option<Instant>,
     last_content_click: Option<(Instant, Page, usize)>,
     mini_spectrum: Spectrum,
@@ -262,7 +260,10 @@ impl App {
         let mut headers = header::HeaderMap::new();
         headers.insert(
             header::USER_AGENT,
-            header::HeaderValue::from_static("Mozilla/5.0 CNMPlayer/0.1"),
+            header::HeaderValue::from_static(concat!(
+                "Mozilla/5.0 CNMPlayer/",
+                env!("CARGO_PKG_VERSION")
+            )),
         );
         headers.insert(
             header::REFERER,
@@ -279,8 +280,12 @@ impl App {
         let download_root =
             crate::app::download::resolve_download_root(config.download_path.as_deref());
         let mpris_name = MprisName::new(&config.mpris_name, None);
-        let mpris_bridge =
-            MprisBridge::new(&cache_root, &config.cache, mpris_name.identity.clone());
+        let mpris_bridge = MprisBridge::new(
+            &cache_root,
+            &config.cache,
+            mpris_name.identity.clone(),
+            wake.clone(),
+        );
         if config.cache.clean_on_startup {
             cache_maintenance.request(cover_cache_dir.clone());
         }
@@ -354,7 +359,7 @@ impl App {
             #[cfg(feature = "easter-egg")]
             about_egg: AboutEasterEgg::default(),
             session_cookie: None,
-            persisted_session_cookie: saved_cookie.clone(),
+            session_archive: session::SessionArchive::new(saved_cookie.clone()),
             should_quit: false,
             launch_fullscreen_requested: false,
             vip_audio_unlocked: false,
@@ -363,7 +368,6 @@ impl App {
             playlist_return_page: Page::Home,
             author_return_page: Page::Home,
             playlist_section_return_snapshot: None,
-            qr_last_poll_at: None,
             last_global_hotkey_at: None,
             last_content_click: None,
             mini_spectrum: Spectrum::new(MINI_BARS),
@@ -438,30 +442,32 @@ impl App {
             return;
         };
         self.session_cookie = Some(cookie.clone());
-        if self.persisted_session_cookie.as_deref() == Some(cookie.as_str()) {
-            return;
-        }
-        self.persisted_session_cookie = Some(cookie.clone());
-        let _ = self
-            .persistence
-            .enqueue_latest(PersistenceKey::Session, move || {
-                session::save_cookie(&cookie)
-            });
+        self.session_archive.submit(&self.persistence, Some(cookie));
     }
 
     /// 删除会话存档（登出或存档 cookie 被服务端拒绝）。
     fn clear_persisted_session(&mut self) {
-        self.persisted_session_cookie = None;
-        let _ = self
-            .persistence
-            .enqueue_latest(PersistenceKey::Session, session::clear_cookie);
+        self.session_archive.submit(&self.persistence, None);
     }
 
-    /// 退出时写完排队的存档；尚未报告过的失败与运行中的保存失败同一文案。
+    fn save_failure(&self, error: impl std::fmt::Display) -> String {
+        format!("{}: {error}", self.lang_text("保存失败", "Save failed"))
+    }
+
+    /// 退出时只补报运行中未取走的失败；不同任务的同文案由 status 统一计数。
     pub(crate) fn flush_persistence(&self) -> Result<()> {
-        self.persistence.flush().map_err(|error| {
-            anyhow::anyhow!("{}: {error}", self.lang_text("保存失败", "Save failed"))
-        })
+        let failures = self
+            .persistence
+            .flush()
+            .map_err(|error| anyhow::anyhow!(self.save_failure(error)))?;
+        // main 会把返回的错误记入同一份报告。留最后一条给它，保留失败退出码和报告顺序。
+        let Some((last, earlier)) = failures.split_last() else {
+            return Ok(());
+        };
+        for error in earlier {
+            status::error(self.save_failure(error));
+        }
+        Err(anyhow::anyhow!(self.save_failure(last)))
     }
 
     pub(crate) fn apply_theme(&mut self, next: Theme) {
@@ -492,10 +498,7 @@ impl App {
 
     pub(crate) async fn tick(&mut self) {
         if let Some(error) = self.persistence.take_unreported_error() {
-            status::error(format!(
-                "{}: {error}",
-                self.lang_text("保存失败", "Save failed")
-            ));
+            status::error(self.save_failure(error));
         }
         self.tick_audio().await;
         self.tick_cover_fetch();
@@ -511,6 +514,7 @@ impl App {
         self.tick_theme_transition(now);
         self.tick_home_sidebar_fetch();
         self.tick_home_sidebar_page_fetch();
+        self.tick_search_fetch();
         self.tick_author_fetch();
         self.tick_playlist_fetch();
         self.tick_private_roam_mode_switch();
@@ -521,26 +525,13 @@ impl App {
         trim_allocator_periodically();
         self.tick_startup_init().await;
         self.tick_startup_loading();
+        self.tick_home_recommendations();
+        if self.page == Page::Login {
+            self.tick_login();
+        }
         self.sync_analysis_demand();
         #[cfg(feature = "easter-egg")]
         self.tick_about_easter_egg();
-
-        if self.page == Page::Login && self.login.method == LoginMethod::Qr {
-            if self.login.qr_key.trim().is_empty() {
-                return;
-            }
-
-            let now = Instant::now();
-            if let Some(last) = self.qr_last_poll_at
-                && now.duration_since(last) < Duration::from_millis(1400)
-            {
-                return;
-            }
-
-            self.qr_last_poll_at = Some(now);
-            self.check_qr_status_and_login().await;
-            self.sync_analysis_demand();
-        }
     }
 
     /// Periodic stderr maintenance runs off the UI reactor, with one job at a time.

@@ -1,5 +1,57 @@
-use super::{GraphicsProtocol, VisualizeMode};
+use super::{AudioQuality, Config, DownloadQuality, GraphicsProtocol, VisualizeMode};
 use serde::Deserialize;
+
+#[test]
+fn missing_download_quality_follows_playback_without_rewriting_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("default.toml");
+    std::fs::write(&path, "audio_quality = 'hires'\n").unwrap();
+    let mut config = Config::load_from_path(&path).unwrap();
+    assert_eq!(config.playback_quality(false), AudioQuality::Exhigh);
+    assert_eq!(config.download_quality(false), AudioQuality::Exhigh);
+    assert_eq!(config.download_quality(true), AudioQuality::Hires);
+    let saved: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(saved.audio_quality, AudioQuality::Hires);
+    assert_eq!(saved.download_audio_quality, DownloadQuality::Follow);
+    config.audio_quality = AudioQuality::Higher;
+    assert_eq!(config.download_quality(false), AudioQuality::Higher);
+}
+
+#[test]
+fn fixed_download_levels_survive_upgrade_and_cycle_without_entering_playback() {
+    use DownloadQuality::{Fixed, Follow};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("default.toml");
+    for level in AudioQuality::ALL_LEVELS {
+        let raw = level.as_api_level();
+        std::fs::write(
+            &path,
+            format!("audio_quality = 'higher'\ndownload_audio_quality = '{raw}'\n"),
+        )
+        .unwrap();
+        let config = Config::load_from_path(&path).unwrap();
+        assert_eq!(config.download_quality(true), level);
+        assert_eq!(config.download_quality(false), level.clamp_for_vip(false));
+        assert_eq!(
+            Config::load_from_path(&path)
+                .unwrap()
+                .download_audio_quality,
+            Fixed(level)
+        );
+    }
+    for (vip, last) in [
+        (false, AudioQuality::Exhigh),
+        (true, AudioQuality::Jymaster),
+    ] {
+        assert_eq!(Follow.cycle(-1, vip), Fixed(last));
+        assert_eq!(Fixed(last).cycle(1, vip), Follow);
+        assert_eq!(Follow.cycle(1, vip), Fixed(AudioQuality::Standard));
+        assert_eq!(Fixed(AudioQuality::Standard).cycle(-1, vip), Follow);
+        assert_eq!(last.cycle(1, vip), AudioQuality::Standard);
+    }
+    std::fs::write(&path, "audio_quality = 'follow'\n").unwrap();
+    assert!(Config::load_from_path(&path).is_err());
+}
 
 #[derive(Debug, Deserialize)]
 struct GraphicsProtocolWrapper {
@@ -149,6 +201,9 @@ fn invalid_user_values_are_rejected_without_defaulting_or_rewriting() {
     let path = dir.join("default.toml");
     for raw in [
         "ui_fps = 'fast'\n",
+        "download_path = 'relative/downloads'\n",
+        "download_path = '  ../downloads  '\n",
+        "download_path = false\n",
         "cache = false\n",
         "[cache]\nmax_age_days = -1\n",
     ] {
@@ -157,6 +212,46 @@ fn invalid_user_values_are_rejected_without_defaulting_or_rewriting() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn download_path_distinguishes_missing_disabled_and_absolute_across_save() {
+    let dir = std::env::temp_dir().join(format!(
+        "cnmplayer-download-config-test-{}",
+        std::process::id(),
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("default.toml");
+    std::fs::write(&path, "ui_fps = 42\n").unwrap();
+    let missing = super::Config::load_from_path(&path).unwrap();
+    assert_eq!(missing.download_path, None);
+    assert_eq!(
+        super::Config::load_from_path(&path).unwrap().download_path,
+        None
+    );
+    for value in ["", "   ", "Null", "  nUlL  "] {
+        std::fs::write(&path, format!("download_path = '{value}'\n")).unwrap();
+        let disabled = super::Config::load_from_path(&path).unwrap();
+        assert_eq!(disabled.download_path.as_deref(), Some("Null"));
+        disabled.save_to_path(&path).unwrap();
+        assert_eq!(
+            super::Config::load_from_path(&path)
+                .unwrap()
+                .download_path
+                .as_deref(),
+            Some("Null")
+        );
+    }
+    let absolute = dir.join("not-created-by-loading");
+    let cfg = super::Config {
+        download_path: Some(format!("  {}  ", absolute.display())),
+        ..super::Config::default()
+    };
+    cfg.save_to_path(&path).unwrap();
+    let loaded = super::Config::load_from_path(&path).unwrap();
+    assert_eq!(loaded.download_path.as_deref(), absolute.to_str());
+    assert!(!absolute.exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

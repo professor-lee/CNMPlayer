@@ -208,6 +208,25 @@ impl ApiState {
         self.client.clear_cookie();
     }
 
+    /// 普通 clone 共享 CRIA 的 cookie jar；登录尝试必须隔离，否则已被替换的
+    /// 请求即使结果没有被 tick 消费，也可能提前改写当前账号的登录态。
+    pub(super) fn login_attempt(&self) -> Self {
+        let mut client = ApiClient::new(self.client.cookie(), self.http.clone());
+        client.set_device_id(self.client.device_id().to_owned());
+        Self {
+            client,
+            http: self.http.clone(),
+            wake: self.wake.clone(),
+        }
+    }
+
+    /// 只提交仍由当前登录槽持有的结果。不能直接替换 self.client：歌词、下载
+    /// 等常驻 worker 仍共享原来的 jar。
+    pub(super) fn accept_login_cookies(&self, attempt: &Self) {
+        self.client
+            .set_cookie(attempt.client.cookie().as_deref().unwrap_or_default());
+    }
+
     /// 用当前会话（启动时载入的存档 cookie）请求登录状态；服务端刷新的 cookie 由客户端合并。
     pub(super) async fn validate_session(&mut self) -> Result<bool> {
         let response = self.client.login_status(&Query::new()).await?;
@@ -641,13 +660,6 @@ impl ApiState {
             )
             .await?
             .0)
-    }
-
-    /// Raw-bytes helper retained for cover transport tests.
-    #[cfg(test)]
-    pub(super) async fn fetch_cover_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        self.fetch_cover_bytes_with_timeout(url, COVER_NETWORK_TIMEOUT)
-            .await
     }
 
     /// Playback cover path: request the CDN's display-sized artwork.

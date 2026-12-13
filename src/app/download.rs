@@ -4,6 +4,7 @@
 
 use super::api::ApiState;
 use crate::data::config::AudioQuality;
+use crate::data::config::configured_download_directory;
 use crate::data::icons::UiIcons;
 use crate::launch;
 use crate::status;
@@ -13,19 +14,30 @@ use compio::io::AsyncWrite;
 use compio::io::AsyncWriteExt;
 use directories::BaseDirs;
 use directories::UserDirs;
+use futures::Stream;
 use futures::StreamExt;
-use futures::channel::mpsc::UnboundedReceiver;
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::mpsc::unbounded;
+use futures::channel::oneshot;
+use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::fmt::Display;
+use std::future::poll_fn;
 use std::io::Cursor;
+use std::io::ErrorKind;
+use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::Duration;
+use std::time::Instant;
+use tempfile::TempPath;
 
 /// 默认下载目录名：`{系统音乐目录}/cnmplayer/`。
 const DOWNLOAD_DIR_NAME: &str = "cnmplayer";
@@ -36,14 +48,13 @@ pub(crate) const DOWNLOAD_PATH_NULL: &str = "Null";
 /// 认识这两种载荷（`type` 字段只会有这两个值；网易云的九个档位都落在这两容器里）。
 const AUDIO_EXTENSIONS: [&str; 2] = ["mp3", "flac"];
 
-/// 取消标志的轮询间隔（读取流时的超时切片）。
-const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(500);
-
-/// 取链 / 响应头 / 元数据阶段的网络总闸：CDN 或接口建立连接后不再回包
-/// 时（实测发生过），裸 await 会让任务永不落地、单任务队列永久堵死。
-/// 超时即终止该任务（半成品已清理），队列继续下一个；读流阶段仍用
-/// [`CANCEL_POLL_INTERVAL`] 切片（慢速但活着的下载不该被误杀）。
+/// 取链、等待响应头和获取元数据各自的上限，不是整首下载的上限。
 const NET_PHASE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 只有收到非空正文才重置计时；慢速但持续有进展的下载不受总时长限制。
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_ATTEMPTS: usize = 3;
+const DISK_BATCH_SIZE: usize = 256;
+const DISK_CACHE_LIMIT: usize = 4096;
 
 /// 下载按钮/图标三态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,11 +96,11 @@ pub(crate) enum DownloadPathChoice {
 /// 优先级：用户自定义（`Null` = 显式禁用）→ 系统音乐目录下的 `cnmplayer/`
 /// → `~/Music/cnmplayer/` → `None`（下载整体禁用，UI 不显示下载入口）。
 pub(crate) fn resolve_download_root(custom: Option<&str>) -> Option<PathBuf> {
-    if let Some(raw) = custom.map(str::trim).filter(|value| !value.is_empty()) {
-        if is_null_download_path(raw) {
-            return None;
-        }
-        return Some(PathBuf::from(raw));
+    if let Some(raw) = custom {
+        return match parse_download_path(raw) {
+            Ok(DownloadPathChoice::Dir(path)) => Some(path),
+            Ok(DownloadPathChoice::Disabled) | Err(_) => None,
+        };
     }
 
     if let Some(audio) = UserDirs::new().and_then(|dirs| dirs.audio_dir().map(Path::to_path_buf)) {
@@ -99,26 +110,16 @@ pub(crate) fn resolve_download_root(custom: Option<&str>) -> Option<PathBuf> {
     BaseDirs::new().map(|dirs| dirs.home_dir().join("Music").join(DOWNLOAD_DIR_NAME))
 }
 
-/// 填的是不是"禁用下载"的哨兵值（`Null`，忽略大小写与首尾空白）。
-fn is_null_download_path(raw: &str) -> bool {
-    raw.trim().eq_ignore_ascii_case(DOWNLOAD_PATH_NULL)
-}
-
 /// Pure syntax parsing for configuration/UI: never creates directories or probes disk.
-/// Empty/`Null` disables downloads; other paths must be absolute.
 /// Settings commits must additionally await [`validate_download_path`].
 fn parse_download_path(raw: &str) -> Result<DownloadPathChoice, DownloadPathError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || is_null_download_path(trimmed) {
+    let Some(path) = configured_download_directory(raw) else {
         return Ok(DownloadPathChoice::Disabled);
-    }
-
-    let path = PathBuf::from(trimmed);
+    };
     if !path.is_absolute() {
         return Err(DownloadPathError::NotAbsolute);
     }
-
-    Ok(DownloadPathChoice::Dir(path))
+    Ok(DownloadPathChoice::Dir(path.to_path_buf()))
 }
 
 /// Validate a settings edit without blocking the UI/reactor.
@@ -193,7 +194,7 @@ fn sanitize_component(raw: &str, fallback: &str) -> String {
 }
 
 /// 文件名主干的字节预算：常见文件系统的 NAME_MAX 是 255 **字节**，
-/// 减去路径分隔符、最长扩展名 `.flac` 与下载期的 `.part` 后缀后留出余量。
+/// 为最长扩展名 `.flac` 留出余量；下载临时文件使用独立的短文件名。
 /// CJK 每字 3 字节，按字符数截断挡不住这个上限（曾导致长标题必然
 /// ENAMETOOLONG、整首下载固定失败）。
 const STEM_BYTE_BUDGET: usize = 240;
@@ -238,10 +239,6 @@ impl DownloadTarget {
         self.dir.join(format!("{}.{ext}", self.base))
     }
 
-    fn part_path(&self, ext: &str) -> PathBuf {
-        self.dir.join(format!("{}.{ext}.part", self.base))
-    }
-
     /// Blocking-only lookup; called by the bounded status worker, never rendering.
     fn existing_file(&self) -> Option<PathBuf> {
         AUDIO_EXTENSIONS
@@ -262,7 +259,7 @@ pub(super) struct DownloadRequest {
     pub(super) target: DownloadTarget,
 }
 
-/// 任务结束的通知（由 `DownloadManager::poll` 交给 UI 写日志）。
+/// 下载任务的状态通知，由正常轮询和退出排空共用。
 #[derive(Debug, Clone)]
 pub(super) enum DownloadEvent {
     /// 排队中的任务真正开始写盘（先来后到，队列里可能有多个）。
@@ -299,15 +296,51 @@ struct DownloadOutcome {
 #[derive(Debug, Clone)]
 enum TaskError {
     Cancelled,
+    Retryable(String),
     Failed(String),
+}
+
+fn download_error(zh: &str, en: &str, cause: impl Display) -> String {
+    format!("{}: {cause}", status::localized(zh, en))
 }
 
 #[derive(Default)]
 struct JobShared {
     cancelled: AtomicBool,
+    cancel_waker: AtomicWaker,
     /// 队列里的任务真正轮到自己（开始写盘）时置位。
     started: AtomicBool,
     outcome: Mutex<Option<Result<DownloadOutcome, TaskError>>>,
+}
+
+impl JobShared {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel_waker.wake();
+    }
+
+    fn check_cancelled(&self) -> Result<(), TaskError> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            Err(TaskError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 每个 job 同时只有一个网络等待者。先注册再读标志，避免丢失取消唤醒。
+    /// 不用于文件写入或阻塞标签任务：必须等写入者退出后才能清理临时文件。
+    async fn cancellable<T>(&self, work: impl Future<Output = T>) -> Result<T, TaskError> {
+        let mut work = std::pin::pin!(work);
+        poll_fn(|cx| {
+            self.cancel_waker.register(cx.waker());
+            if self.cancelled.load(Ordering::SeqCst) {
+                Poll::Ready(Err(TaskError::Cancelled))
+            } else {
+                work.as_mut().poll(cx).map(Ok)
+            }
+        })
+        .await
+    }
 }
 
 struct JobHandle {
@@ -316,6 +349,26 @@ struct JobHandle {
     cancelling: bool,
     start_reported: bool,
     shared: Arc<JobShared>,
+}
+
+impl JobHandle {
+    fn into_event(self) -> Option<DownloadEvent> {
+        let result = self.shared.outcome.lock().take()?;
+        let title = self.title;
+        Some(match result {
+            Ok(outcome) => DownloadEvent::Finished {
+                title,
+                path: outcome.path,
+                level: outcome.level,
+                file_type: outcome.file_type,
+                tag_error: outcome.tag_error,
+            },
+            Err(TaskError::Cancelled) => DownloadEvent::Cancelled { title },
+            Err(TaskError::Failed(error) | TaskError::Retryable(error)) => {
+                DownloadEvent::Failed { title, error }
+            }
+        })
+    }
 }
 
 /// 行内图标的预计算行：文件名与磁盘缓存 key 随列表一起生成一次，
@@ -338,6 +391,14 @@ impl DownloadRow {
     }
 }
 
+/// 只缓存影响下载目标的元数据，不持有播放轨道、歌词或封面。
+struct CurrentDownload {
+    title: String,
+    artist: String,
+    album: String,
+    row: DownloadRow,
+}
+
 /// 行内图标状态的 memo。
 ///
 /// - `epoch`（列表代，下载根目录代）任一变化 → 重建行数据（做一次
@@ -351,6 +412,7 @@ impl DownloadRow {
 pub(super) struct DownloadRowCache {
     epoch: (u64, u64),
     initialized: bool,
+    window: Range<usize>,
     rows: Vec<Option<DownloadRow>>,
     states: Vec<Option<DownloadState>>,
     states_version: u64,
@@ -360,9 +422,17 @@ impl DownloadRowCache {
     pub(super) fn refresh(
         &mut self,
         epoch: (u64, u64),
+        window: Range<usize>,
         manager: &mut DownloadManager,
         build: impl FnOnce() -> Vec<Option<DownloadRow>>,
     ) {
+        if self.window != window {
+            self.window = window;
+            self.initialized = false;
+        }
+        // 超高终端也必须容得下当前窗口及尚未返回的两个批次，避免互相驱逐。
+        manager.disk_limit =
+            DISK_CACHE_LIMIT.max(self.window.len().saturating_add(2 * DISK_BATCH_SIZE + 1));
         let version = manager.version();
         self.refresh_inner(epoch, version, build, |row| manager.state_of_row(row));
     }
@@ -376,52 +446,57 @@ impl DownloadRowCache {
     ) {
         if !self.initialized || self.epoch != epoch {
             self.rows = build();
-            self.states = vec![None; self.rows.len()];
             self.epoch = epoch;
             self.initialized = true;
-            // 版本对不上就重算一次：换列表后必须重新查一遍任务表。
-            self.states_version = u64::MAX;
+        } else if self.states_version == version {
+            return;
         }
-
-        if self.states_version != version {
-            self.states = self
-                .rows
-                .iter()
-                .map(|row| row.as_ref().map(&mut resolve))
-                .collect();
-            self.states_version = version;
-        }
+        self.states.clear();
+        self.states
+            .extend(self.rows.iter().map(|row| row.as_ref().map(&mut resolve)));
+        self.states_version = version;
     }
 
     pub(super) fn state_at(&self, index: usize) -> Option<DownloadState> {
-        self.states.get(index).copied().flatten()
+        self.states
+            .get(index.checked_sub(self.window.start)?)
+            .copied()
+            .flatten()
     }
 }
 
 /// 队列消息：一次下载请求 + 它的结果槽。
-#[derive(Clone)]
 struct DownloadMessage {
     request: DownloadRequest,
     shared: Arc<JobShared>,
 }
 
-type DiskLookupResult = (u64, Vec<(String, bool)>);
+/// 队列和完成通知总是属于同一代 worker。等待者被丢弃不会中断写盘。
+struct DownloadWorker {
+    tx: UnboundedSender<DownloadMessage>,
+    done: oneshot::Receiver<()>,
+}
+
+type DiskLookupResult = (u64, Vec<(Arc<str>, bool)>);
 type DiskLookupReceiver = std::sync::mpsc::Receiver<DiskLookupResult>;
 ///
-/// 全局只有一个下载任务（`loop_downloads`）：`enqueue` 只把请求塞进队列，
+/// 全局只有一个下载任务（`DownloadWorker`）：`enqueue` 只把请求塞进队列，
 /// 队列按先来后到顺序执行——同一时刻最多一个在写盘，取消在途任务后下一个
 /// 立刻顶上。队列排空后任务自己退出（空闲不留常驻 async 任务），
 /// 下一次 `enqueue` 再起一个。进度与结果通过每个任务自己的 `JobShared` 回传。
 pub(super) struct DownloadManager {
     /// 当前在途的下载任务；`None` 或已关闭 = 没有任务占着（下次按需现起）。
-    worker_tx: Option<UnboundedSender<DownloadMessage>>,
+    worker: Option<DownloadWorker>,
     /// 起新任务时用的 API 句柄（`enqueue` 时刷新，保证带最新 cookie）。
     api: ApiState,
     jobs: HashMap<String, JobHandle>,
     /// `目标前缀 -> 是否已落盘`：避免每帧对每一行都 stat 磁盘。
-    disk_cache: HashMap<String, bool>,
+    disk_cache: HashMap<Arc<str>, bool>,
+    disk_order: VecDeque<Arc<str>>,
+    disk_limit: usize,
+    current: Option<CurrentDownload>,
     /// At most one 256-row blocking batch and one pending batch, never UI stat calls.
-    disk_pending: HashMap<String, DownloadTarget>,
+    disk_pending: HashMap<Arc<str>, DownloadTarget>,
     disk_lookup: Option<DiskLookupReceiver>,
     disk_epoch: u64,
     /// 任务表 / 磁盘缓存的变化计数：行内 memo 据此决定是否重算状态。
@@ -431,10 +506,13 @@ pub(super) struct DownloadManager {
 impl DownloadManager {
     pub(super) fn new(api: ApiState) -> Self {
         Self {
-            worker_tx: None,
+            worker: None,
             api,
             jobs: HashMap::new(),
             disk_cache: HashMap::new(),
+            disk_order: VecDeque::new(),
+            disk_limit: DISK_CACHE_LIMIT,
+            current: None,
             disk_pending: HashMap::new(),
             disk_lookup: None,
             disk_epoch: 0,
@@ -504,44 +582,51 @@ impl DownloadManager {
         // after successful queue admission. Failure leaves no permanent busy slot.
         self.dispatch(DownloadMessage { request, shared })?;
         self.jobs.insert(song_id, job);
-        self.disk_cache.remove(&key);
+        if self.disk_cache.remove(key.as_str()).is_some() {
+            self.disk_order
+                .retain(|entry| entry.as_ref() != key.as_str());
+        }
         self.bump_version();
         Ok(())
     }
 
-    /// 把消息送进队列；没有活着的任务就现起一个。
-    ///
-    /// 任务在队列排空后会自行退出（接收端随之 drop）：这里在建/发之前先看
-    /// `is_closed`，发送失败再重建一次——同一条线程内两者都不含 await，
-    /// 不存在"消息已入队但接收端恰好退出"的交错。
+    /// 同一 reactor 上投递与空队列退出之间没有 await。旧接收端已退出时，
+    /// 直接把未送达的消息交给新一代，不复用旧的完成通知。
     fn dispatch(&mut self, message: DownloadMessage) -> Result<(), String> {
-        self.ensure_worker();
-        let retry = message.clone();
-        if let Some(mut tx) = self.worker_tx.clone()
-            && tx.start_send(message).is_ok()
-        {
-            return Ok(());
-        }
-
-        // 任务刚好退出（极罕见）：换一个任务把同一条消息再投一次。
-        self.worker_tx = None;
-        self.ensure_worker();
-        if let Some(mut tx) = self.worker_tx.clone()
-            && tx.start_send(retry).is_ok()
-        {
-            return Ok(());
-        }
-        Err(status::localized("下载任务未能启动", "The download task could not start").to_string())
+        let message = if let Some(worker) = &self.worker {
+            match worker.tx.unbounded_send(message) {
+                Ok(()) => return Ok(()),
+                Err(err) => err.into_inner(),
+            }
+        } else {
+            message
+        };
+        let worker = DownloadWorker::start(self.api.clone(), download_task);
+        worker.tx.unbounded_send(message).map_err(|_| {
+            status::localized("下载任务未能启动", "The download task could not start").to_string()
+        })?;
+        self.worker = Some(worker);
+        Ok(())
     }
 
-    /// 确保有一个活着的下载任务（`None` 或已关闭时现起一个）。
-    fn ensure_worker(&mut self) {
-        if self.worker_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
-            return;
+    /// 不按图标活跃状态过滤：已经点过取消的任务仍可能持有写入句柄。
+    /// 借用完成通知直到 worker 真正退出，中断等待后仍能继续排空同一代。
+    /// 只交付未消费的终态，不触发新的磁盘查询或入队。
+    pub(super) async fn shutdown(&mut self) -> impl Iterator<Item = DownloadEvent> + '_ {
+        for job in self.jobs.values() {
+            job.shared.cancel();
         }
-        let (tx, rx) = unbounded();
-        launch(loop_downloads(rx, self.api.clone()));
-        self.worker_tx = Some(tx);
+        if let Some(worker) = &mut self.worker
+            && (&mut worker.done).await.is_err()
+        {
+            status::error(status::localized(
+                "下载任务异常退出",
+                "Download worker exited unexpectedly",
+            ));
+        }
+        self.worker = None;
+        self.bump_version();
+        self.jobs.drain().filter_map(|(_, job)| job.into_event())
     }
 
     /// 请求取消：立刻把图标恢复成"未下载"，任务退出前不允许对同一首歌再发起下载。
@@ -550,13 +635,13 @@ impl DownloadManager {
             return false;
         };
         job.cancelling = true;
-        job.shared.cancelled.store(true, Ordering::SeqCst);
+        job.shared.cancel();
         // 图标由"下载中"变回"未下载"，memo 需要重算。
         self.bump_version();
         true
     }
 
-    /// 是否有任务在途（含正在取消的），用于高频重绘判定。
+    /// 是否有未取消的任务，用于高频重绘判定。
     pub(super) fn is_active(&self) -> bool {
         self.jobs.values().any(|job| !job.cancelling)
     }
@@ -587,60 +672,60 @@ impl DownloadManager {
             }
         }
 
-        let finished: Vec<String> = self
-            .jobs
-            .iter()
-            .filter(|(_, job)| job.shared.outcome.lock().is_some())
-            .map(|(song_id, _)| song_id.clone())
-            .collect();
-
-        for song_id in finished {
-            let Some(job) = self.jobs.remove(&song_id) else {
-                continue;
-            };
-            let Some(result) = job.shared.outcome.lock().take() else {
-                continue;
-            };
+        let first_completion = events.len();
+        events.extend(
+            self.jobs
+                .extract_if(|_, job| job.shared.outcome.lock().is_some())
+                .filter_map(|(_, job)| job.into_event()),
+        );
+        for event in &events[first_completion..] {
             // 任务离场（完成 / 失败 / 取消）都会让图标换态，memo 需要重算。
             self.bump_version();
-
-            match result {
-                Ok(outcome) => {
-                    if let Some(parent) = outcome.path.parent() {
-                        let stem = outcome
-                            .path
-                            .file_stem()
-                            .map(|value| value.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        self.disk_cache
-                            .insert(parent.join(&stem).display().to_string(), true);
-                    }
-                    events.push(DownloadEvent::Finished {
-                        title: job.title,
-                        path: outcome.path,
-                        level: outcome.level,
-                        file_type: outcome.file_type,
-                        tag_error: outcome.tag_error,
-                    });
-                }
-                Err(TaskError::Cancelled) => {
-                    events.push(DownloadEvent::Cancelled { title: job.title })
-                }
-                Err(TaskError::Failed(error)) => events.push(DownloadEvent::Failed {
-                    title: job.title,
-                    error,
-                }),
+            if let DownloadEvent::Finished { path, .. } = event
+                && let Some(parent) = path.parent()
+                && let Some(stem) = path.file_stem()
+            {
+                self.remember_disk(Arc::from(parent.join(stem).display().to_string()), true);
             }
         }
 
         events
     }
 
-    /// Rendering fallback; unknown disk status displays as not downloaded.
-    /// Actions must use [`Self::known_state_of`] and defer while it returns `None`.
-    pub(super) fn state_of(&mut self, song_id: &str, target: &DownloadTarget) -> DownloadState {
-        self.known_state_of(song_id, target)
-            .unwrap_or(DownloadState::NotDownloaded)
+    /// 一首歌的歌词和封面更新不改变下载目标；同 ID 的标题修正则必须重建。
+    pub(super) fn current_state(
+        &mut self,
+        root: &Path,
+        song_id: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+    ) -> DownloadState {
+        let current = self
+            .current
+            .take()
+            .filter(|cached| {
+                cached.row.song_id == song_id
+                    && cached.row.target.dir == root
+                    && cached.title == title
+                    && cached.artist == artist
+                    && cached.album == album
+            })
+            .unwrap_or_else(|| CurrentDownload {
+                title: title.to_owned(),
+                artist: artist.to_owned(),
+                album: album.to_owned(),
+                row: DownloadRow::new(
+                    song_id.to_owned(),
+                    DownloadTarget {
+                        dir: root.to_path_buf(),
+                        base: download_file_stem(title, artist, album),
+                    },
+                ),
+            });
+        let state = self.state_of_row(&current.row);
+        self.current = Some(current);
+        state
     }
 
     /// `None` means a bounded background disk lookup is pending, not an absent file.
@@ -681,10 +766,27 @@ impl DownloadManager {
             });
         }
 
-        if self.disk_pending.len() < 256 && !self.disk_pending.contains_key(key) {
-            self.disk_pending.insert(key.to_string(), target.clone());
+        if self.disk_pending.len() < DISK_BATCH_SIZE && !self.disk_pending.contains_key(key) {
+            self.disk_pending.insert(Arc::from(key), target.clone());
         }
         None
+    }
+
+    /// 增量淘汰最早的条目，不因加入一个批次而使整个窗口失效。
+    fn remember_disk(&mut self, key: Arc<str>, done: bool) {
+        if let Some(known) = self.disk_cache.get_mut(&key) {
+            // 下载完成比在途的旧磁盘查询更权威。
+            *known |= done;
+            return;
+        }
+        while self.disk_cache.len() >= self.disk_limit {
+            let Some(oldest) = self.disk_order.pop_front() else {
+                break;
+            };
+            self.disk_cache.remove(&oldest);
+        }
+        self.disk_order.push_back(Arc::clone(&key));
+        self.disk_cache.insert(key, done);
     }
 
     fn poll_disk_status(&mut self) {
@@ -693,12 +795,9 @@ impl DownloadManager {
             Some(Ok((epoch, rows))) => {
                 self.disk_lookup = None;
                 if epoch == self.disk_epoch {
-                    if self.disk_cache.len() + rows.len() > 4096 {
-                        self.disk_cache.clear();
-                    }
                     for (key, done) in rows {
                         self.disk_pending.remove(&key);
-                        self.disk_cache.entry(key).or_insert(done);
+                        self.remember_disk(key, done);
                     }
                     self.bump_version();
                 }
@@ -728,256 +827,405 @@ impl DownloadManager {
     /// 下载根目录变化（设置里改了路径）后作废磁盘缓存。
     pub(super) fn clear_disk_cache(&mut self) {
         self.disk_cache.clear();
+        self.disk_order.clear();
+        self.current = None;
         self.disk_pending.clear();
         self.disk_epoch = self.disk_epoch.wrapping_add(1);
         self.bump_version();
     }
 }
 
-/// 唯一的下载任务：顺序消费队列，队列排空即退出（空闲不占 async 任务）。
-///
-/// 一次只跑一个下载；队列里的任务在轮到自己时先看取消标志（排队期间被取消的
-/// 就不再发起），随后写盘并回填结果。取消在途任务会立刻中断当前写盘，
-/// 队列里的下一个紧接着开始。
-async fn loop_downloads(mut rx: UnboundedReceiver<DownloadMessage>, mut api: ApiState) {
-    while let Ok(message) = rx.try_recv() {
-        let DownloadMessage { request, shared } = message;
-        if shared.cancelled.load(Ordering::SeqCst) {
-            *shared.outcome.lock() = Some(Err(TaskError::Cancelled));
-            continue;
-        }
-        shared.started.store(true, Ordering::SeqCst);
-        let result = download_task(&mut api, request, &shared).await;
-        *shared.outcome.lock() = Some(result);
+impl DownloadWorker {
+    /// 顺序消费；上一首的传输、标签和清理都结束后才取下一首，队列空即退出。
+    fn start(
+        mut api: ApiState,
+        mut run: impl AsyncFnMut(
+            &mut ApiState,
+            DownloadRequest,
+            &Arc<JobShared>,
+        ) -> Result<DownloadOutcome, TaskError>
+        + 'static,
+    ) -> Self {
+        let (tx, mut rx) = unbounded::<DownloadMessage>();
+        let (finished, done) = oneshot::channel();
+        launch(async move {
+            while let Ok(DownloadMessage { request, shared }) = rx.try_recv() {
+                let result = if shared.cancelled.load(Ordering::SeqCst) {
+                    Err(TaskError::Cancelled)
+                } else {
+                    shared.started.store(true, Ordering::SeqCst);
+                    run(&mut api, request, &shared).await
+                };
+                *shared.outcome.lock() = Some(result);
+            }
+            drop(rx);
+            let _ = finished.send(());
+        });
+        Self { tx, done }
     }
 }
 
-/// 任务主体：取链 → 边下边写 `.part` → 改名 → 标签/封面 → 专辑封面。
-async fn download_task(
-    api: &mut ApiState,
-    request: DownloadRequest,
-    shared: &JobShared,
-) -> Result<DownloadOutcome, TaskError> {
-    let cancelled = || shared.cancelled.load(Ordering::SeqCst);
+/// 独占创建成功后才获得清理权；旧实例、PID 复用和遗留文件都只会使本次换名。
+async fn create_part(dir: &Path) -> Result<(TempPath, compio::fs::File), TaskError> {
+    static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = NEXT_PART.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".cnmplayer-{}-{id}.part", std::process::id()));
+        let mut part = TempPath::try_from_path(path).map_err(|err| {
+            TaskError::Failed(download_error(
+                "无效的下载临时路径",
+                "Invalid temporary download path",
+                err,
+            ))
+        })?;
+        part.disable_cleanup(true);
+        match compio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&part)
+            .await
+        {
+            Ok(file) => {
+                part.disable_cleanup(false);
+                return Ok((part, file));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(TaskError::Failed(download_error(
+                    "创建下载临时文件失败",
+                    "Could not create download temporary file",
+                    err,
+                )));
+            }
+        }
+    }
+}
 
-    let source = match compio::time::timeout(
-        NET_PHASE_TIMEOUT,
-        api.audio_download_url(&request.song_id, request.level.as_api_level()),
-    )
-    .await
+async fn remove_part(mut path: TempPath) {
+    let result = compio::fs::remove_file(&path).await;
+    path.disable_cleanup(true);
+    if let Err(err) = result
+        && err.kind() != ErrorKind::NotFound
     {
-        Ok(Ok(source)) => source,
-        Ok(Err(err)) => return Err(TaskError::Failed(err.to_string())),
-        Err(_) => {
-            return Err(TaskError::Failed(format!(
-                "取链超时（{}s 无响应，任务终止）",
-                NET_PHASE_TIMEOUT.as_secs()
-            )));
-        }
-    };
-
-    if cancelled() {
-        return Err(TaskError::Cancelled);
+        status::error(format!(
+            "{}: {}: {err}",
+            status::localized(
+                "清理下载临时文件失败",
+                "Could not remove download temporary file",
+            ),
+            path.display()
+        ));
     }
+}
 
-    if let Err(err) = compio::fs::create_dir_all(&request.target.dir).await {
-        return Err(TaskError::Failed(format!("创建下载目录失败: {err}")));
-    }
-
-    let ext = normalize_extension(&source.file_type);
-    let final_path = request.target.file_path(ext);
-    let part_path = request.target.part_path(ext);
-
-    match stream_to_file(api, &source.url, &part_path, shared).await {
-        Ok(()) => {}
-        Err(TaskError::Cancelled) => {
-            let _ = compio::fs::remove_file(&part_path).await;
-            return Err(TaskError::Cancelled);
-        }
-        Err(err) => {
-            let _ = compio::fs::remove_file(&part_path).await;
+/// 每次尝试都从零写入一个新文件，绝不把重试响应拼到前一次的半成品后面。
+async fn download_part(
+    dir: &Path,
+    shared: &JobShared,
+    mut transfer: impl AsyncFnMut(&compio::fs::File) -> Result<(), TaskError>,
+) -> Result<TempPath, TaskError> {
+    let mut attempts_left = DOWNLOAD_ATTEMPTS;
+    loop {
+        shared.check_cancelled()?;
+        let (path, file) = create_part(dir).await?;
+        let result = transfer(&file).await;
+        let closed = file.close().await.map_err(|err| {
+            TaskError::Failed(download_error(
+                "关闭下载临时文件失败",
+                "Could not close download temporary file",
+                err,
+            ))
+        });
+        let Err(err) = shared.check_cancelled().and(closed).and(result) else {
+            return Ok(path);
+        };
+        remove_part(path).await;
+        attempts_left -= 1;
+        if attempts_left == 0 || !matches!(err, TaskError::Retryable(_)) {
             return Err(err);
         }
     }
+}
 
-    if cancelled() {
-        let _ = compio::fs::remove_file(&part_path).await;
-        return Err(TaskError::Cancelled);
-    }
+/// 写标签和无覆盖发布共用一个阻塞任务。即使等待方被丢弃，也由写入者
+/// 持有临时路径，直到标签文件句柄关闭后才清理或发布。
+async fn publish_part(
+    source: TempPath,
+    destination: PathBuf,
+    shared: Arc<JobShared>,
+    write_tags: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+) -> Result<(PathBuf, Option<String>), TaskError> {
+    compio::runtime::spawn_blocking(move || {
+        shared.check_cancelled()?;
+        let tag_error = write_tags(&source).err().map(|err| err.to_string());
+        shared.check_cancelled()?;
+        source.persist_noclobber(&destination).map_err(|err| {
+            let message = if err.error.kind() == ErrorKind::AlreadyExists {
+                status::localized(
+                    "目标文件已存在，未覆盖",
+                    "Destination already exists; not overwritten",
+                )
+            } else {
+                status::localized("保存下载文件失败", "Could not publish the download")
+            };
+            TaskError::Failed(format!(
+                "{message}: {}: {}",
+                destination.display(),
+                err.error
+            ))
+        })?;
+        Ok((destination, tag_error))
+    })
+    .await
+    .map_err(|_| {
+        TaskError::Failed(
+            status::localized(
+                "发布下载文件的任务异常退出",
+                "Download publication task exited unexpectedly",
+            )
+            .to_owned(),
+        )
+    })?
+}
 
-    // Keep the previous final file intact until both audio and tag work have finished.
-    // Blocking tag writes cannot be cancelled by dropping their JoinHandle: await them
-    // before cleanup/rename so an old writer never races a replacement download.
-    let tag_error = write_metadata(api, &request, &part_path, ext, shared)
+/// 取链 → 独占临时文件 → 标签/封面 → 原子发布。
+async fn download_task(
+    api: &mut ApiState,
+    request: DownloadRequest,
+    shared: &Arc<JobShared>,
+) -> Result<DownloadOutcome, TaskError> {
+    let source = shared
+        .cancellable(compio::time::timeout(
+            NET_PHASE_TIMEOUT,
+            api.audio_download_url(&request.song_id, request.level.as_api_level()),
+        ))
+        .await?
+        .map_err(|_| {
+            TaskError::Failed(
+                status::localized("获取下载链接超时", "Timed out obtaining the download URL")
+                    .to_owned(),
+            )
+        })?
+        .map_err(|err| {
+            TaskError::Failed(download_error(
+                "获取下载链接失败",
+                "Could not obtain the download URL",
+                err,
+            ))
+        })?;
+    shared.check_cancelled()?;
+    compio::fs::create_dir_all(&request.target.dir)
         .await
-        .err()
-        .map(|err| err.to_string());
-    if cancelled() {
-        let _ = compio::fs::remove_file(&part_path).await;
-        return Err(TaskError::Cancelled);
-    }
-    if let Err(err) = compio::fs::rename(&part_path, &final_path).await {
-        let _ = compio::fs::remove_file(&part_path).await;
-        return Err(TaskError::Failed(format!("重命名失败: {err}")));
-    }
-    for other in AUDIO_EXTENSIONS {
-        if other != ext {
-            let _ = compio::fs::remove_file(request.target.file_path(other)).await;
-        }
-    }
-
+        .map_err(|err| {
+            TaskError::Failed(download_error(
+                "创建下载目录失败",
+                "Could not create download directory",
+                err,
+            ))
+        })?;
+    let ext = normalize_extension(&source.file_type);
+    let part = download_part(&request.target.dir, shared, async |file| {
+        stream_to_file(api, &source.url, file, shared).await
+    })
+    .await?;
+    let (path, tag_error) = tag_and_publish(api, &request, part, ext, shared).await?;
     Ok(DownloadOutcome {
-        path: final_path,
+        path,
         level: source.level,
         file_type: ext.to_string(),
         tag_error,
     })
 }
 
-/// 把响应流写进 `.part` 文件；取消时立即退出并由调用方清理半成品。
+/// 一个非空块一个独立的空闲期限，空块不算进展。
+async fn next_body_chunk<B: AsRef<[u8]>, E: Display>(
+    stream: &mut (impl Stream<Item = Result<B, E>> + Unpin),
+    shared: &JobShared,
+    idle: Duration,
+) -> Result<Option<B>, TaskError> {
+    let start = Instant::now();
+    let stalled = || {
+        TaskError::Retryable(format!(
+            "{} ({}s)",
+            status::localized("下载正文无进展，等待超时", "Download body stalled"),
+            idle.as_secs(),
+        ))
+    };
+    loop {
+        shared.check_cancelled()?;
+        let remaining = idle.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(stalled());
+        }
+        let item = shared
+            .cancellable(compio::time::timeout(remaining, stream.next()))
+            .await?
+            .map_err(|_| stalled())?;
+        match item {
+            Some(Ok(chunk)) if chunk.as_ref().is_empty() => continue,
+            Some(Ok(chunk)) => return Ok(Some(chunk)),
+            Some(Err(err)) => {
+                return Err(TaskError::Retryable(download_error(
+                    "读取下载正文失败",
+                    "Could not read download body",
+                    err,
+                )));
+            }
+            None => return Ok(None),
+        }
+    }
+}
+
+/// 写入已经独占打开的文件；调用者负责关闭和清理。
 async fn stream_to_file(
     api: &ApiState,
     url: &str,
-    part_path: &Path,
+    file: &compio::fs::File,
     shared: &JobShared,
 ) -> Result<(), TaskError> {
-    let mut request = match api.http_client().get(url) {
-        Ok(request) => request,
-        Err(err) => return Err(TaskError::Failed(err.to_string())),
-    };
+    let mut request = api.http_client().get(url).map_err(|err| {
+        TaskError::Failed(download_error(
+            "创建下载请求失败",
+            "Could not build download request",
+            err,
+        ))
+    })?;
     if let Some(cookie) = api.session_cookie() {
-        request = match request.header("Cookie", cookie) {
-            Ok(request) => request,
-            Err(err) => return Err(TaskError::Failed(err.to_string())),
-        };
+        request = request.header("Cookie", cookie).map_err(|err| {
+            TaskError::Failed(download_error(
+                "设置下载认证信息失败",
+                "Could not set download authentication",
+                err,
+            ))
+        })?;
     }
-    // 音频按原始字节落盘并校验长度；开启 API 压缩后要显式拒绝内容编码。
-    request = match request.header("Accept-Encoding", "identity") {
-        Ok(request) => request,
-        Err(err) => return Err(TaskError::Failed(err.to_string())),
-    };
-
-    let response = match compio::time::timeout(NET_PHASE_TIMEOUT, request.send()).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(err)) => return Err(TaskError::Failed(err.to_string())),
-        Err(_) => {
-            return Err(TaskError::Failed(
-                "等待下载响应超时（任务终止）".to_string(),
-            ));
-        }
-    };
-    let response = match crate::app::api::error_for_status(response) {
-        Ok(response) => response,
-        Err(err) => return Err(TaskError::Failed(err.to_string())),
-    };
+    request = request
+        .header("Accept-Encoding", "identity")
+        .map_err(|err| {
+            TaskError::Failed(download_error(
+                "设置下载编码失败",
+                "Could not set download encoding",
+                err,
+            ))
+        })?;
+    let response = shared
+        .cancellable(compio::time::timeout(NET_PHASE_TIMEOUT, request.send()))
+        .await?
+        .map_err(|_| {
+            TaskError::Retryable(
+                status::localized(
+                    "等待下载响应超时",
+                    "Timed out waiting for the download response",
+                )
+                .to_owned(),
+            )
+        })?
+        .map_err(|err| {
+            TaskError::Retryable(download_error(
+                "下载请求失败",
+                "Download request failed",
+                err,
+            ))
+        })?;
+    let response = crate::app::api::error_for_status(response).map_err(|err| {
+        TaskError::Failed(download_error(
+            "下载服务器返回错误",
+            "Download server returned an error",
+            err,
+        ))
+    })?;
     let expected = response.content_length();
     let mut downloaded = 0u64;
-
-    let file = match compio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(part_path)
-        .await
-    {
-        Ok(file) => file,
-        Err(err) => return Err(TaskError::Failed(format!("打开临时文件失败: {err}"))),
-    };
-    let mut cursor = Cursor::new(&file);
+    let mut cursor = Cursor::new(file);
     let mut stream = response.bytes_stream();
-
-    loop {
-        if shared.cancelled.load(Ordering::SeqCst) {
-            let _ = file.close().await;
-            return Err(TaskError::Cancelled);
-        }
-
-        // 用超时切片等数据：网速再慢也能在 ~500ms 内响应取消，
-        // 并且不会因为"长时间无数据"误判失败（超时只回到循环头再查一次标志）。
-        let chunk = match compio::time::timeout(CANCEL_POLL_INTERVAL, stream.next()).await {
-            Ok(Some(Ok(chunk))) if !chunk.is_empty() => chunk,
-            Ok(Some(Ok(_))) => continue,
-            Ok(Some(Err(err))) => {
-                let _ = file.close().await;
-                return Err(TaskError::Failed(err.to_string()));
-            }
-            Ok(None) => break,
-            Err(_) => continue,
-        };
-        let Some(next) = downloaded.checked_add(chunk.len() as u64) else {
-            let _ = file.close().await;
-            return Err(TaskError::Failed("下载长度溢出".to_string()));
-        };
+    while let Some(chunk) = next_body_chunk(&mut stream, shared, BODY_IDLE_TIMEOUT).await? {
+        let next = downloaded.checked_add(chunk.len() as u64).ok_or_else(|| {
+            TaskError::Failed(
+                status::localized("下载长度溢出", "Download length overflow").to_owned(),
+            )
+        })?;
         if expected.is_some_and(|total| next > total) {
-            let _ = file.close().await;
-            return Err(TaskError::Failed("下载超过 Content-Length".to_string()));
+            return Err(TaskError::Failed(
+                status::localized(
+                    "下载内容超过 Content-Length",
+                    "Download exceeds Content-Length",
+                )
+                .to_owned(),
+            ));
         }
-
-        if let Err(err) = cursor.write_all(chunk).await.0 {
-            let _ = file.close().await;
-            return Err(TaskError::Failed(err.to_string()));
-        }
-        if let Err(err) = cursor.flush().await {
-            let _ = file.close().await;
-            return Err(TaskError::Failed(err.to_string()));
-        }
+        cursor.write_all(chunk).await.0.map_err(|err| {
+            TaskError::Failed(download_error(
+                "写入下载文件失败",
+                "Could not write download file",
+                err,
+            ))
+        })?;
         downloaded = next;
     }
-
-    if let Err(err) = file.close().await {
-        return Err(TaskError::Failed(err.to_string()));
-    }
     if downloaded == 0 || expected.is_some_and(|total| downloaded != total) {
-        return Err(TaskError::Failed(
-            "下载内容为空或 Content-Length 不符".to_string(),
+        return Err(TaskError::Retryable(
+            status::localized(
+                "下载内容为空或 Content-Length 不符",
+                "Download is empty or does not match Content-Length",
+            )
+            .to_owned(),
         ));
     }
+    cursor.flush().await.map_err(|err| {
+        TaskError::Failed(download_error(
+            "刷新下载文件失败",
+            "Could not flush download file",
+            err,
+        ))
+    })?;
     Ok(())
 }
 
-/// 详情 + 歌词 + 封面 → 写标签（同步 IO 放阻塞线程池）。
-async fn write_metadata(
+/// 网络等待可中止，写标签与发布则必须等阻塞线程释放文件。
+async fn tag_and_publish(
     api: &ApiState,
     request: &DownloadRequest,
-    path: &Path,
+    part: TempPath,
     extension: &'static str,
-    shared: &JobShared,
-) -> Result<()> {
-    if shared.cancelled.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    let (metadata, lyrics, cover) = compio::time::timeout(NET_PHASE_TIMEOUT, async {
-        let metadata = fetch_song_metadata(api, request).await;
-        let lyrics = fetch_lyrics(api, &request.song_id).await;
-        let cover = match metadata.album_cover_url.as_deref() {
-            // Embed the original artwork; the playback path uses a 500px URL.
-            Some(url) => api.fetch_original_cover_bytes(url).await.ok(),
-            None => None,
-        };
-        (metadata, lyrics, cover)
-    })
+    shared: &Arc<JobShared>,
+) -> Result<(PathBuf, Option<String>), TaskError> {
+    let Ok(result) = shared
+        .cancellable(compio::time::timeout(NET_PHASE_TIMEOUT, async {
+            let metadata = fetch_song_metadata(api, request).await;
+            let lyrics = fetch_lyrics(api, &request.song_id).await;
+            let cover = match metadata.album_cover_url.as_deref() {
+                // Embed the original artwork; the playback path uses a 500px URL.
+                Some(url) => api.fetch_original_cover_bytes(url).await.ok(),
+                None => None,
+            };
+            (metadata, lyrics, cover)
+        }))
+        .await
+    else {
+        remove_part(part).await;
+        return Err(TaskError::Cancelled);
+    };
+    publish_part(
+        part,
+        request.target.file_path(extension),
+        Arc::clone(shared),
+        move |path| {
+            let (metadata, lyrics, cover) = result.map_err(|_| {
+                anyhow::anyhow!(status::localized(
+                    "元数据获取超时（音频文件已保留）",
+                    "Metadata fetch timed out (audio file kept)"
+                ))
+            })?;
+            write_tags_blocking(
+                path,
+                extension,
+                &metadata,
+                cover.as_deref(),
+                lyrics.as_deref(),
+            )
+        },
+    )
     .await
-    .map_err(|_| {
-        anyhow::anyhow!(status::localized(
-            "元数据获取超时（音频文件已保留）",
-            "Metadata fetch timed out (audio file kept)"
-        ))
-    })?;
-    if shared.cancelled.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    let path = path.to_path_buf();
-    compio::runtime::spawn_blocking(move || {
-        write_tags_blocking(
-            &path,
-            extension,
-            &metadata,
-            cover.as_deref(),
-            lyrics.as_deref(),
-        )
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("tag writer task panicked"))?
 }
 
 /// 歌曲详情里的元数据（拿不到就回落到请求里带的展示字段）。
@@ -1075,7 +1323,6 @@ async fn fetch_lyrics(api: &ApiState, song_id: &str) -> Option<String> {
     if lyric.is_empty() { None } else { Some(lyric) }
 }
 
-/// 专辑封面（专辑页下载时额外落一张 `cover.*`）。
 /// `type` 字段归一化：只认 mp3/flac，其余（含空）按 mp3。
 fn normalize_extension(file_type: &str) -> &'static str {
     match file_type.trim().to_ascii_lowercase().as_str() {
@@ -1132,7 +1379,13 @@ fn write_tags_blocking(
     }
 
     tag.save_to_path(path, WriteOptions::default())
-        .with_context(|| format!("save tags failed: {}", path.display()))?;
+        .with_context(|| {
+            format!(
+                "{}: {}",
+                status::localized("保存标签失败", "Could not save tags"),
+                path.display()
+            )
+        })?;
     Ok(())
 }
 
