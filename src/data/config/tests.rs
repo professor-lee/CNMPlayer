@@ -64,15 +64,69 @@ fn graphics_protocol_keeps_legacy_values_loadable() {
         ("off", GraphicsProtocol::Off),
         ("halfblocks", GraphicsProtocol::Halfblocks),
         ("auto", GraphicsProtocol::Halfblocks),
-        ("sixel", GraphicsProtocol::Halfblocks),
-        ("kitty", GraphicsProtocol::Halfblocks),
-        ("iterm2", GraphicsProtocol::Halfblocks),
+        ("sixel", GraphicsProtocol::Sixel),
+        ("kitty", GraphicsProtocol::Kitty),
+        ("iterm2", GraphicsProtocol::Iterm2),
     ];
 
     for (raw, expected) in cases {
         let parsed: GraphicsProtocolWrapper =
             toml::from_str(&format!("protocol = \"{}\"", raw)).unwrap();
         assert_eq!(parsed.protocol, expected);
+    }
+}
+
+#[test]
+fn protocol_fallback_does_not_change_the_saved_choice() {
+    use GraphicsProtocol::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("default.toml");
+    let original = Config {
+        graphics_protocol: Kitty,
+        ..Config::default()
+    };
+    original.save_to_path(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut cfg = Config::load_from_path(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(cfg.cover_protocol(), Halfblocks);
+    cfg.terminal.sixel = true;
+    cfg.show_hints = !cfg.show_hints;
+    cfg.save_to_path(&path).unwrap();
+    let mut reloaded = Config::load_from_path(&path).unwrap();
+    assert!(!reloaded.terminal.sixel);
+    reloaded.terminal.kitty = true;
+    assert_eq!(reloaded.cover_protocol(), Kitty);
+    cfg.cycle_graphics(1);
+    assert_eq!(cfg.cover_protocol(), Sixel);
+    cfg.save_to_path(&path).unwrap();
+    assert_eq!(
+        Config::load_from_path(&path).unwrap().graphics_protocol,
+        Sixel
+    );
+    cfg.cycle_graphics(1);
+    assert_eq!(cfg.cover_protocol(), Off);
+    cfg.cycle_graphics(-1);
+    assert_eq!(cfg.cover_protocol(), Sixel);
+}
+
+#[test]
+fn protocol_menu_follows_session_capabilities_and_starts_plain_tty_in_ascii() {
+    use GraphicsProtocol::*;
+    let mut cfg = Config::default();
+    cfg.terminal.tty = true;
+    assert_eq!(cfg.cover_protocol(), Off);
+    cfg.cycle_graphics(1);
+    assert_eq!(cfg.cover_protocol(), Halfblocks);
+    cfg.cycle_graphics(1);
+    assert_eq!(cfg.cover_protocol(), Off);
+    cfg.terminal.tty = false;
+    cfg.terminal.kitty = true;
+    cfg.terminal.iterm2 = true;
+    cfg.terminal.sixel = true;
+    for p in [Halfblocks, Kitty, Iterm2, Sixel, Off] {
+        cfg.cycle_graphics(1);
+        assert_eq!(cfg.cover_protocol(), p);
     }
 }
 

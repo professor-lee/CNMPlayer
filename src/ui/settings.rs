@@ -224,7 +224,7 @@ fn draw_general_settings(frame: &mut Frame, app: &mut App, inner: Rect) {
         format!(
             "{}: {}",
             l(app, "图像协议", "Image Protocol"),
-            app.config.graphics_protocol.display_name()
+            app.config.cover_protocol().display_name()
         ),
         format!(
             "{}: {}",

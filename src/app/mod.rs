@@ -240,7 +240,7 @@ pub(crate) struct App {
 
 impl App {
     pub(crate) fn draw_ascii(&self) -> bool {
-        self.config.graphics_protocol == GraphicsProtocol::Off
+        self.config.cover_protocol() == GraphicsProtocol::Off
     }
 
     /// 构造 App 并启动后台初始化：本地设置同步完成，网络初始化交给

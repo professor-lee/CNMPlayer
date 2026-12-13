@@ -466,7 +466,10 @@ where
                         }
                         state_changed = true;
                     }
-                    Event::Resize(_, _) => state_changed = true,
+                    Event::Resize(_, _) => {
+                        app.config.terminal.refresh_size();
+                        state_changed = true;
+                    }
                     _ => {}
                 }
             }
@@ -1309,7 +1312,7 @@ async fn apply_general_settings_delta(
             };
             app.config.language = app.language;
         }
-        1 => app.config.graphics_protocol = app.config.graphics_protocol.cycle(delta),
+        1 => app.config.cycle_graphics(delta),
         2 => app.config.show_hints = !app.config.show_hints,
         3 => app.config.small_window_display = !app.config.small_window_display,
         4 => app.config.home_more_recommend = !app.config.home_more_recommend,

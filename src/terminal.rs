@@ -1,5 +1,7 @@
 //! Undo each attempted terminal transition, even when initialization or another
 //! cleanup command fails. A failed flush can already have changed the terminal.
+pub(crate) mod graphics;
+
 use crossterm::cursor::Show;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
