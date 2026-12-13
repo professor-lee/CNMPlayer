@@ -151,7 +151,7 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 
 ## 安装
 
-### 用 curl 安装
+### 用 curl 或 irm 安装
 
 Linux 和 macOS，在空目录中运行：
 
@@ -159,14 +159,15 @@ Linux 和 macOS，在空目录中运行：
 curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh -o cnmplayer-install.sh && sh cnmplayer-install.sh
 ```
 
-Windows PowerShell（5.1 或更新版），在空目录中运行；不需要 Git Bash 或 WSL：
+Windows 上，用 Windows PowerShell 5.1 或 PowerShell 7 在空目录中运行，不需要 Git Bash 或 WSL：
 
 ```powershell
-curl.exe -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -o cnmplayer-install.ps1
-if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
+irm https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -UseBasicParsing -OutFile cnmplayer-install.ps1; if ($?) { .\cnmplayer-install.ps1 }
 ```
 
-可以先阅读下载的脚本再执行。安装只针对当前用户，不改 `PATH`，请按脚本输出的路径提示启动。可用 `CNMPLAYER_VERSION` 指定完整版本标签，用 `CNMPLAYER_INSTALL_DIR` 指定可执行文件目录；升级时重新运行即可。脚本会用同一标签的 `SHA256SUMS` 校验下载包。如果 PowerShell 策略不允许执行脚本，可改用下文的 ZIP。
+GitHub 以二进制附件提供脚本。`irm`（`Invoke-RestMethod`）会原样保存文件，下载成功后 PowerShell 才会执行本地脚本。若想先检查内容，只运行 `;` 前的部分即可。
+
+两个脚本都只为当前用户安装，不改 `PATH`，请按脚本输出的路径提示启动。可用 `CNMPLAYER_VERSION` 指定完整版本标签，用 `CNMPLAYER_INSTALL_DIR` 指定可执行文件目录；升级时重新运行即可。脚本会用同一标签的 `SHA256SUMS` 校验下载包。如果 PowerShell 策略不允许执行脚本，可改用下文的 ZIP。
 
 以上 Release 入口从首个包含 [Unix](packaging/install.sh) 和 [Windows](packaging/install.ps1) 安装器的正式标签起可用。旧版本（包括 `v0.7.5`）只有 Linux 包；Unix 安装器也能安装这些包。
 

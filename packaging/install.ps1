@@ -29,15 +29,13 @@
   upgrade or reinstall.
 
 .EXAMPLE
-  # Windows-first: download to a file, review it, then run it.
-  curl.exe -fsSL -o install.ps1 https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1
-  notepad .\install.ps1
-  powershell -NoProfile -File .\install.ps1
+  # From an empty directory, download the attachment and run it only on success.
+  irm https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -UseBasicParsing -OutFile cnmplayer-install.ps1; if ($?) { .\cnmplayer-install.ps1 }
 
 .EXAMPLE
   # Install into a custom directory.
   $env:CNMPLAYER_INSTALL_DIR = 'D:\Apps\CNMPlayer'
-  powershell -NoProfile -File .\install.ps1
+  .\cnmplayer-install.ps1
 #>
 
 $ErrorActionPreference = 'Stop'
@@ -102,7 +100,7 @@ function Get-InstallDirectory {
 }
 
 function Assert-ReleaseTag($Tag) {
-    if ($Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+    if ($Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') {
         throw "Invalid release tag '$Tag'. Expected exactly vMAJOR.MINOR.PATCH; set CNMPLAYER_VERSION to a published release tag. Nothing was installed."
     }
 }
@@ -113,34 +111,42 @@ function Resolve-ReleaseTag {
         Assert-ReleaseTag $tag
         return $tag
     }
-    $temp = Join-Path ([System.IO.Path]::GetTempPath()) ('cnmplayer-tag-' + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $temp | Out-Null
-    try {
-        $latest = Join-Path $temp 'latest.json'
-        Invoke-CurlDownload "https://api.github.com/repos/$($script:Repo)/releases/latest" $latest
-        $tag = [string]((Get-Content -LiteralPath $latest -Raw | ConvertFrom-Json).tag_name)
-        Assert-ReleaseTag $tag
-        return $tag
-    }
-    finally {
-        Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    $latest = Invoke-RestMethod -Uri "https://api.github.com/repos/$($script:Repo)/releases/latest" -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 15 -ErrorAction Stop
+    $tag = [string]$latest.tag_name
+    Assert-ReleaseTag $tag
+    return $tag
 }
 
-function Invoke-CurlDownload($Uri, $OutFile) {
-    $command = Get-Command -Name 'curl.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $curl = $null
-    if ($command) { $curl = $command.Path }
-    if (-not $curl -and -not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
-        $candidate = Join-Path (Join-Path $env:SystemRoot 'System32') 'curl.exe'
-        if (Test-Path -LiteralPath $candidate) { $curl = $candidate }
+function Get-ReleaseResponse([uri]$Uri) {
+    # Windows PowerShell 5.1 cannot forbid HTTPS downgrades on automatic redirects.
+    $request = [System.Net.WebRequest]::CreateHttp($Uri)
+    $request.AllowAutoRedirect = $false
+    $request.UserAgent = 'CNMPlayer-Installer'
+    $request.Timeout = 15000
+    $request.ReadWriteTimeout = 600000
+    $request.GetResponse()
+}
+
+function Save-ReleaseAsset([uri]$Uri, $OutFile) {
+    for ($hop = 0; $hop -le 5; $hop++) {
+        if ($Uri.Scheme -ne 'https') { throw 'Refusing a non-HTTPS release download.' }
+        $response = Get-ReleaseResponse $Uri
+        try {
+            $status = [int]$response.StatusCode
+            if ($status -in 301, 302, 303, 307, 308) {
+                $location = $response.Headers['Location']
+                if (-not $location) { throw 'Release redirect has no Location header.' }
+                $Uri = [uri]::new($Uri, $location)
+                continue
+            }
+            if ($status -ne 200) { throw "Release download failed (HTTP $status)." }
+            $file = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+            try { $response.GetResponseStream().CopyTo($file) } finally { $file.Dispose() }
+            return
+        }
+        finally { $response.Dispose() }
     }
-    if (-not $curl) {
-        throw 'curl.exe was not found. Windows 10 1803 and later, and Windows 11, include it in C:\Windows\System32. Nothing was installed.'
-    }
-    # -q must come first so no user or system curlrc is read.
-    & $curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 600 --retry 2 --output $OutFile $Uri
-    if ($LASTEXITCODE -ne 0) { throw "Download failed (curl exit $LASTEXITCODE): $Uri" }
+    throw 'Too many release download redirects.'
 }
 
 function Get-ExpectedArchiveHash($SumsPath, $ArchiveName) {
@@ -291,11 +297,11 @@ function Invoke-CNMPlayerInstaller {
         $baseUri = 'https://github.com/' + $script:Repo + '/releases/download/' + $tag
 
         $sumsPath = Join-Path $stage 'SHA256SUMS'
-        Invoke-CurlDownload ($baseUri + '/SHA256SUMS') $sumsPath
+        Save-ReleaseAsset ($baseUri + '/SHA256SUMS') $sumsPath
         $expectedHash = Get-ExpectedArchiveHash $sumsPath $archiveName
 
         $archivePath = Join-Path $stage $archiveName
-        Invoke-CurlDownload ($baseUri + '/' + $archiveName) $archivePath
+        Save-ReleaseAsset ($baseUri + '/' + $archiveName) $archivePath
         $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actualHash -cne $expectedHash) {
             throw "Checksum mismatch for $archiveName (expected $expectedHash, got $actualHash). Nothing was installed."

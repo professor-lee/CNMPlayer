@@ -37,26 +37,33 @@ function Get-PlatformSnapshot {
     $script:Platform
 }
 
-function Invoke-CurlDownload($Uri, $OutFile) {
-    [void]$script:Uris.Add($Uri)
+function Invoke-RestMethod {
+    [CmdletBinding()]
+    param([uri]$Uri, [switch]$UseBasicParsing, [int]$MaximumRedirection, [int]$TimeoutSec)
+    [void]$script:Uris.Add($Uri.AbsoluteUri)
+    if ($Uri.AbsoluteUri -cne 'https://api.github.com/repos/professor-lee/CNMPlayer/releases/latest') { throw "stub: unexpected URL $Uri" }
+    if ($script:NativeMode) { return [pscustomobject]@{ tag_name = $script:Native.Tag } }
+    return [pscustomobject]@{ tag_name = $script:Latest }
+}
+
+function Get-ReleaseResponse([uri]$Uri) {
+    $url = $Uri.AbsoluteUri
+    [void]$script:Uris.Add($url)
     if ($script:NativeMode) {
         $base = 'https://github.com/professor-lee/CNMPlayer/releases/download/' + $script:Native.Tag + '/'
-        if ($Uri -ceq 'https://api.github.com/repos/professor-lee/CNMPlayer/releases/latest') { Copy-Item -LiteralPath $script:Native.Latest -Destination $OutFile -Force; return }
-        if ($Uri -ceq ($base + 'SHA256SUMS')) { Copy-Item -LiteralPath $script:Native.Sums -Destination $OutFile -Force; return }
-        if ($Uri -ceq ($base + $script:Native.Name)) { Copy-Item -LiteralPath $script:Native.Archive -Destination $OutFile -Force; return }
-        throw "stub: unexpected URL $Uri"
+        if ($url -ceq ($base + 'SHA256SUMS')) { $file = $script:Native.Sums }
+        elseif ($url -ceq ($base + $script:Native.Name)) { $file = $script:Native.Archive }
+        else { throw "stub: unexpected URL $url" }
     }
-    if ($Uri -match '^https://api\.github\.com/repos/professor-lee/CNMPlayer/releases/latest$') {
-        Copy-Item -LiteralPath $script:Latest -Destination $OutFile -Force
-        return
-    }
-    if ($Uri -match '^https://github\.com/professor-lee/CNMPlayer/releases/download/(?<tag>[^/]+)/(?<name>[^/]+)$') {
+    elseif ($url -cmatch '^https://github\.com/professor-lee/CNMPlayer/releases/download/(?<tag>[^/]+)/(?<name>[^/]+)$') {
         $file = Join-Path (Join-Path $script:Fixtures $matches['tag']) $matches['name']
-        if (-not (Test-Path -LiteralPath $file)) { throw "stub: HTTP 404 $Uri" }
-        Copy-Item -LiteralPath $file -Destination $OutFile -Force
-        return
+        if (-not (Test-Path -LiteralPath $file)) { throw "stub: HTTP 404 $url" }
     }
-    throw "stub: unexpected URL $Uri"
+    else { throw "stub: unexpected URL $url" }
+    $response = [pscustomobject]@{ StatusCode = 200; Stream = [System.IO.File]::OpenRead($file) }
+    $response | Add-Member ScriptMethod GetResponseStream { $this.Stream }
+    $response | Add-Member ScriptMethod Dispose { $this.Stream.Dispose() }
+    return $response
 }
 
 function Assert-Equal($Expected, $Actual, $Name) {
@@ -103,11 +110,7 @@ function Init($Root, [string]$Arch = 'AMD64') {
     New-Item -ItemType Directory -Force -Path $script:Fixtures | Out-Null
     $script:Uris = New-Object System.Collections.ArrayList
     $script:Platform = [pscustomobject]@{ IsWindows = $true; Proc = $Arch; Wow = $null; Os = $Arch }
-    Set-Latest 'v9.9.9'
-}
-function Set-Latest($Tag) {
-    $script:Latest = Join-Path $script:Fixtures 'latest.json'
-    [System.IO.File]::WriteAllText($script:Latest, ('{"tag_name":"' + $Tag + '"}'), (New-Object System.Text.UTF8Encoding($false)))
+    $script:Latest = 'v9.9.9'
 }
 function Add-Release {
     param([string]$Tag, [string]$Arch, [hashtable]$Payload, [string]$Hash, [switch]$NoSums, [switch]$Duplicate, [switch]$CaseVariant, [switch]$NoArchive)
@@ -170,6 +173,29 @@ Test-Case 'latest tag installs amd64 with notices and no permanent PATH change' 
     Assert-Contains $uris 'releases/latest' 'latest lookup'
     Assert-Contains $uris 'releases/download/v9.9.9/SHA256SUMS' 'checksums URL'
     Assert-Contains $uris 'releases/download/v9.9.9/CNMPlayer_v9.9.9_windows_amd64.zip' 'archive URL'
+}
+
+Test-Case 'invalid latest metadata cannot select release assets' {
+    param($root)
+    Init $root
+    $script:Latest = "v1.2.3`n"
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'Invalid release tag' 'malformed latest'
+    Assert-Equal 1 $script:Uris.Count 'no assets downloaded'
+}
+
+Test-Case 'release redirects cannot downgrade to HTTP' {
+    param($root)
+    Init $root
+    function Get-ReleaseResponse([uri]$Uri) {
+        [void]$script:Uris.Add($Uri.AbsoluteUri)
+        $response = [pscustomobject]@{ StatusCode = 302; Headers = @{ Location = 'http://example.invalid/archive.zip' } }
+        $response | Add-Member ScriptMethod Dispose {}
+        return $response
+    }
+    $dest = Join-Path $root 'archive.zip'
+    Assert-Throws { Save-ReleaseAsset 'https://example.invalid/archive.zip' $dest } 'non-HTTPS' 'insecure redirect'
+    Assert-Equal 1 $script:Uris.Count 'insecure location never contacted'
+    Assert-True (-not (Test-Path -LiteralPath $dest)) 'no archive written'
 }
 
 Test-Case 'pinned tag skips latest and installs aarch64' {
@@ -457,8 +483,6 @@ function Test-NativeArchive {
     try {
         $network = Join-Path $root 'network'
         New-Item -ItemType Directory -Path $network | Out-Null
-        $latest = Join-Path $network 'latest.json'
-        [System.IO.File]::WriteAllText($latest, ('{"tag_name":"' + $tag + '"}'), (New-Object System.Text.UTF8Encoding($false)))
         $sums = Join-Path $network 'SHA256SUMS'
         [System.IO.File]::WriteAllText($sums, ((Get-Hash $archive) + '  ' + $name + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
@@ -467,7 +491,6 @@ function Test-NativeArchive {
             Tag = $tag
             Name = $name
             Archive = [System.IO.Path]::GetFullPath($archive)
-            Latest = $latest
             Sums = $sums
         }
         $script:Uris = New-Object System.Collections.ArrayList

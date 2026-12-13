@@ -151,7 +151,7 @@ Entering the mode closes the sidebar and any open overlay. Settings, the search 
 
 ## Installation
 
-### Install with curl
+### Install with curl or irm
 
 Linux and macOS, from an empty directory:
 
@@ -159,14 +159,15 @@ Linux and macOS, from an empty directory:
 curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh -o cnmplayer-install.sh && sh cnmplayer-install.sh
 ```
 
-Windows PowerShell (5.1 or later), from an empty directory; no Git Bash or WSL needed:
+On Windows, run this in an empty directory in Windows PowerShell 5.1 or PowerShell 7. No Git Bash or WSL is needed:
 
 ```powershell
-curl.exe -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -o cnmplayer-install.ps1
-if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
+irm https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -UseBasicParsing -OutFile cnmplayer-install.ps1; if ($?) { .\cnmplayer-install.ps1 }
 ```
 
-You can inspect the downloaded script before running it. It installs for the current user without changing `PATH`; follow the path hint it prints. Set `CNMPLAYER_VERSION` to an exact release tag or `CNMPLAYER_INSTALL_DIR` to choose a binary directory. To upgrade, run the installer again. It checks the archive against `SHA256SUMS` from the same tag. If PowerShell policy disallows scripts, use the ZIP below instead.
+GitHub serves the script as a binary attachment. `irm` (`Invoke-RestMethod`) saves it unchanged, and PowerShell runs the local file only if the download succeeds. To review it first, run just the part before `;`.
+
+Both installers run for the current user without changing `PATH`; follow the path hint they print. Set `CNMPLAYER_VERSION` to an exact release tag or `CNMPLAYER_INSTALL_DIR` to choose a binary directory. To upgrade, run the installer again. It checks the archive against `SHA256SUMS` from the same tag. If PowerShell policy disallows scripts, use the ZIP below instead.
 
 These release URLs become available with the first tag containing the [Unix](packaging/install.sh) and [Windows](packaging/install.ps1) installers. Older releases (including `v0.7.5`) only provide Linux archives; the Unix installer can install those as well.
 
