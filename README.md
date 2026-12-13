@@ -282,12 +282,12 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `ui_fps` | `60` | Positive integer cap for continuous UI animation on the host and the fullscreen page. Dirty input/content updates are submitted immediately; idle surfaces wake on a one-second heartbeat. Actual FPS depends on terminal speed and processing cost |
 | `cache.path` | unset | Cache directory override (defaults to the OS cache directory) |
 | `cache.clean_strategy` | `both` | `size`, `age`, `both` |
-| `cache.max_size_mb` | `500` | Size ceiling for the LRU pass |
+| `cache.max_size_mb` | `500` | Size limit; remove the oldest modified files first |
 | `cache.max_age_days` | `7` | Age limit for the TTL pass |
 | `cache.clean_on_startup` | `true` | Run the cleanup while starting |
 | `keybind_*` | see below | 26 rebindable shortcuts |
 
-Cleanup runs as an age pass followed by a size LRU pass, and only looks at files directly inside the directory.
+With `both`, cleanup applies the age limit first, then the size limit. Both use file modification time, not the last playback time, and consider only files directly in the cache directory.
 
 ## Keyboard Shortcuts
 

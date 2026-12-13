@@ -282,12 +282,12 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 | `ui_fps` | `60` | 正整数，控制主程序与全屏页连续动画的 UI 提交上限；输入/内容脏帧立即提交，空闲时按 1 秒心跳刷新。实际 FPS 取决于终端速度与处理开销 |
 | `cache.path` | 未设置 | 缓存目录覆盖（默认用系统缓存目录） |
 | `cache.clean_strategy` | `both` | `size`、`age`、`both` |
-| `cache.max_size_mb` | `500` | LRU 阶段的容量上限 |
+| `cache.max_size_mb` | `500` | 容量上限；超出时优先删除修改时间最早的文件 |
 | `cache.max_age_days` | `7` | 按时间清理阶段的有效期 |
 | `cache.clean_on_startup` | `true` | 启动时执行清理 |
 | `keybind_*` | 见下文 | 26 个可重绑快捷键 |
 
-清理按「先按时间、再按容量 LRU」两遍执行，且只统计目录下直属的文件。
+`both` 策略先按有效期、再按容量清理。两者都以文件修改时间为准，不按最近播放时间排序，只统计缓存目录下的直属文件。
 
 ## 快捷键
 
