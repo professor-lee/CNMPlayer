@@ -153,23 +153,21 @@ Entering the mode closes the sidebar and any open overlay. Settings, the search 
 
 ### Install with curl or irm
 
-Linux and macOS, from an empty directory:
+Linux and macOS:
 
 ```sh
-curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh -o cnmplayer-install.sh && sh cnmplayer-install.sh
+curl -fsSL https://cnmplayer.professorlee.work/install.sh | sh
 ```
 
-On Windows, run this in an empty directory in Windows PowerShell 5.1 or PowerShell 7. No Git Bash or WSL is needed:
+Windows PowerShell 5.1 or PowerShell 7:
 
 ```powershell
-irm https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -UseBasicParsing -OutFile cnmplayer-install.ps1; if ($?) { .\cnmplayer-install.ps1 }
+irm https://cnmplayer.professorlee.work/install.ps1 | iex
 ```
 
-GitHub serves the script as a binary attachment. `irm` (`Invoke-RestMethod`) saves it unchanged, and PowerShell runs the local file only if the download succeeds. To review it first, run just the part before `;`.
+These commands run the hosted scripts directly. You can inspect the [Unix](https://cnmplayer.professorlee.work/install.sh) and [PowerShell](https://cnmplayer.professorlee.work/install.ps1) scripts first. Both install for the current user and verify the downloaded archive against `SHA256SUMS` from the same GitHub Release. To upgrade, run the command again. Set `CNMPLAYER_VERSION` to pin a release tag or `CNMPLAYER_INSTALL_DIR` to choose an installation directory.
 
-Both installers run for the current user without changing `PATH`; follow the path hint they print. Set `CNMPLAYER_VERSION` to an exact release tag or `CNMPLAYER_INSTALL_DIR` to choose a binary directory. To upgrade, run the installer again. It checks the archive against `SHA256SUMS` from the same tag. If PowerShell policy disallows scripts, use the ZIP below instead.
-
-These release URLs become available with the first tag containing the [Unix](packaging/install.sh) and [Windows](packaging/install.ps1) installers. Older releases (including `v0.7.5`) only provide Linux archives; the Unix installer can install those as well.
+On Windows the installer adds its directory to your user `PATH` and the current PowerShell session, without changing the system `PATH`. Run `cnmplayer` immediately. If your environment restricts scripts, use the ZIP below. Linux and macOS leave `PATH` unchanged and print a hint if needed.
 
 ### Arch Linux (AUR)
 

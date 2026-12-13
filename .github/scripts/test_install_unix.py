@@ -260,6 +260,15 @@ esac
         self.assertIn(str(self.tools / 'cnmplayer'), self.install().stdout)
         self.assertEqual((self.bin / 'LICENSE').read_text(), 'unrelated')
 
+    def test_hosted_pipeline_installs_the_matching_release(self):
+        self.fake_host()
+        for kernel, platform, arch, cpu in [('Linux', 'linux', 'amd64', 'x86_64'),
+                                             ('Darwin', 'macos', 'aarch64', 'arm64')]:
+            with self.subTest(platform=platform):
+                archive = self.fixture(platform=platform, arch=arch)
+                self.install(source=INSTALLER.read_text(), kernel=kernel, cpu=cpu)
+                self.installed(archive)
+
     def test_incomplete_pipeline_does_not_install(self):
         source = INSTALLER.read_text().rsplit('\nmain "$@"', 1)[0]
         self.install(source=source)

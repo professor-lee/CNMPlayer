@@ -20,7 +20,17 @@ if (-not ('System.IO.Compression.ZipFile' -as [type])) {
     catch { Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop }
 }
 $installScriptPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../packaging/install.ps1'))
-. $installScriptPath
+$tokens = $parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($installScriptPath, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors) { throw $parseErrors[0] }
+# Dot-source the isolated installer body so fixtures can replace its transport
+# without leaking functions from an actual Invoke-Expression invocation.
+$body = $ast.EndBlock.Statements[0].PipelineElements[0].CommandElements[0].ScriptBlock.GetScriptBlock()
+. $body
+
+function Update-UserPath($Directory) {
+    $script:UserPath = Add-PathDirectory $script:UserPath $Directory
+}
 
 $script:RealPlatformSnapshot = ${function:Get-PlatformSnapshot}
 $script:Platform = $null
@@ -86,6 +96,8 @@ function Test-Case($Name, [scriptblock]$Body) {
     $script:Tests++
     $root = Join-Path ([System.IO.Path]::GetTempPath()) ('cnmplayer-powershell-test-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $root | Out-Null
+    $savedPath = $env:PATH
+    $script:UserPath = ''
     try {
         & $Body $root
         Write-Host "PASS  $Name"
@@ -96,6 +108,7 @@ function Test-Case($Name, [scriptblock]$Body) {
         Write-Host ("      " + $_.Exception.Message)
     }
     finally {
+        $env:PATH = $savedPath
         $script:NativeMode = $false
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -150,7 +163,7 @@ function Write-Marker($Dir) {
     [System.IO.File]::WriteAllText((Join-Path $Dir '.cnmplayer-install.json'), ($marker | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
 }
 
-Test-Case 'latest tag installs amd64 with notices and no permanent PATH change' {
+Test-Case 'latest tag installs amd64 with notices and appends the directory to both PATHs' {
     param($root)
     Init $root
     Add-Release 'v9.9.9' 'amd64' | Out-Null
@@ -161,8 +174,8 @@ Test-Case 'latest tag installs amd64 with notices and no permanent PATH change' 
     Assert-Equal 'v9.9.9' $result.Version 'version'
     Assert-Equal 'amd64' $result.Architecture 'architecture'
     Assert-Equal ([System.IO.Path]::GetFullPath($dir)) $result.InstallDir 'install dir'
-    Assert-True (-not $result.PathContainsInstallDir) 'PATH flag'
-    Assert-Equal $path $env:PATH 'PATH unchanged'
+    Assert-Equal ($path.TrimEnd([IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $dir) $env:PATH 'current PATH'
+    Assert-Equal $dir $script:UserPath 'user PATH contains no machine entries'
     Assert-Equal 4 @(Get-ChildItem -LiteralPath $dir -Force).Count 'three files plus marker'
     Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $dir 'cnmplayer.exe'))) 'binary v9.9.9 amd64' 'binary payload'
     Assert-Equal 'license text' ([System.IO.File]::ReadAllText((Join-Path $dir 'LICENSE'))) 'license payload'
@@ -175,12 +188,62 @@ Test-Case 'latest tag installs amd64 with notices and no permanent PATH change' 
     Assert-Contains $uris 'releases/download/v9.9.9/CNMPlayer_v9.9.9_windows_amd64.zip' 'archive URL'
 }
 
+Test-Case 'quoted, expanded, case-insensitive path entries are preserved without duplication' {
+    param($root)
+    Init $root
+    $dir = Join-Path $env:LOCALAPPDATA 'CNMPlayer Space'
+    $entry = '"%LOCALAPPDATA%/cnmplayer space/"'
+    $script:UserPath = $entry
+    $env:PATH = $dir.ToUpperInvariant() + [IO.Path]::DirectorySeparatorChar
+    $current = $env:PATH
+    Register-InstallDirectory $dir
+    Assert-Equal $entry $script:UserPath 'raw expandable user PATH'
+    Assert-Equal $current $env:PATH 'current PATH'
+    $script:UserPath = 'prior' + [IO.Path]::PathSeparator
+    Register-InstallDirectory $dir
+    Assert-Equal ('prior' + [IO.Path]::PathSeparator + $dir) $script:UserPath 'trailing separator reused'
+}
+
+Test-Case 'hosted installer errors do not exit or change the caller or PATH' {
+    param($root)
+    Init $root
+    $env:CNMPLAYER_VERSION = 'invalid-tag'
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root 'never-installed'
+    $saved = $env:PATH
+    $ErrorActionPreference = 'Continue'
+    $cnmRepo = 'caller'
+    $before = ${function:Get-PlatformSnapshot}
+    $failed = $false
+    try { [IO.File]::ReadAllText($installScriptPath) | Invoke-Expression }
+    catch {
+        Assert-True ($_.Exception.Message -match 'Invalid release tag|Unsupported OS|Unsupported architecture') 'installer ran'
+        $failed = $true
+    }
+    Assert-True $failed 'invalid install must fail'
+    Assert-Equal 'Continue' $ErrorActionPreference 'caller preference'
+    Assert-Equal 'caller' $cnmRepo 'caller variable'
+    Assert-True ($before -eq ${function:Get-PlatformSnapshot}) 'caller function'
+    Assert-Equal $saved $env:PATH 'current PATH not touched on failure'
+    Assert-True (-not (Test-Path -LiteralPath $env:CNMPLAYER_INSTALL_DIR)) 'no installation created'
+}
+
 Test-Case 'invalid latest metadata cannot select release assets' {
     param($root)
     Init $root
     $script:Latest = "v1.2.3`n"
     Assert-Throws { Invoke-CNMPlayerInstaller } 'Invalid release tag' 'malformed latest'
     Assert-Equal 1 $script:Uris.Count 'no assets downloaded'
+}
+
+Test-Case 'a path separator in the target cannot insert extra PATH entries' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root ('one' + [IO.Path]::PathSeparator + 'two')
+    $result = Invoke-CNMPlayerInstaller
+    Assert-True (Test-Path -LiteralPath $result.BinaryPath) 'valid directory still installs'
+    Assert-Equal $savedPath $env:PATH 'no split process entry'
+    Assert-Equal '' $script:UserPath 'no split user entry'
 }
 
 Test-Case 'release redirects cannot downgrade to HTTP' {
@@ -290,6 +353,8 @@ Test-Case 'reinstall upgrades in place through the same command' {
     $second = Invoke-CNMPlayerInstaller
     Assert-True $second.Reinstalled 'second install is a reinstall'
     Assert-Equal 'v1.3.0' $second.Version 'upgraded version'
+    Assert-Equal $dir $script:UserPath 'user PATH not duplicated on upgrade'
+    Assert-Equal 1 @($env:PATH.Split([IO.Path]::PathSeparator) | Where-Object { $_ -ieq $dir }).Count 'process PATH not duplicated'
     Assert-Equal 'v1.3.0' (Get-Marker $dir).version 'marker upgraded'
     Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $dir 'cnmplayer.exe'))) 'binary v1.3.0 amd64' 'upgraded binary'
 }
@@ -303,9 +368,13 @@ Test-Case 'checksum mismatch preserves the previous install' {
     $env:CNMPLAYER_VERSION = 'v1.2.3'
     Invoke-CNMPlayerInstaller | Out-Null
     $before = Get-Hash (Join-Path $dir 'cnmplayer.exe')
+    $env:PATH = $savedPath
+    $script:UserPath = 'prior'
     Add-Release 'v1.3.0' 'amd64' -Hash ('0' * 64) | Out-Null
     $env:CNMPLAYER_VERSION = 'v1.3.0'
     Assert-Throws { Invoke-CNMPlayerInstaller } 'Checksum mismatch' 'checksum failure'
+    Assert-Equal 'prior' $script:UserPath 'failed install leaves user PATH alone'
+    Assert-Equal $savedPath $env:PATH 'failed install leaves process PATH alone'
     Assert-Equal $before (Get-Hash (Join-Path $dir 'cnmplayer.exe')) 'binary preserved'
     Assert-Equal 'v1.2.3' (Get-Marker $dir).version 'marker preserved'
 }
