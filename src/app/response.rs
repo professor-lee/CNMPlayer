@@ -42,7 +42,7 @@ pub(super) fn response_message(response: &ApiResponse) -> String {
     {
         return message.to_string();
     }
-    "未知错误".to_string()
+    crate::status::localized("未知错误", "Unknown error").to_string()
 }
 
 pub(super) fn parse_usize_value(value: Option<&Value>) -> Option<usize> {
