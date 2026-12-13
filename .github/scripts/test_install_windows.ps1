@@ -189,6 +189,16 @@ Test-Case 'latest tag installs amd64 with notices and appends the directory to b
     Assert-Contains $uris 'releases/download/v9.9.9/CNMPlayer_v9.9.9_windows_amd64.zip' 'archive URL'
 }
 
+function Assert-DirectLaunch($Result) {
+    $statements = [scriptblock]::Create($Result.StartCommand).Ast.EndBlock.Statements
+    Assert-Equal 1 $statements.Count 'single launch statement'
+    Assert-Equal 1 $statements[0].PipelineElements.Count 'single launch command'
+    $command = $statements[0].PipelineElements[0]
+    Assert-Equal 'Ampersand' $command.InvocationOperator 'call operator'
+    Assert-Equal 1 $command.CommandElements.Count 'no extra launch arguments'
+    Assert-Equal $Result.BinaryPath $command.CommandElements[0].Value 'literal executable path'
+}
+
 Test-Case 'a session PATH failure after upgrade still registers the user PATH' {
     param($root)
     Init $root
@@ -211,9 +221,7 @@ Test-Case 'a session PATH failure after upgrade still registers the user PATH' {
     Assert-Equal $dir $script:UserPath 'independent user registration'
     Assert-Equal 'v9.9.9' (Get-Marker $dir).version 'upgrade committed'
     Assert-Contains ([IO.File]::ReadAllText($result.BinaryPath)) 'binary v9.9.9 amd64' 'new binary'
-    $command = [scriptblock]::Create($result.StartCommand).Ast.EndBlock.Statements[0].PipelineElements[0]
-    Assert-Equal 'Ampersand' $command.InvocationOperator 'call operator'
-    Assert-Equal $result.BinaryPath $command.CommandElements[0].Value 'direct launch path with apostrophe'
+    Assert-DirectLaunch $result
 }
 
 Test-Case 'a user PATH failure keeps the new session entry and gives a direct command' {
@@ -227,7 +235,25 @@ Test-Case 'a user PATH failure keeps the new session entry and gives a direct co
     Assert-Contains (Get-Content -Raw -LiteralPath $warnings) 'user PATH denied' 'user warning'
     Assert-Contains $env:PATH $result.InstallDir 'session registration retained'
     Assert-True (Test-Path -LiteralPath $result.BinaryPath) 'executable installed'
-    Assert-Equal "& '$($result.BinaryPath)'" $result.StartCommand 'direct launch'
+    Assert-DirectLaunch $result
+}
+
+Test-Case 'both PATH updates can fail without losing the command for a smart-quoted path' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root ('O' + [char]0x2019 + 'Brien Player')
+    function Add-PathDirectory { throw 'session-denied' }
+    function Update-UserPath { throw 'user-denied' }
+    $WarningPreference = 'Stop'
+    $warnings = Join-Path $root 'warnings.txt'
+    $result = Invoke-CNMPlayerInstaller 3> $warnings
+    $messages = Get-Content -Raw -LiteralPath $warnings
+    Assert-Contains $messages 'session-denied' 'session warning'
+    Assert-Contains $messages 'user-denied' 'user warning'
+    Assert-Equal $savedPath $env:PATH 'unchanged session PATH'
+    Assert-True (Test-Path -LiteralPath $result.BinaryPath) 'executable installed'
+    Assert-DirectLaunch $result
 }
 
 Test-Case 'quoted, expanded, case-insensitive path entries are preserved without duplication' {
@@ -286,6 +312,7 @@ Test-Case 'a path separator in the target cannot insert extra PATH entries' {
     Assert-True (Test-Path -LiteralPath $result.BinaryPath) 'valid directory still installs'
     Assert-Equal $savedPath $env:PATH 'no split process entry'
     Assert-Equal '' $script:UserPath 'no split user entry'
+    Assert-DirectLaunch $result
 }
 
 Test-Case 'release redirects cannot downgrade to HTTP' {

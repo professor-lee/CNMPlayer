@@ -376,7 +376,8 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
             $binaryPath = Join-Path $installDir 'cnmplayer.exe'
             $startCommand = 'cnmplayer'
             if (-not (Register-InstallDirectory $installDir)) {
-                $startCommand = "& '{0}'" -f $binaryPath.Replace("'", "''")
+                $escaped = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($binaryPath)
+                $startCommand = "& '$escaped'"
             }
             [pscustomobject]@{
                 StartCommand = $startCommand
