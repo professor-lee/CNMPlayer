@@ -19,6 +19,8 @@ use super::super::download::download_file_stem;
 use super::super::download::parse_download_path;
 use super::super::download::resolve_download_root;
 use super::super::download::state_glyph;
+use super::DownloadEvent;
+use super::DownloadOutcome;
 use super::DownloadWorker;
 use super::JobShared;
 use super::TaskError;
@@ -567,6 +569,88 @@ fn enqueue_song(manager: &mut DownloadManager, dir: &Path, id: &str) -> Arc<JobS
     Arc::clone(&manager.jobs[id].shared)
 }
 
+fn cancelled_titles(events: impl Iterator<Item = DownloadEvent>) -> Vec<String> {
+    let mut titles: Vec<_> = events
+        .map(|event| match event {
+            DownloadEvent::Cancelled { title } => title,
+            other => panic!("unexpected shutdown result: {other:?}"),
+        })
+        .collect();
+    titles.sort();
+    titles
+}
+
+#[compio::test]
+async fn shutdown_delivers_unpolled_tag_and_late_publication_failures_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = ApiState::new(None, cyper::Client::builder().build().unwrap()).unwrap();
+    let mut manager = DownloadManager::new(api.clone());
+    let (ready, waiting) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let mut controls = Some((ready, gate));
+    let run = async move |_: &mut ApiState, request: DownloadRequest, _: &Arc<JobShared>| {
+        match request.song_id.as_str() {
+            "tags" => Ok(DownloadOutcome {
+                path: request.target.file_path("mp3"),
+                level: "exhigh".into(),
+                file_type: "mp3".into(),
+                tag_error: Some("bad tag".into()),
+            }),
+            "transfer" => Err(TaskError::Retryable("stalled".into())),
+            _ => {
+                // 写入者越过最后一次取消检查，排空开始后才返回发布失败。
+                let (ready, gate) = controls.take().unwrap();
+                ready.send(()).unwrap();
+                gate.await.unwrap();
+                Err(TaskError::Failed("destination exists".into()))
+            }
+        }
+    };
+    manager.worker = Some(DownloadWorker::start(api, run));
+    for id in ["tags", "transfer", "publish"] {
+        enqueue_song(&mut manager, dir.path(), id);
+    }
+    compio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(manager.shutdown().now_or_never().is_none());
+    release.send(()).unwrap();
+    let events: Vec<_> = compio::time::timeout(Duration::from_secs(5), manager.shutdown())
+        .await
+        .unwrap()
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().any(|event| matches!(event,
+        DownloadEvent::Finished { title, tag_error: Some(error), .. }
+            if title == "tags" && error == "bad tag"
+    )));
+    for (id, message) in [("transfer", "stalled"), ("publish", "destination exists")] {
+        assert!(events.iter().any(|event| matches!(event,
+            DownloadEvent::Failed { title, error } if title == id && error == message
+        )));
+    }
+    assert!(manager.shutdown().await.next().is_none());
+}
+
+#[compio::test]
+async fn shutdown_does_not_repeat_failure_already_taken_by_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = ApiState::new(None, cyper::Client::builder().build().unwrap()).unwrap();
+    let mut manager = DownloadManager::new(api.clone());
+    manager.worker = Some(DownloadWorker::start(api, async |_, _, _| {
+        Err(TaskError::Failed("denied".into()))
+    }));
+    enqueue_song(&mut manager, dir.path(), "reported");
+    compio::time::timeout(Duration::from_secs(5), manager.worker.take().unwrap().done)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(manager.poll().iter().any(|event| matches!(event,
+        DownloadEvent::Failed { title, error } if title == "reported" && error == "denied"
+    )));
+    assert!(manager.shutdown().await.next().is_none());
+}
 #[compio::test]
 async fn shutdown_wakes_pending_body_and_does_not_start_queued_download() {
     let dir = tempfile::tempdir().unwrap();
@@ -592,20 +676,15 @@ async fn shutdown_wakes_pending_body_and_does_not_start_queued_download() {
             panic!("pending body completed");
         },
     ));
-    let active = enqueue_song(&mut manager, dir.path(), "one");
+    enqueue_song(&mut manager, dir.path(), "one");
     let queued = enqueue_song(&mut manager, dir.path(), "two");
     waiting.await.unwrap();
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    compio::time::timeout(Duration::from_secs(5), manager.shutdown())
+    let events = compio::time::timeout(Duration::from_secs(5), manager.shutdown())
         .await
         .unwrap();
     assert!(!queued.started.load(std::sync::atomic::Ordering::SeqCst));
-    for job in [active, queued] {
-        assert!(matches!(
-            *job.outcome.lock(),
-            Some(Err(TaskError::Cancelled))
-        ));
-    }
+    assert_eq!(cancelled_titles(events), ["one", "two"]);
     assert!(!manager.is_busy("one") && !manager.is_busy("two"));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
@@ -640,7 +719,7 @@ async fn shutdown_still_waits_for_cancelled_writer_after_interrupted_wait() {
             panic!("cancelled writer published a file");
         },
     ));
-    let active = enqueue_song(&mut manager, dir.path(), "song");
+    enqueue_song(&mut manager, dir.path(), "song");
     let part = waiting.await.unwrap();
     assert!(manager.cancel("song"));
     assert!(!manager.is_active());
@@ -648,13 +727,10 @@ async fn shutdown_still_waits_for_cancelled_writer_after_interrupted_wait() {
     assert!(manager.shutdown().now_or_never().is_none());
     assert!(part.exists());
     release.send(()).unwrap();
-    compio::time::timeout(Duration::from_secs(5), manager.shutdown())
+    let events = compio::time::timeout(Duration::from_secs(5), manager.shutdown())
         .await
         .unwrap();
-    assert!(matches!(
-        *active.outcome.lock(),
-        Some(Err(TaskError::Cancelled))
-    ));
+    assert_eq!(cancelled_titles(events), ["song"]);
     assert!(!part.exists());
     assert!(!dir.path().join("song.mp3").exists());
 }
@@ -673,11 +749,10 @@ async fn shutdown_drains_the_new_worker_after_an_idle_exit() {
         Some(Err(TaskError::Cancelled))
     ));
     let next = enqueue_song(&mut manager, dir.path(), "next");
-    manager.shutdown().await;
-    assert!(matches!(
-        *next.outcome.lock(),
-        Some(Err(TaskError::Cancelled))
-    ));
+    assert_eq!(
+        cancelled_titles(manager.shutdown().await),
+        ["first", "next"]
+    );
     assert!(!next.started.load(std::sync::atomic::Ordering::SeqCst));
 }
 

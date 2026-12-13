@@ -259,7 +259,7 @@ pub(super) struct DownloadRequest {
     pub(super) target: DownloadTarget,
 }
 
-/// 任务结束的通知（由 `DownloadManager::poll` 交给 UI 写日志）。
+/// 下载任务的状态通知，由正常轮询和退出排空共用。
 #[derive(Debug, Clone)]
 pub(super) enum DownloadEvent {
     /// 排队中的任务真正开始写盘（先来后到，队列里可能有多个）。
@@ -349,6 +349,26 @@ struct JobHandle {
     cancelling: bool,
     start_reported: bool,
     shared: Arc<JobShared>,
+}
+
+impl JobHandle {
+    fn into_event(self) -> Option<DownloadEvent> {
+        let result = self.shared.outcome.lock().take()?;
+        let title = self.title;
+        Some(match result {
+            Ok(outcome) => DownloadEvent::Finished {
+                title,
+                path: outcome.path,
+                level: outcome.level,
+                file_type: outcome.file_type,
+                tag_error: outcome.tag_error,
+            },
+            Err(TaskError::Cancelled) => DownloadEvent::Cancelled { title },
+            Err(TaskError::Failed(error) | TaskError::Retryable(error)) => {
+                DownloadEvent::Failed { title, error }
+            }
+        })
+    }
 }
 
 /// 行内图标的预计算行：文件名与磁盘缓存 key 随列表一起生成一次，
@@ -591,7 +611,8 @@ impl DownloadManager {
 
     /// 不按图标活跃状态过滤：已经点过取消的任务仍可能持有写入句柄。
     /// 借用完成通知直到 worker 真正退出，中断等待后仍能继续排空同一代。
-    pub(super) async fn shutdown(&mut self) {
+    /// 只交付未消费的终态，不触发新的磁盘查询或入队。
+    pub(super) async fn shutdown(&mut self) -> impl Iterator<Item = DownloadEvent> + '_ {
         for job in self.jobs.values() {
             job.shared.cancel();
         }
@@ -604,8 +625,8 @@ impl DownloadManager {
             ));
         }
         self.worker = None;
-        self.jobs.clear();
         self.bump_version();
+        self.jobs.drain().filter_map(|(_, job)| job.into_event())
     }
 
     /// 请求取消：立刻把图标恢复成"未下载"，任务退出前不允许对同一首歌再发起下载。
@@ -651,53 +672,20 @@ impl DownloadManager {
             }
         }
 
-        let finished: Vec<String> = self
-            .jobs
-            .iter()
-            .filter(|(_, job)| job.shared.outcome.lock().is_some())
-            .map(|(song_id, _)| song_id.clone())
-            .collect();
-
-        for song_id in finished {
-            let Some(job) = self.jobs.remove(&song_id) else {
-                continue;
-            };
-            let Some(result) = job.shared.outcome.lock().take() else {
-                continue;
-            };
+        let first_completion = events.len();
+        events.extend(
+            self.jobs
+                .extract_if(|_, job| job.shared.outcome.lock().is_some())
+                .filter_map(|(_, job)| job.into_event()),
+        );
+        for event in &events[first_completion..] {
             // 任务离场（完成 / 失败 / 取消）都会让图标换态，memo 需要重算。
             self.bump_version();
-
-            match result {
-                Ok(outcome) => {
-                    if let Some(parent) = outcome.path.parent() {
-                        let stem = outcome
-                            .path
-                            .file_stem()
-                            .map(|value| value.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        self.remember_disk(
-                            Arc::from(parent.join(&stem).display().to_string()),
-                            true,
-                        );
-                    }
-                    events.push(DownloadEvent::Finished {
-                        title: job.title,
-                        path: outcome.path,
-                        level: outcome.level,
-                        file_type: outcome.file_type,
-                        tag_error: outcome.tag_error,
-                    });
-                }
-                Err(TaskError::Cancelled) => {
-                    events.push(DownloadEvent::Cancelled { title: job.title })
-                }
-                Err(TaskError::Failed(error) | TaskError::Retryable(error)) => {
-                    events.push(DownloadEvent::Failed {
-                        title: job.title,
-                        error,
-                    })
-                }
+            if let DownloadEvent::Finished { path, .. } = event
+                && let Some(parent) = path.parent()
+                && let Some(stem) = path.file_stem()
+            {
+                self.remember_disk(Arc::from(parent.join(stem).display().to_string()), true);
             }
         }
 

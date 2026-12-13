@@ -12,8 +12,10 @@ use super::playlist::PlaylistState;
 use super::search_controller::SearchController;
 use super::search_controller::SearchItem;
 use super::search_controller::SearchItemKind;
+use super::text::lang_text;
 use super::tracks::PlaylistTrack;
 use super::tracks::PlaylistTrackKind;
+use crate::data::config::Language;
 use crate::status;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -86,10 +88,58 @@ pub(super) struct DownloadCandidate {
     pub(super) album: String,
 }
 
+fn report_download_event(language: Language, event: DownloadEvent) {
+    match event {
+        DownloadEvent::Started { title, level } => {
+            status::info(format!(
+                "{}: {title} ({})",
+                lang_text(language, "开始下载", "Downloading"),
+                level.as_api_level()
+            ));
+        }
+        DownloadEvent::Finished {
+            title,
+            path,
+            level,
+            file_type,
+            tag_error,
+        } => {
+            status::info(format!(
+                "{}: {} [{}.{}] -> {}",
+                lang_text(language, "已下载", "Downloaded"),
+                title,
+                level,
+                file_type,
+                path.display()
+            ));
+            if let Some(error) = tag_error {
+                status::error(format!(
+                    "{}: {title}: {error}",
+                    lang_text(language, "标签写入失败", "Tag write failed")
+                ));
+            }
+        }
+        DownloadEvent::Failed { title, error } => {
+            status::error(format!(
+                "{}: {title}: {error}",
+                lang_text(language, "下载失败", "Download failed")
+            ));
+        }
+        DownloadEvent::Cancelled { title } => {
+            status::info(format!(
+                "{}: {title}",
+                lang_text(language, "已取消下载", "Download cancelled")
+            ));
+        }
+    }
+}
+
 impl App {
     pub(crate) async fn shutdown_downloads(&mut self) {
         self.downloads.pending_intents.invalidate_session();
-        self.downloads.manager.shutdown().await;
+        for event in self.downloads.manager.shutdown().await {
+            report_download_event(self.config.language, event);
+        }
     }
 
     /// 当前播放歌曲的下载图标状态（每帧缓存一次，全屏页只读不再查磁盘）。
@@ -319,49 +369,7 @@ impl App {
     pub(super) fn tick_download(&mut self) {
         self.refresh_current_download_state();
         for event in self.downloads.poll() {
-            match event {
-                DownloadEvent::Started { title, level } => {
-                    status::info(format!(
-                        "{}: {title} ({})",
-                        self.lang_text("开始下载", "Downloading"),
-                        level.as_api_level()
-                    ));
-                }
-                DownloadEvent::Finished {
-                    title,
-                    path,
-                    level,
-                    file_type,
-                    tag_error,
-                } => {
-                    status::info(format!(
-                        "{}: {} [{}.{}] -> {}",
-                        self.lang_text("已下载", "Downloaded"),
-                        title,
-                        level,
-                        file_type,
-                        path.display()
-                    ));
-                    if let Some(error) = tag_error {
-                        status::error(format!(
-                            "{}: {title}: {error}",
-                            self.lang_text("标签写入失败", "Tag write failed")
-                        ));
-                    }
-                }
-                DownloadEvent::Failed { title, error } => {
-                    status::error(format!(
-                        "{}: {title}: {error}",
-                        self.lang_text("下载失败", "Download failed")
-                    ));
-                }
-                DownloadEvent::Cancelled { title } => {
-                    status::info(format!(
-                        "{}: {title}",
-                        self.lang_text("已取消下载", "Download cancelled")
-                    ));
-                }
-            }
+            report_download_event(self.config.language, event);
         }
         loop {
             let request = {
