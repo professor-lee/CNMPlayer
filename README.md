@@ -108,7 +108,7 @@ Artists and playlists are capped at the 5 most relevant hits and never paginate;
 
 - Songs are saved to `cnmplayer/` inside the system music directory (`download_path` overrides it; falls back to `~/Music/cnmplayer/`)
 - Entry points: the download button on single-song rows in the host, the button left of the heart on the fullscreen title row, `Ctrl+Alt+D` (host) and `Ctrl+D` (fullscreen); pressing again cancels the download and removes the partial file
-- One download runs at a time; extra requests queue up and run in order
+- Downloads run in order, one at a time. Each attempt uses its own temporary file and never replaces an existing destination. A transfer that receives no audio data for 15 seconds is retried, up to three attempts in total.
 - File name is `Title - Artist - Album.<mp3|flac>`, with tags written in: title, artists, album, track number, date, embedded cover and lyrics (Vorbis Comment for lossless, ID3v2 for mp3)
 - Download quality and path live in the "Download Settings" page: an absolute path enables downloads; an empty value or the literal `Null` disables them (the download buttons disappear and the quality row greys out)
 
@@ -221,7 +221,7 @@ On macOS, `cargo build --release` needs Rust and the Xcode Command Line Tools. C
 - Linux with PipeWire for audio (the ALSA backend is deprecated), and the chafa shared library at runtime; macOS needs no extra runtime library
 - A Nerd Font is required for the playback and navigation icons; the application never guesses glyph availability from `TERM`
 
-When the system default output changes or disappears (for example, unplugging headphones), playback pauses and keeps its position. It does not resume on its own; press play to continue on the current output. On macOS, if no output is left at all, the system stops the output stream; pressing play once an output is back opens a new stream and continues from the same position (with no output it stays paused and reports that no audio output device is available). Only real output-stream failures stop playback; the failure is reported as an error (see below).
+When the default output changes or disappears, playback pauses and keeps its position. It does not resume automatically. Press play to continue on the current output. Windows and macOS reopen an invalidated stream on demand. If no device is available, playback stays paused. A fatal output error stops playback and is included in the error report.
 
 ## First Run and Asset Root
 
