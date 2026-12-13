@@ -16,13 +16,23 @@ use super::super::download::DownloadTarget;
 use super::super::download::STEM_BYTE_BUDGET;
 use super::super::download::civil_date_from_unix_ms;
 use super::super::download::download_file_stem;
-use super::super::download::is_null_download_path;
 use super::super::download::parse_download_path;
 use super::super::download::resolve_download_root;
 use super::super::download::state_glyph;
+use super::JobShared;
+use super::TaskError;
+use super::create_part;
+use super::download_part;
+use super::next_body_chunk;
+use super::publish_part;
+use super::remove_part;
 use crate::data::config::AudioQuality;
 use crate::data::icons::UiIcons;
+use compio::io::AsyncWriteExt;
+use futures::StreamExt;
+use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[compio::test]
@@ -178,7 +188,7 @@ fn civil_date_matches_known_timestamps() {
 }
 
 #[test]
-fn target_paths_use_extension_and_part_suffix() {
+fn target_paths_use_the_selected_extension() {
     let target = DownloadTarget {
         dir: PathBuf::from("/tmp/cnm"),
         base: "A - B".to_string(),
@@ -187,10 +197,7 @@ fn target_paths_use_extension_and_part_suffix() {
         target.file_path("flac"),
         PathBuf::from("/tmp/cnm/A - B.flac")
     );
-    assert_eq!(
-        target.part_path("mp3"),
-        PathBuf::from("/tmp/cnm/A - B.mp3.part")
-    );
+    assert_eq!(target.file_path("mp3"), PathBuf::from("/tmp/cnm/A - B.mp3"));
 }
 
 #[test]
@@ -204,7 +211,7 @@ fn state_glyph_uses_the_fixed_nerd_font_set() {
     );
 }
 
-/// 预计算行的 key 必须与 `state_of` 内部构造的一致（否则磁盘缓存查不到）。
+/// 预计算行的 key 必须与 `known_state_of` 内部构造的一致（否则磁盘缓存查不到）。
 #[test]
 fn row_key_matches_the_manager_key() {
     let target = DownloadTarget {
@@ -315,8 +322,242 @@ fn null_path_disables_downloads() {
         parse_download_path("  null  "),
         Ok(DownloadPathChoice::Disabled)
     );
-    assert!(is_null_download_path("NULL"));
-    assert!(!is_null_download_path("Nullx"));
-    assert_eq!(resolve_download_root(Some("Null")), None);
-    assert_eq!(resolve_download_root(Some("null")), None);
+    assert_eq!(
+        parse_download_path("NULL"),
+        Ok(DownloadPathChoice::Disabled)
+    );
+    assert_eq!(
+        parse_download_path("Nullx"),
+        Err(DownloadPathError::NotAbsolute)
+    );
+    for raw in ["", " \t ", "Null", " null ", "relative/dir"] {
+        assert_eq!(resolve_download_root(Some(raw)), None);
+    }
+    let absolute = std::env::temp_dir();
+    assert_eq!(resolve_download_root(absolute.to_str()), Some(absolute));
+}
+
+fn test_directory(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "cnmplayer-download-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+#[compio::test]
+async fn competing_writers_publish_once_and_remove_only_their_own_parts() {
+    let dir = test_directory("publish");
+    let final_path = dir.join("song.mp3");
+    let other = dir.join("song.flac");
+    let legacy = dir.join("song.mp3.part");
+    std::fs::write(&other, b"other").unwrap();
+    std::fs::write(&legacy, b"legacy").unwrap();
+    let (first, file) = create_part(&dir).await.unwrap();
+    Cursor::new(&file)
+        .write_all(b"first".to_vec())
+        .await
+        .0
+        .unwrap();
+    file.close().await.unwrap();
+    let (second, file) = create_part(&dir).await.unwrap();
+    Cursor::new(&file)
+        .write_all(b"second".to_vec())
+        .await
+        .0
+        .unwrap();
+    file.close().await.unwrap();
+    assert_ne!(first, second);
+    let winner = publish_part(&first, final_path.clone(), Arc::new(JobShared::default()))
+        .await
+        .unwrap();
+    assert!(!first.exists());
+    assert_eq!(std::fs::read(&second).unwrap(), b"second");
+    assert!(matches!(
+        publish_part(&second, final_path.clone(), Arc::new(JobShared::default())).await,
+        Err(TaskError::Failed(_))
+    ));
+    assert_eq!(winner, final_path);
+    assert_eq!(std::fs::read(&winner).unwrap(), b"first");
+    assert!(!second.exists());
+    assert_eq!(std::fs::read(&other).unwrap(), b"other");
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[compio::test]
+async fn late_user_file_and_cancel_before_publication_are_preserved() {
+    let dir = test_directory("late-target");
+    let destination = dir.join("song.mp3");
+    let (part, file) = create_part(&dir).await.unwrap();
+    file.close().await.unwrap();
+    std::fs::write(&destination, b"user file").unwrap();
+    assert!(matches!(
+        publish_part(&part, destination.clone(), Arc::new(JobShared::default())).await,
+        Err(TaskError::Failed(_))
+    ));
+    assert_eq!(std::fs::read(&destination).unwrap(), b"user file");
+    assert!(!part.exists());
+    let (part, file) = create_part(&dir).await.unwrap();
+    file.close().await.unwrap();
+    let shared = Arc::new(JobShared::default());
+    shared.cancel();
+    let cancelled = dir.join("cancelled.flac");
+    assert!(matches!(
+        publish_part(&part, cancelled.clone(), shared).await,
+        Err(TaskError::Cancelled)
+    ));
+    assert!(!cancelled.exists());
+    assert!(!part.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[compio::test]
+async fn retry_discards_partial_bytes_and_stops_after_the_limit() {
+    let dir = test_directory("retry");
+    let shared = JobShared::default();
+    let mut attempts = 0;
+    let path = download_part(&dir, &shared, async |file| {
+        attempts += 1;
+        let data = if attempts == 1 {
+            b"old incomplete".to_vec()
+        } else {
+            b"new".to_vec()
+        };
+        Cursor::new(file).write_all(data).await.0.unwrap();
+        if attempts == 1 {
+            Err(TaskError::Retryable("interrupted".into()))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    remove_part(&path).await;
+    attempts = 0;
+    let outcome = download_part(&dir, &shared, async |_file| {
+        attempts += 1;
+        let mut body = futures::stream::pending::<std::io::Result<Vec<u8>>>();
+        next_body_chunk(&mut body, &shared, Duration::from_millis(2)).await?;
+        Ok(())
+    })
+    .await;
+    assert!(matches!(outcome, Err(TaskError::Retryable(_))));
+    assert_eq!(attempts, 3);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[compio::test]
+async fn cancellation_wakes_pending_body_without_retry_or_foreign_cleanup() {
+    let dir = test_directory("cancel");
+    let (foreign, file) = create_part(&dir).await.unwrap();
+    file.close().await.unwrap();
+    let shared = JobShared::default();
+    let mut attempts = 0;
+    let (ready_tx, ready_rx) = futures::channel::oneshot::channel();
+    let mut ready_tx = Some(ready_tx);
+    let transfer = download_part(&dir, &shared, async |_file| {
+        attempts += 1;
+        ready_tx.take().unwrap().send(()).unwrap();
+        let mut body = futures::stream::pending::<std::io::Result<Vec<u8>>>();
+        next_body_chunk(&mut body, &shared, Duration::from_secs(60)).await?;
+        Ok(())
+    });
+    let cancel = async {
+        ready_rx.await.unwrap();
+        shared.cancel();
+    };
+    let (outcome, ()) = compio::time::timeout(Duration::from_secs(2), async {
+        futures::join!(transfer, cancel)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(outcome, Err(TaskError::Cancelled)));
+    assert_eq!(attempts, 1);
+    assert!(foreign.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    remove_part(&foreign).await;
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[compio::test]
+async fn empty_chunks_are_not_progress_and_real_chunks_are_returned_in_order() {
+    let shared = JobShared::default();
+    let mut stream = futures::stream::iter([
+        Ok::<_, std::io::Error>(vec![]),
+        Ok(vec![1]),
+        Ok(vec![]),
+        Ok(vec![2]),
+    ])
+    .chain(futures::stream::pending());
+    assert_eq!(
+        next_body_chunk(&mut stream, &shared, Duration::from_secs(1))
+            .await
+            .unwrap(),
+        Some(vec![1])
+    );
+    assert_eq!(
+        next_body_chunk(&mut stream, &shared, Duration::from_secs(1))
+            .await
+            .unwrap(),
+        Some(vec![2])
+    );
+    assert!(matches!(
+        next_body_chunk(&mut stream, &shared, Duration::from_millis(2)).await,
+        Err(TaskError::Retryable(_))
+    ));
+}
+
+#[compio::test]
+async fn disk_cache_evicts_incrementally_and_preserves_authoritative_completion() {
+    let api = ApiState::new(None, cyper::Client::builder().build().unwrap()).unwrap();
+    let mut manager = DownloadManager::new(api);
+    for i in 0..=4096 {
+        manager.remember_disk(Arc::from(i.to_string()), false);
+    }
+    assert_eq!(manager.disk_cache.len(), 4096);
+    assert!(!manager.disk_cache.contains_key("0"));
+    assert_eq!(manager.disk_cache.get("1"), Some(&false));
+    manager.remember_disk(Arc::from("4096"), true);
+    manager.remember_disk(Arc::from("4096"), false);
+    assert_eq!(manager.disk_cache.get("4096"), Some(&true));
+    assert_eq!(manager.disk_order.len(), manager.disk_cache.len());
+    manager.clear_disk_cache();
+    assert!(manager.disk_order.is_empty());
+    assert!(manager.disk_cache.is_empty());
+}
+
+#[compio::test]
+async fn current_target_is_reused_until_download_metadata_changes() {
+    let api = ApiState::new(None, cyper::Client::builder().build().unwrap()).unwrap();
+    let mut manager = DownloadManager::new(api);
+    let root = std::env::temp_dir();
+    let key = root.join("first - artist").display().to_string();
+    manager.remember_disk(Arc::from(key), true);
+    assert_eq!(
+        manager.current_state(&root, "1", "first", "artist", ""),
+        DownloadState::Done
+    );
+    assert_eq!(
+        manager.current_state(&root, "1", "first", "artist", ""),
+        DownloadState::Done
+    );
+    assert!(manager.disk_pending.is_empty());
+    assert_eq!(
+        manager.current_state(&root, "1", "corrected", "artist", ""),
+        DownloadState::NotDownloaded
+    );
+    assert_eq!(manager.disk_pending.len(), 1);
+    assert_eq!(
+        manager.disk_pending.values().next().unwrap().base,
+        "corrected - artist"
+    );
 }

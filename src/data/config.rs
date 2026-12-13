@@ -80,7 +80,7 @@ pub struct Config {
     pub audio_quality: AudioQuality,
     /// 下载音频档位，默认值由内嵌配置模板提供。
     pub download_audio_quality: AudioQuality,
-    /// None 使用系统音乐目录下的 cnmplayer/，无音乐目录时回退 ~/Music/。
+    /// 缺省使用系统音乐目录；显式空串或 Null 禁用，其他值必须是绝对路径。
     pub download_path: Option<String>,
     pub playback_memory: bool,
     pub show_hints: bool,
@@ -294,6 +294,16 @@ impl AudioQuality {
     }
 }
 
+/// 只解析已经提供的值。缺少该键与显式禁用的含义不同。
+pub(crate) fn configured_download_directory(raw: &str) -> Option<&std::path::Path> {
+    let value = raw.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("Null") {
+        None
+    } else {
+        Some(std::path::Path::new(value))
+    }
+}
+
 fn is_legacy_sidebar_default(value: &str) -> bool {
     let normalized = value.trim().to_ascii_lowercase().replace(' ', "");
     normalized == "alt+b"
@@ -373,6 +383,25 @@ impl Config {
         let mut cfg: Config = toml::Value::Table(user)
             .try_into()
             .with_context(|| format!("parse {}", path.display()))?;
+        if let Some(raw) = &mut cfg.download_path {
+            match configured_download_directory(raw) {
+                None => *raw = "Null".to_owned(),
+                Some(dir) if !dir.is_absolute() => {
+                    let reason = match cfg.language {
+                        Language::Zh => "download_path 必须是绝对路径、空字符串或 Null",
+                        Language::En => {
+                            "download_path must be an absolute path, an empty string, or Null"
+                        }
+                    };
+                    anyhow::bail!("{reason}: {}", path.display());
+                }
+                Some(_) => {
+                    if raw.len() != raw.trim().len() {
+                        *raw = raw.trim().to_owned();
+                    }
+                }
+            }
+        }
 
         anyhow::ensure!(
             cfg.ui_fps != 0,

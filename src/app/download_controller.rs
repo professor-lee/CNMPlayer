@@ -8,6 +8,8 @@ use super::download::DownloadRowCache;
 use super::download::DownloadState;
 use super::download::DownloadTarget;
 use super::playlist::PlaylistPageKind;
+use super::playlist::PlaylistState;
+use super::search_controller::SearchController;
 use super::search_controller::SearchItem;
 use super::search_controller::SearchItemKind;
 use super::tracks::PlaylistTrack;
@@ -19,8 +21,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
-/// 一次性生成歌单页 / 专辑页的整页行数据：文件名与磁盘缓存 key 都在这里做完，
-/// 之后每帧只查状态表（列表代或下载根目录变化时才重建）。所有下载都直接落根目录。
+/// 只为歌单页 / 专辑页的当前可见窗口生成文件名和磁盘缓存 key。
+/// 列表、下载根目录或窗口变化时才重建。所有下载都直接落根目录。
 fn playlist_download_rows(
     tracks: &[PlaylistTrack],
     root: Option<&Path>,
@@ -95,18 +97,19 @@ impl App {
 
     /// 供全屏页每帧刷新的缓存：任务表与磁盘状态都封在这一处。
     fn refresh_current_download_state(&mut self) {
-        let state = match self.playback.now_playing.clone() {
-            Some(track) => self
-                .download_state_for_candidate(&DownloadCandidate {
-                    song_id: track.song_id,
-                    title: track.title,
-                    artist: track.artist,
-                    album: track.album,
-                })
-                .unwrap_or(DownloadState::NotDownloaded),
-            None => DownloadState::NotDownloaded,
+        self.downloads.now_playing_state = match (
+            self.playback.now_playing.as_ref(),
+            self.downloads.root.as_deref(),
+        ) {
+            (Some(track), Some(root)) => self.downloads.manager.current_state(
+                root,
+                &track.song_id,
+                &track.title,
+                &track.artist,
+                &track.album,
+            ),
+            _ => DownloadState::NotDownloaded,
         };
-        self.downloads.now_playing_state = state;
     }
 
     /// 重新解析下载根目录（设置里改了路径、或全屏页同步回来时调用）。
@@ -169,10 +172,7 @@ impl App {
 
     /// 歌单页 / 专辑页的行内图标：每帧调一次；列表代与任务版本都不变时几乎零成本。
     pub(crate) fn refresh_playlist_downloads(&mut self) {
-        let epoch = (self.browse.playlist.generation(), self.downloads.rows_epoch);
-        let root = self.downloads.root.clone();
-        self.downloads
-            .refresh_playlist(epoch, &self.browse.playlist.tracks, root.as_deref());
+        self.downloads.refresh_playlist(&self.browse.playlist);
     }
 
     /// 歌单页 / 专辑页某行的图标状态（先调 `refresh_playlist_downloads`）。
@@ -182,31 +182,12 @@ impl App {
 
     /// 搜索页的行内图标：每帧调一次。
     pub(crate) fn refresh_search_downloads(&mut self) {
-        let epoch = (self.search.generation(), self.downloads.rows_epoch);
-        let root = self.downloads.root.clone();
-        self.downloads
-            .refresh_search(epoch, self.search.results(), root.as_deref());
+        self.downloads.refresh_search(&self.search);
     }
 
     /// 搜索页某行的图标状态（先调 `refresh_search_downloads`）。
     pub(crate) fn search_download_state_at(&self, index: usize) -> Option<DownloadState> {
         self.downloads.search_cache.state_at(index)
-    }
-
-    fn download_state_for_candidate(
-        &mut self,
-        candidate: &DownloadCandidate,
-    ) -> Option<DownloadState> {
-        let root = self.downloads.root.clone()?;
-        let target = DownloadTarget {
-            dir: root,
-            base: crate::app::download::download_file_stem(
-                &candidate.title,
-                &candidate.artist,
-                &candidate.album,
-            ),
-        };
-        Some(self.downloads.manager.state_of(&candidate.song_id, &target))
     }
 
     /// 主应用 Ctrl+Alt+D：下载聚焦的单曲（在途则取消）。
@@ -223,15 +204,15 @@ impl App {
 
     /// 全屏页 Ctrl+D / 点下载图标：下载当前播放的单曲（在途则取消）。
     pub(crate) fn download_current_song(&mut self) {
-        let Some(track) = self.playback.now_playing.clone() else {
+        let Some(track) = self.playback.now_playing.as_ref() else {
             status::info(self.lang_text("当前没有正在播放的歌曲", "Nothing is playing right now"));
             return;
         };
         self.toggle_download(DownloadCandidate {
-            song_id: track.song_id,
-            title: track.title,
-            artist: track.artist,
-            album: track.album,
+            song_id: track.song_id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
         });
     }
 
@@ -428,26 +409,34 @@ impl DownloadController {
         self.manager.poll()
     }
 
-    fn refresh_playlist(
-        &mut self,
-        epoch: (u64, u64),
-        tracks: &[super::tracks::PlaylistTrack],
-        root: Option<&std::path::Path>,
-    ) {
-        self.playlist_cache.refresh(epoch, &mut self.manager, || {
-            playlist_download_rows(tracks, root)
-        });
+    fn refresh_playlist(&mut self, playlist: &PlaylistState) {
+        let start = playlist.effective_scroll_offset();
+        let end = start
+            .saturating_add(playlist.visible_rows)
+            .min(playlist.tracks.len());
+        let root = self.root.as_deref();
+        self.playlist_cache.refresh(
+            (playlist.generation(), self.rows_epoch),
+            start..end,
+            &mut self.manager,
+            || playlist_download_rows(&playlist.tracks[start..end], root),
+        );
     }
 
-    fn refresh_search(
-        &mut self,
-        epoch: (u64, u64),
-        results: &[super::search_controller::SearchItem],
-        root: Option<&std::path::Path>,
-    ) {
-        self.search_cache.refresh(epoch, &mut self.manager, || {
-            search_download_rows(results, root)
-        });
+    fn refresh_search(&mut self, search: &SearchController) {
+        let top = search.effective_scroll_rows();
+        // 作者卡片占多行，滚动行号不能直接当条目下标。
+        let start = search.visible_range(top, top.saturating_add(1)).start;
+        let end = start
+            .saturating_add(search.page_items())
+            .min(search.results().len());
+        let root = self.root.as_deref();
+        self.search_cache.refresh(
+            (search.generation(), self.rows_epoch),
+            start..end,
+            &mut self.manager,
+            || search_download_rows(&search.results()[start..end], root),
+        );
     }
 }
 

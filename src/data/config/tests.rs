@@ -149,6 +149,9 @@ fn invalid_user_values_are_rejected_without_defaulting_or_rewriting() {
     let path = dir.join("default.toml");
     for raw in [
         "ui_fps = 'fast'\n",
+        "download_path = 'relative/downloads'\n",
+        "download_path = '  ../downloads  '\n",
+        "download_path = false\n",
         "cache = false\n",
         "[cache]\nmax_age_days = -1\n",
     ] {
@@ -157,6 +160,46 @@ fn invalid_user_values_are_rejected_without_defaulting_or_rewriting() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn download_path_distinguishes_missing_disabled_and_absolute_across_save() {
+    let dir = std::env::temp_dir().join(format!(
+        "cnmplayer-download-config-test-{}",
+        std::process::id(),
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("default.toml");
+    std::fs::write(&path, "ui_fps = 42\n").unwrap();
+    let missing = super::Config::load_from_path(&path).unwrap();
+    assert_eq!(missing.download_path, None);
+    assert_eq!(
+        super::Config::load_from_path(&path).unwrap().download_path,
+        None
+    );
+    for value in ["", "   ", "Null", "  nUlL  "] {
+        std::fs::write(&path, format!("download_path = '{value}'\n")).unwrap();
+        let disabled = super::Config::load_from_path(&path).unwrap();
+        assert_eq!(disabled.download_path.as_deref(), Some("Null"));
+        disabled.save_to_path(&path).unwrap();
+        assert_eq!(
+            super::Config::load_from_path(&path)
+                .unwrap()
+                .download_path
+                .as_deref(),
+            Some("Null")
+        );
+    }
+    let absolute = dir.join("not-created-by-loading");
+    let cfg = super::Config {
+        download_path: Some(format!("  {}  ", absolute.display())),
+        ..super::Config::default()
+    };
+    cfg.save_to_path(&path).unwrap();
+    let loaded = super::Config::load_from_path(&path).unwrap();
+    assert_eq!(loaded.download_path.as_deref(), absolute.to_str());
+    assert!(!absolute.exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
