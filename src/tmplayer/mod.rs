@@ -44,8 +44,8 @@ pub struct FullscreenBootstrap {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(clippy::enum_variant_names)]
 pub enum FullscreenExit {
+    QuitApplication,
     BackToHost,
     BackToHostOpenSettings,
     /// 全屏页里点了作者名：宿主退出后打开该作者页（附带显示串里的段序号）。
@@ -115,6 +115,7 @@ pub enum DownloadIconState {
 pub trait HostPlaybackBridge {
     async fn tick(&mut self);
     fn wake_signal(&self) -> crate::render::wake::WakeSignal;
+    fn image_layer(&self) -> crate::render::native::Layer;
     fn metadata_signature(&self) -> u64;
     fn runtime_snapshot(&self) -> HostPlaybackRuntimeSnapshot;
     /// 宿主播放链路上的 PCM 抽头环，示波器由此取真实波形。

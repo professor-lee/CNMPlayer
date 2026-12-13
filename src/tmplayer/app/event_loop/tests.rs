@@ -215,12 +215,51 @@ fn appended_host_page_keeps_playlist_focus_on_the_boundary_row() {
     assert_eq!(app.playlist_view.selected, 0, "替换来源时聚焦当前播放项");
 }
 
+#[compio::test]
+async fn fullscreen_sync_preserves_quality_preferences_while_access_is_unknown() {
+    use crate::data::config::{AudioQuality, DownloadQuality, Language};
+    let config = Config {
+        audio_quality: AudioQuality::Hires,
+        download_audio_quality: DownloadQuality::Fixed(AudioQuality::Lossless),
+        ..Config::default()
+    };
+    let mut app = AppState::new(
+        config.clone(),
+        crate::ui::theme::Theme::default(),
+        Language::Zh,
+    );
+    apply_host_config_sync(&mut app, config, false).await;
+    assert_eq!(
+        app.config.playback_quality(app.vip_audio_unlocked),
+        AudioQuality::Exhigh
+    );
+    assert_eq!(
+        app.config.download_quality(app.vip_audio_unlocked),
+        AudioQuality::Exhigh
+    );
+    let mut round_trip = app.config.clone();
+    round_trip.show_hints = !round_trip.show_hints;
+    apply_host_config_sync(&mut app, round_trip, true).await;
+    assert_eq!(
+        app.config.playback_quality(app.vip_audio_unlocked),
+        AudioQuality::Hires
+    );
+    assert_eq!(
+        app.config.download_quality(app.vip_audio_unlocked),
+        AudioQuality::Lossless
+    );
+}
+
 struct TransitionHost {
     wake: crate::render::wake::WakeSignal,
 }
 
 impl HostPlaybackBridge for TransitionHost {
     async fn tick(&mut self) {}
+
+    fn image_layer(&self) -> crate::render::native::Layer {
+        Default::default()
+    }
 
     fn wake_signal(&self) -> crate::render::wake::WakeSignal {
         self.wake.clone()
@@ -278,6 +317,28 @@ impl HostPlaybackBridge for TransitionHost {
 }
 
 #[compio::test]
+async fn force_quit_from_text_input_supersedes_pending_navigation() {
+    use crate::data::config::Language;
+    use crate::ui::theme::Theme;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = AppState::new(Config::default(), Theme::default(), Language::Zh);
+    let mut host = TransitionHost {
+        wake: crate::render::wake::WakeSignal::default(),
+    };
+    app.overlay = Overlay::DownloadPathEditModal;
+    app.artist_cycle = Some((0, Instant::now()));
+    app.exit_request = Some(FullscreenExit::BackToHostOpenAlbum);
+    let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let action = map_key(key, app.overlay, &app.config);
+    handle_action(&mut app, &mut host, action, &UiLayout::default())
+        .await
+        .unwrap();
+    assert_eq!(app.exit_request, Some(FullscreenExit::QuitApplication));
+    assert!(app.artist_cycle.is_none());
+}
+
+#[compio::test]
 async fn fullscreen_page_transition_keeps_animation_frame_pacing() {
     let mut app = AppState::new(
         Config::default(),
@@ -286,7 +347,7 @@ async fn fullscreen_page_transition_keeps_animation_frame_pacing() {
     );
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     let wake = crate::render::wake::WakeSignal::default();
-    let mut tui = Tui::new(&mut terminal, wake.clone());
+    let mut tui = Tui::new(&mut terminal, wake.clone(), Default::default());
     let mut host = TransitionHost { wake };
     let snapshot = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, 24));
     let started = Instant::now();
@@ -452,7 +513,7 @@ async fn settings_preserve_sidebar_visibility_focus_and_modal_input() {
             wake: crate::render::wake::WakeSignal::default(),
         };
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        let mut tui = Tui::new(&mut terminal, host.wake.clone());
+        let mut tui = Tui::new(&mut terminal, host.wake.clone(), Default::default());
         sync_from_host_snapshot(&mut app, snapshot(5));
         let layout = tui.draw(&mut app).unwrap();
         if sidebar_open {

@@ -1,9 +1,14 @@
-//! Bounded, progressive cover preparation. Paint only reads already prepared cells.
+//! Bounded, progressive cover preparation. All resizing and encoding runs off the UI thread.
+use crate::data::config::{Config, GraphicsProtocol};
 use crate::render::graphics_overlay::cover_viewport;
+use crate::render::native::{Layer, Photo};
 use crate::render::wake::WakeSignal;
 use image::{DynamicImage, imageops::FilterType};
-use ratatui::{buffer::Buffer, layout::Rect, widgets::StatefulWidget};
-use ratatui_image::{Resize, StatefulImage, picker::Picker};
+use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+use ratatui_image::{
+    Image,
+    protocol::{Protocol, halfblocks::Halfblocks},
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
 
@@ -12,10 +17,62 @@ const CACHE_ENTRIES: usize = 32;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Format {
+    pub protocol: GraphicsProtocol,
+    pub cell: (u16, u16),
+    pub tmux: bool,
+}
+
+impl Default for Format {
+    fn default() -> Self {
+        Self {
+            protocol: GraphicsProtocol::Halfblocks,
+            cell: (10, 20),
+            tmux: false,
+        }
+    }
+}
+
+impl Format {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        let protocol = config.cover_protocol();
+        if matches!(
+            protocol,
+            GraphicsProtocol::Off | GraphicsProtocol::Halfblocks
+        ) {
+            return Self {
+                protocol,
+                ..Self::default()
+            };
+        }
+        let (w, h) = config.terminal.cell;
+        Self {
+            protocol,
+            cell: (w.max(1), h.max(1)),
+            tmux: config.terminal.tmux,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CoverKey {
     pub hash: u64,
     pub width: u16,
     pub height: u16,
+    pub format: Format,
+}
+
+#[derive(Debug)]
+struct Surface {
+    cells: Buffer,
+    photo: Option<Arc<Photo>>,
+}
+
+impl Surface {
+    fn bytes(&self) -> usize {
+        self.cells.content.len() * std::mem::size_of::<ratatui::buffer::Cell>()
+            + self.photo.as_ref().map_or(0, |photo| photo.bytes())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +106,7 @@ struct Request {
 #[derive(Debug)]
 enum Prepared {
     Preview(Buffer),
-    Finished(Option<Buffer>),
+    Finished(Option<Surface>),
 }
 
 #[derive(Debug)]
@@ -81,7 +138,8 @@ pub(crate) struct CoverPipeline {
     worker: Option<Worker>,
     jobs: HashSet<(CoverKey, u64)>,
     pending: HashMap<CoverKey, Pending>,
-    frames: HashMap<CoverKey, Buffer>,
+    pub(crate) layer: Layer,
+    frames: HashMap<CoverKey, Surface>,
     failures: HashSet<CoverKey>,
     order: VecDeque<CoverKey>,
     needed: HashSet<CoverKey>,
@@ -95,12 +153,17 @@ impl CoverPipeline {
             worker: None,
             jobs: HashSet::new(),
             pending: HashMap::new(),
+            layer: Layer::default(),
             frames: HashMap::new(),
             failures: HashSet::new(),
             order: VecDeque::new(),
             needed: HashSet::new(),
             generation: 0,
         }
+    }
+
+    pub(crate) fn compose(&self, buffer: &mut Buffer) {
+        self.layer.compose(buffer, &self.wake);
     }
 
     pub fn begin_frame(&mut self) {
@@ -207,11 +270,11 @@ impl CoverPipeline {
                         Source::Bytes(bytes) => Arc::new(image::load_from_memory(&bytes).ok()?),
                         Source::Image(image) => image,
                     };
-                    let preview = prepare_preview(&image, key.width, key.height);
+                    let preview = prepare_preview(&image, key);
                     if !send(Prepared::Preview(preview)) {
                         None
                     } else {
-                        prepare_chafa(&image, key.width, key.height)
+                        prepare_surface(&image, key)
                     }
                 };
                 if !send(Prepared::Finished(frame())) {
@@ -223,10 +286,10 @@ impl CoverPipeline {
     }
 
     pub fn poll(&mut self) -> bool {
+        let mut changed = self.layer.poll();
         let Some(worker) = &self.worker else {
-            return false;
+            return changed;
         };
-        let mut changed = false;
         while let Ok(result) = worker.rx.try_recv() {
             let current = self
                 .pending
@@ -262,22 +325,22 @@ impl CoverPipeline {
         let sizes: HashSet<_> = self
             .needed
             .iter()
-            .map(|key| (key.width, key.height))
+            .map(|key| (key.format, key.width, key.height))
             .collect();
         self.frames
-            .retain(|key, _| sizes.contains(&(key.width, key.height)));
+            .retain(|key, _| sizes.contains(&(key.format, key.width, key.height)));
         self.failures
-            .retain(|key| sizes.contains(&(key.width, key.height)));
+            .retain(|key| sizes.contains(&(key.format, key.width, key.height)));
         self.pending.retain(|key, _| self.needed.contains(key));
         self.order.retain(|key| self.frames.contains_key(key));
-        let mut bytes: usize = self.frames.values().map(frame_bytes).sum();
+        let mut bytes: usize = self.frames.values().map(Surface::bytes).sum();
         while self.frames.len() > CACHE_ENTRIES || bytes > CACHE_BYTES {
             let Some(index) = self.order.iter().position(|key| !self.needed.contains(key)) else {
                 break;
             };
             let key = self.order.remove(index).unwrap();
             if let Some(frame) = self.frames.remove(&key) {
-                bytes = bytes.saturating_sub(frame_bytes(&frame));
+                bytes = bytes.saturating_sub(frame.bytes());
             }
         }
         // Failure records are small but should not grow through arbitrary covers.
@@ -307,6 +370,7 @@ impl CoverPipeline {
     pub fn frame(&self, key: CoverKey) -> Option<&Buffer> {
         self.frames
             .get(&key)
+            .map(|s| &s.cells)
             .or_else(|| self.pending.get(&key)?.preview.as_ref())
     }
 
@@ -323,6 +387,13 @@ impl CoverPipeline {
         let Some(frame) = self.frame(key) else {
             return;
         };
+        if let Some(photo) = self
+            .frames
+            .get(&key)
+            .and_then(|surface| surface.photo.as_ref())
+        {
+            self.layer.observe(photo);
+        }
         let clip = clip.intersection(target.area);
         let origin_x = i32::from(area.x) + i32::from(dx);
         let left = i32::from(clip.left()).max(origin_x);
@@ -340,12 +411,9 @@ impl CoverPipeline {
     }
 }
 
-fn frame_bytes(frame: &Buffer) -> usize {
-    frame.content.len() * std::mem::size_of::<ratatui::buffer::Cell>()
-}
-
-fn prepare_preview(image: &DynamicImage, width: u16, height: u16) -> Buffer {
-    let (x, y, w, h) = cover_viewport(image.width(), image.height(), width, height);
+fn prepare_preview(image: &DynamicImage, key: CoverKey) -> Buffer {
+    let (width, height) = (key.width, key.height);
+    let (x, y, w, h) = cover_viewport(image.width(), image.height(), key);
     let pw = u32::from(width.min(16));
     let ph = u32::from(height.min(8)) * 2;
     let pixels = image
@@ -369,23 +437,38 @@ fn prepare_preview(image: &DynamicImage, width: u16, height: u16) -> Buffer {
     buffer
 }
 
-fn prepare_chafa(image: &DynamicImage, width: u16, height: u16) -> Option<Buffer> {
-    let (x, y, w, h) = cover_viewport(image.width(), image.height(), width, height);
-    let picker = Picker::halfblocks();
-    let font = picker.font_size();
-    let pixels = image.crop_imm(x, y, w, h).resize_exact(
-        u32::from(width) * u32::from(font.width),
-        u32::from(height) * u32::from(font.height),
-        FilterType::Triangle,
-    );
-    let area = Rect::new(0, 0, width, height);
-    let mut buffer = Buffer::empty(area);
-    let mut protocol = picker.new_resize_protocol(pixels);
-    StatefulImage::default()
-        .resize(Resize::Crop(None))
-        .render(area, &mut buffer, &mut protocol);
-    protocol.last_encoding_result()?.ok()?;
-    Some(buffer)
+fn prepare_surface(image: &DynamicImage, key: CoverKey) -> Option<Surface> {
+    let (x, y, w, h) = cover_viewport(image.width(), image.height(), key);
+    let (pw, ph) = key.pixels();
+    // Never let a corrupt cell-size reply or extreme layout allocate a screen-sized bitmap.
+    if u64::from(pw) * u64::from(ph) > 8 * 1024 * 1024 {
+        return None;
+    }
+    let pixels = image
+        .crop_imm(x, y, w, h)
+        .resize_exact(pw, ph, FilterType::Triangle);
+    let area = Rect::new(0, 0, key.width, key.height);
+    let mut cells = Buffer::empty(area);
+    let photo = match key.format.protocol {
+        GraphicsProtocol::Halfblocks => {
+            // Direct constructor: Picker::halfblocks would change tmux pane options.
+            let protocol = Protocol::Halfblocks(Halfblocks::new(pixels, area.as_size()).ok()?);
+            Image::new(&protocol).render(area, &mut cells);
+            None
+        }
+        GraphicsProtocol::Off => return None,
+        _ => Some(Arc::new(Photo::prepare(pixels, key.format, &mut cells)?)),
+    };
+    Some(Surface { cells, photo })
+}
+
+impl CoverKey {
+    pub(super) fn pixels(self) -> (u32, u32) {
+        (
+            u32::from(self.width) * u32::from(self.format.cell.0),
+            u32::from(self.height) * u32::from(self.format.cell.1),
+        )
+    }
 }
 
 #[cfg(test)]

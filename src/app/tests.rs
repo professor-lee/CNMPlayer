@@ -93,7 +93,7 @@ async fn home_cover_loads_and_paints_when_multiple_tiles_complete_together() {
         presentation.poll();
         terminal
             .draw(|frame| {
-                presentation.begin_frame();
+                presentation.begin_frame(&crate::data::config::Config::default());
                 tiles[2].render(
                     frame,
                     &mut presentation,

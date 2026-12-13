@@ -17,21 +17,52 @@ use super::tracks::artist_name_segments;
 use crate::data::config::Config;
 use crate::data::theme_loader::ThemeLoader;
 use crate::status;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hash;
-use std::hash::Hasher;
+use crate::tmplayer::FullscreenPlaylistItemSeed;
+use crate::tmplayer::FullscreenTrackSeed;
+use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Clone)]
-pub(crate) struct FullscreenPlaybackSnapshot {
-    pub(crate) queue: Vec<PlaybackTrack>,
-    pub(crate) playlist_cover: Option<std::sync::Arc<[u8]>>,
+#[derive(Debug)]
+pub(crate) struct FullscreenPlaybackSnapshot<'a> {
+    pub(crate) queue: &'a [PlaybackTrack],
+    pub(crate) playlist_cover: Option<Arc<[u8]>>,
     pub(crate) current_index: Option<usize>,
-    pub(crate) now_playing: Option<PlaybackTrack>,
+    pub(crate) now_playing: Option<&'a PlaybackTrack>,
     pub(crate) now_playing_liked: bool,
     pub(crate) state: PlaybackRuntimeState,
     pub(crate) repeat_mode: PlaybackRepeatMode,
     pub(crate) position: Duration,
+}
+
+impl From<&PlaybackTrack> for FullscreenPlaylistItemSeed {
+    fn from(track: &PlaybackTrack) -> Self {
+        Self {
+            id: Some(track.song_id.clone()),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            duration: Duration::from_millis(track.duration_ms.max(0) as u64),
+        }
+    }
+}
+
+impl PlaybackTrack {
+    pub(crate) fn fullscreen_track_seed(
+        &self,
+        playlist_index: Option<usize>,
+        liked: bool,
+    ) -> FullscreenTrackSeed {
+        FullscreenTrackSeed {
+            playlist_index,
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            duration: Duration::from_millis(self.duration_ms.max(0) as u64),
+            liked,
+            cover: self.cover.clone(),
+            lyrics: self.lyrics.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -65,17 +96,18 @@ impl App {
         self.sync_mpris_exposure();
         // 全屏页不跑宿主主循环，收藏的派发/收敛要在这里推进。
         self.tick_like_sync();
+        self.tick_home_recommendations();
         // 下载结果与图标状态同理（全屏页也能发起下载）。
         self.tick_download();
         self.sync_analysis_demand();
         super::trim_allocator_periodically();
     }
 
-    pub(crate) fn fullscreen_playback_snapshot(&self) -> FullscreenPlaybackSnapshot {
+    pub(crate) fn fullscreen_playback_snapshot(&self) -> FullscreenPlaybackSnapshot<'_> {
         FullscreenPlaybackSnapshot {
-            queue: self.playback.playback_queue.clone(),
+            queue: &self.playback.playback_queue,
             current_index: self.playback.playback_index,
-            now_playing: self.playback.now_playing.clone(),
+            now_playing: self.playback.now_playing.as_ref(),
             now_playing_liked: self.playback.now_playing_liked,
             playlist_cover: self.playback.fullscreen_playlist_cover(),
             state: self.playback.playback_state,
@@ -100,44 +132,7 @@ impl App {
     }
 
     pub(crate) fn fullscreen_metadata_signature(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.playback.playback_queue.len().hash(&mut hasher);
-        self.playback
-            .playback_queue_cover
-            .as_ref()
-            .map(|cover| cover.len())
-            .unwrap_or(0)
-            .hash(&mut hasher);
-
-        for track in &self.playback.playback_queue {
-            track.song_id.hash(&mut hasher);
-            track.duration_ms.hash(&mut hasher);
-        }
-
-        if let Some(track) = self.playback.now_playing.as_ref() {
-            track.song_id.hash(&mut hasher);
-            track.duration_ms.hash(&mut hasher);
-            track
-                .cover
-                .as_ref()
-                .map(|v| v.len())
-                .unwrap_or(0)
-                .hash(&mut hasher);
-            match track.lyrics.as_ref() {
-                Some(lines) => {
-                    lines.len().hash(&mut hasher);
-                    for line in lines {
-                        line.start_ms.hash(&mut hasher);
-                        line.text.len().hash(&mut hasher);
-                        line.words.len().hash(&mut hasher);
-                        line.translation.as_ref().map(String::len).hash(&mut hasher);
-                    }
-                }
-                None => 0usize.hash(&mut hasher),
-            }
-        }
-
-        hasher.finish()
+        self.playback.playback_queue.revision()
     }
 
     pub(crate) async fn fullscreen_toggle_play_pause(&mut self) {
@@ -300,10 +295,6 @@ impl App {
     }
 
     pub(crate) async fn fullscreen_apply_config_sync(&mut self, mut config: Config) {
-        config.audio_quality = config.audio_quality.clamp_for_vip(self.vip_audio_unlocked);
-        config.download_audio_quality = config
-            .download_audio_quality
-            .clamp_for_vip(self.vip_audio_unlocked);
         config.page_lyrics_pos_x = config.page_lyrics_pos_x.clamp(0.0, 1.0);
         config.page_lyrics_pos_y = config.page_lyrics_pos_y.clamp(0.0, 1.0);
         config.lyric_frame_divisor = config.lyric_frame_divisor.clamp(1, 8);
@@ -347,14 +338,8 @@ impl App {
                 self.clear_playback_memory();
             }
         }
-        if recommendations_changed
-            && self.page != Page::Login
-            && let Err(error) = self.load_home_recommendations().await
-        {
-            status::error(format!(
-                "{}: {error}",
-                self.lang_text("推荐歌单刷新失败", "Failed to refresh home recommendations"),
-            ));
+        if recommendations_changed && !matches!(self.page, Page::Login | Page::Loading) {
+            self.refresh_home_recommendations();
         }
     }
 
@@ -368,24 +353,12 @@ impl App {
             .playback
             .playback_queue
             .iter()
-            .map(|track| crate::tmplayer::FullscreenPlaylistItemSeed {
-                id: Some(track.song_id.clone()),
-                title: track.title.clone(),
-                artist: track.artist.clone(),
-                album: track.album.clone(),
-                duration: Duration::from_millis(track.duration_ms.max(0) as u64),
-            })
+            .map(FullscreenPlaylistItemSeed::from)
             .collect();
         if bootstrap.playlist.is_empty() {
             bootstrap
                 .playlist
-                .push(crate::tmplayer::FullscreenPlaylistItemSeed {
-                    id: Some(now.song_id.clone()),
-                    title: now.title.clone(),
-                    artist: now.artist.clone(),
-                    album: now.album.clone(),
-                    duration: Duration::from_millis(now.duration_ms.max(0) as u64),
-                });
+                .push(FullscreenPlaylistItemSeed::from(now));
         }
 
         let active_idx = self
@@ -395,16 +368,8 @@ impl App {
             .min(bootstrap.playlist.len().saturating_sub(1));
         bootstrap.current_index = Some(active_idx);
         bootstrap.playlist_cover = self.playback.fullscreen_playlist_cover();
-        bootstrap.current_track = Some(crate::tmplayer::FullscreenTrackSeed {
-            playlist_index: Some(active_idx),
-            title: now.title.clone(),
-            artist: now.artist.clone(),
-            album: now.album.clone(),
-            duration: Duration::from_millis(now.duration_ms.max(0) as u64),
-            liked: self.playback.now_playing_liked,
-            cover: now.cover.clone(),
-            lyrics: now.lyrics.clone(),
-        });
+        bootstrap.current_track =
+            Some(now.fullscreen_track_seed(Some(active_idx), self.playback.now_playing_liked));
         bootstrap
     }
 }

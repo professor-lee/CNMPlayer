@@ -2,12 +2,14 @@ use super::theme::{ColorCapability, Theme};
 use crate::app::App;
 use crate::app::Overlay;
 use crate::app::input_controller::HitRect;
-use crate::data::config::{AudioQuality, BarChannels, BarNumber, Language, VisualizeMode};
+use crate::data::config::{
+    AudioQuality, BarChannels, BarNumber, DownloadQuality, Language, VisualizeMode,
+};
 use crate::data::keymap::{self, KeyRow, KeyView};
-use crate::tmplayer::data::about::{BrailleImage, about_info};
+use crate::tmplayer::data::about::{BrailleImage, about_info, about_version_line};
 use crate::tmplayer::ui::borders::SOLID_BORDER;
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
@@ -222,7 +224,7 @@ fn draw_general_settings(frame: &mut Frame, app: &mut App, inner: Rect) {
         format!(
             "{}: {}",
             l(app, "图像协议", "Image Protocol"),
-            app.config.graphics_protocol.display_name()
+            app.config.cover_protocol().display_name()
         ),
         format!(
             "{}: {}",
@@ -400,7 +402,10 @@ fn draw_playback_settings(frame: &mut Frame, app: &mut App, inner: Rect) {
         format!(
             "{}: {}",
             l(app, "音质", "Audio Quality"),
-            audio_quality_label(app, app.config.audio_quality)
+            audio_quality_label(
+                app.config.language,
+                app.config.playback_quality(app.vip_audio_unlocked)
+            )
         ),
         format!(
             "{}: {}",
@@ -568,7 +573,11 @@ fn draw_download_settings(frame: &mut Frame, app: &mut App, inner: Rect) {
     let surface = app.theme.color_surface();
 
     let selected = app.settings.download_selected;
-    let quality = audio_quality_label(app, app.config.download_audio_quality);
+    let quality = download_quality_label(
+        app.config.language,
+        app.config.download_audio_quality,
+        app.vip_audio_unlocked,
+    );
     let path_prefix = format!("{}: ", l(app, "下载路径", "Download Path"));
     let path_display = app.download_display_path();
     let reset_label = if app.settings.download_reset_armed {
@@ -985,6 +994,7 @@ fn draw_about_version(frame: &mut Frame, app: &App, area: Rect) {
     #[cfg(feature = "easter-egg")]
     if app.about_egg.phase == crate::app::about::EasterEggPhase::Active {
         use crate::render::mascot;
+        use ratatui::layout::Alignment;
 
         frame.render_widget(
             Paragraph::new(mascot::MASCOT_CAPTION)
@@ -999,15 +1009,12 @@ fn draw_about_version(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let info = about_info();
     frame.render_widget(
-        Paragraph::new(format!("v{}", info.version))
-            .alignment(Alignment::Center)
-            .style(
-                Style::default()
-                    .fg(app.theme.color_subtext())
-                    .bg(app.theme.color_surface()),
-            ),
+        Paragraph::new(about_version_line(app.theme.color_accent())).style(
+            Style::default()
+                .fg(app.theme.color_subtext())
+                .bg(app.theme.color_surface()),
+        ),
         area,
     );
 }
@@ -1405,8 +1412,22 @@ fn base_bg_style(app: &App) -> Style {
         .bg(app.theme.color_surface())
 }
 
-fn audio_quality_label(app: &App, quality: AudioQuality) -> &'static str {
-    match app.config.language {
+pub(crate) fn download_quality_label(
+    lang: Language,
+    quality: DownloadQuality,
+    vip: bool,
+) -> &'static str {
+    match quality {
+        DownloadQuality::Follow => match lang {
+            Language::Zh => "跟随播放音质",
+            Language::En => "Follow playback quality",
+        },
+        DownloadQuality::Fixed(level) => audio_quality_label(lang, level.clamp_for_vip(vip)),
+    }
+}
+
+pub(crate) fn audio_quality_label(lang: Language, quality: AudioQuality) -> &'static str {
+    match lang {
         Language::Zh => match quality {
             AudioQuality::Standard => "标准",
             AudioQuality::Higher => "较高",

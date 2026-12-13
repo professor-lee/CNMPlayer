@@ -10,11 +10,10 @@
 //! 控制中心显示的应用名称与图标由系统按进程（应用包）决定，没有公开接口可改，所以不使用
 //! identity（`mpris_name`）；macOS 的通用设置里也不显示这一项。
 
-use super::MprisControlEvent;
-use super::MprisSyncPayload;
-use super::PlaybackRuntimeState;
-use super::PlaybackTrack;
+use super::{ControlSender, MetadataUpdate, MprisControlEvent, MprisSyncPayload, PendingSnapshot};
+use crate::app::playback_controller::{PlaybackRuntimeState, PlaybackTrack};
 use crate::data::config::CacheConfig;
+use crate::render::wake::WakeSignal;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -36,7 +35,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 thread_local! {
     /// 只在主线程上读写。
@@ -44,6 +43,7 @@ thread_local! {
 }
 
 pub struct MprisBridge {
+    pending: PendingSnapshot,
     event_rx: Receiver<MprisControlEvent>,
 }
 
@@ -53,8 +53,9 @@ impl MprisBridge {
         _cache_root: &Path,
         _cache_policy: &CacheConfig,
         _identity: std::sync::Arc<String>,
+        wake: WakeSignal,
     ) -> Self {
-        let (event_tx, event_rx) = mpsc::channel::<MprisControlEvent>();
+        let (event_tx, event_rx) = ControlSender::channel(wake);
         DispatchQueue::main().exec_async(move || {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
@@ -62,11 +63,21 @@ impl MprisBridge {
             let session = Session::new(mtm, event_tx);
             SESSION.with_borrow_mut(|slot| *slot = Some(session));
         });
-        Self { event_rx }
+        Self {
+            pending: PendingSnapshot::default(),
+            event_rx,
+        }
     }
 
     pub fn update(&self, payload: MprisSyncPayload) {
+        if !self.pending.push(payload) {
+            return;
+        }
+        let pending = self.pending.clone();
         DispatchQueue::main().exec_async(move || {
+            let Some(payload) = pending.take() else {
+                return;
+            };
             SESSION.with_borrow_mut(|slot| {
                 if let Some(session) = slot {
                     session.apply(payload);
@@ -107,7 +118,7 @@ struct TrackInfo {
 }
 
 impl Session {
-    fn new(_mtm: MainThreadMarker, events: Sender<MprisControlEvent>) -> Self {
+    fn new(_mtm: MainThreadMarker, events: ControlSender) -> Self {
         // SAFETY: 主线程上取共享的命令中心与信息中心。
         let (commands, center) = unsafe {
             (
@@ -165,8 +176,13 @@ impl Session {
     }
 
     fn apply(&mut self, payload: MprisSyncPayload) {
-        if let Some(track) = payload.track {
-            self.set_track(&track);
+        match payload.metadata {
+            MetadataUpdate::Unchanged => {}
+            MetadataUpdate::Set(track) => self.set_track(&track),
+            MetadataUpdate::Clear => {
+                self.clear();
+                return;
+            }
         }
         let Some(track) = &self.track else {
             return;
@@ -223,6 +239,16 @@ impl Session {
         }
     }
 
+    fn clear(&mut self) {
+        self.track = None;
+        // SAFETY: 主线程上清空共享的信息中心，同时释放旧曲目和封面缓存。
+        unsafe {
+            self.center.setNowPlayingInfo(None);
+            self.center
+                .setPlaybackState(MPNowPlayingPlaybackState::Stopped);
+        }
+    }
+
     fn set_track(&mut self, track: &PlaybackTrack) {
         let cover = track.cover.clone().filter(|bytes| !bytes.is_empty());
         // 同一张封面不重复解码：曲目元数据变化（如歌词到达）时封面通常不变。
@@ -252,12 +278,7 @@ impl Drop for Session {
                 command.setEnabled(false);
             }
         }
-        // SAFETY: 主线程上清空共享的信息中心。
-        unsafe {
-            self.center.setNowPlayingInfo(None);
-            self.center
-                .setPlaybackState(MPNowPlayingPlaybackState::Stopped);
-        }
+        self.clear();
     }
 }
 

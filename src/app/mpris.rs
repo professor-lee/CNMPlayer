@@ -1,4 +1,5 @@
 use super::App;
+use super::mpris_bridge::MetadataUpdate;
 use super::mpris_bridge::MprisControlEvent;
 use super::mpris_bridge::MprisSyncPayload;
 use super::playback_controller::PlaybackRuntimeState;
@@ -86,6 +87,9 @@ impl MprisName {
 fn mpris_metadata_signature(track: &PlaybackTrack) -> u64 {
     let mut hasher = DefaultHasher::new();
     track.song_id.hash(&mut hasher);
+    track.title.hash(&mut hasher);
+    track.artist.hash(&mut hasher);
+    track.album.hash(&mut hasher);
     track.duration_ms.hash(&mut hasher);
     track
         .cover
@@ -111,6 +115,18 @@ fn mpris_metadata_signature(track: &PlaybackTrack) -> u64 {
         .unwrap_or(0)
         .hash(&mut hasher);
     hasher.finish()
+}
+
+fn metadata_update(last: &mut Option<u64>, track: Option<&PlaybackTrack>) -> MetadataUpdate {
+    let signature = track.map(mpris_metadata_signature);
+    if *last == signature {
+        return MetadataUpdate::Unchanged;
+    }
+    *last = signature;
+    match track {
+        Some(track) => MetadataUpdate::Set(track.clone()),
+        None => MetadataUpdate::Clear,
+    }
 }
 
 impl App {
@@ -196,39 +212,39 @@ impl App {
                 .map(|track| track.title.as_str()),
         );
         let now = Instant::now();
-        let signature = self
-            .playback
-            .now_playing
-            .as_ref()
-            .map(mpris_metadata_signature)
-            .unwrap_or(0);
-
-        let metadata_changed = self.mpris_last_signature != Some(signature);
-        let playback_changed = self.mpris_last_playback != self.playback.playback_state;
+        let track = self.playback.now_playing.as_ref();
+        let metadata = metadata_update(&mut self.mpris_last_signature, track);
+        let playback = if track.is_some() {
+            self.playback.playback_state
+        } else {
+            PlaybackRuntimeState::Stopped
+        };
+        let playback_changed = self.mpris_last_playback != playback;
         let periodic_tick =
             now.duration_since(self.mpris_last_sync_at) >= Duration::from_millis(900);
 
-        if !metadata_changed && !playback_changed && !identity_changed && !periodic_tick {
+        if matches!(metadata, MetadataUpdate::Unchanged)
+            && !playback_changed
+            && !identity_changed
+            && !periodic_tick
+        {
             return;
         }
 
         let payload = MprisSyncPayload {
             identity: self.mpris_name.identity.clone(),
-            playback: self.playback.playback_state,
-            position: self.playback_position(),
-            track: if metadata_changed {
-                self.playback.now_playing.clone()
+            playback,
+            position: if track.is_some() {
+                self.playback_position()
             } else {
-                None
+                Duration::ZERO
             },
+            metadata,
         };
 
         self.mpris_bridge.update(payload);
         self.mpris_last_sync_at = now;
-        self.mpris_last_playback = self.playback.playback_state;
-        if metadata_changed {
-            self.mpris_last_signature = Some(signature);
-        }
+        self.mpris_last_playback = playback;
     }
 }
 

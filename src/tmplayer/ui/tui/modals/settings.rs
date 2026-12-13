@@ -147,7 +147,7 @@ pub(in crate::tmplayer::ui::tui) fn render_general_settings_modal(
         format!(
             "{}: {}",
             lang_text(app, "图像协议", "Image Protocol"),
-            app.config.graphics_protocol.display_name()
+            app.config.cover_protocol().display_name()
         ),
         format!(
             "{}: {}",

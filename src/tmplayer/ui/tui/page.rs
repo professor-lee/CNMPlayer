@@ -104,26 +104,36 @@ pub(super) fn draw_page_reveal_with_snapshot<B: ratatui::backend::Backend>(
     } else {
         size
     };
+    let format = crate::render::cover_pipeline::Format::from_config(&app.config);
+    let graphical = format.protocol != crate::data::config::GraphicsProtocol::Off;
     covers.begin_frame();
-    if app.config.graphics_protocol == crate::data::config::GraphicsProtocol::Halfblocks {
+    if graphical {
         let content = info_panel::cover_content_rect(info_panel::layout(left, size.width).cover);
         if let Some(anim) = &app.cover_anim {
             for snapshot in [&anim.from, &anim.to] {
                 if let (Some(bytes), Some(hash)) = (snapshot.cover.as_deref(), snapshot.cover_hash)
                 {
-                    covers.request_bytes(cover_key(content, hash), bytes, ImagePhase::Moving);
+                    covers.request_bytes(
+                        cover_key(content, hash, format),
+                        bytes,
+                        ImagePhase::Moving,
+                    );
                 }
             }
         } else if let (Some(bytes), Some(hash)) = (
             app.player.track.cover.as_deref(),
             app.player.track.cover_hash,
         ) {
-            covers.request_bytes(cover_key(content, hash), bytes, ImagePhase::Stable);
+            covers.request_bytes(cover_key(content, hash, format), bytes, ImagePhase::Stable);
         }
         let sidebar_cover = playlist_panel::compute_layout(left, app).cover_rect;
         if let (Some(bytes), Some(hash)) = (app.playlist_cover.as_deref(), app.playlist_cover_hash)
         {
-            covers.request_bytes(cover_key(sidebar_cover, hash), bytes, ImagePhase::Stable);
+            covers.request_bytes(
+                cover_key(sidebar_cover, hash, format),
+                bytes,
+                ImagePhase::Stable,
+            );
         }
     }
     covers.end_frame();
@@ -150,6 +160,7 @@ pub(super) fn draw_page_reveal_with_snapshot<B: ratatui::backend::Backend>(
                 size,
             );
             slide_page_from_bottom(f.buffer_mut(), progress, host_snapshot);
+            covers.compose(f.buffer_mut());
             return;
         }
 
@@ -233,15 +244,13 @@ pub(super) fn draw_page_reveal_with_snapshot<B: ratatui::backend::Backend>(
         }
         f.render_widget(ratatui::widgets::Block::default().style(base_style), size);
 
-        let halfblocks =
-            app.config.graphics_protocol == crate::data::config::GraphicsProtocol::Halfblocks;
         info_panel::render(f, left, size.width, app);
         if show_right {
             visual_panel::render(f, lyric_row, spectrum_row, app);
         }
-        if halfblocks {
+        if graphical {
             // Song cells remain behind the drawer; translation only clips cells.
-            paint_halfblock_cover(f.buffer_mut(), covers, info_l.cover, app);
+            paint_song_cover(f.buffer_mut(), covers, info_l.cover, app);
         }
 
         let pl_layout = playlist_panel::compute_layout(left, app);
@@ -255,15 +264,15 @@ pub(super) fn draw_page_reveal_with_snapshot<B: ratatui::backend::Backend>(
                 sidebar.buffer.reset();
                 let surface = Style::default().bg(app.theme.color_surface());
                 sidebar.buffer.set_style(left, surface);
-                playlist_panel::render(&mut sidebar.buffer, left, app, !halfblocks);
-                if halfblocks && let Some(hash) = app.playlist_cover_hash {
+                playlist_panel::render(&mut sidebar.buffer, left, app, !graphical);
+                if graphical && let Some(hash) = app.playlist_cover_hash {
                     covers.paint(
                         &mut sidebar.buffer,
                         pl_layout.cover_rect,
                         pl_layout.cover_rect,
                         0,
                         0,
-                        cover_key(pl_layout.cover_rect, hash),
+                        cover_key(pl_layout.cover_rect, hash, format),
                     );
                 }
                 // Keep the left frame above moving content, on the drawer's surface color.
@@ -316,7 +325,9 @@ pub(super) fn draw_page_reveal_with_snapshot<B: ratatui::backend::Backend>(
         // Draw at the final geometry, then move the whole page as one drawer.
         // Cover preparation and cache keys are independent of this screen offset.
         slide_page_from_bottom(f.buffer_mut(), progress, host_snapshot);
+        covers.compose(f.buffer_mut());
     })?;
+    covers.layer.flush(terminal.backend_mut(), None)?;
     Ok(layout_out)
 }
 
@@ -354,16 +365,21 @@ pub(super) fn slide_page_from_bottom(
     }
 }
 
-fn paint_halfblock_cover(
+fn paint_song_cover(
     target: &mut ratatui::buffer::Buffer,
     covers: &CoverPipeline,
     cover: Rect,
     app: &AppState,
 ) {
+    let format = crate::render::cover_pipeline::Format::from_config(&app.config);
     let paint_border = |target: &mut Buffer, dx: i16, hash: u64| {
         if !app.config.album_border
             || covers
-                .frame(cover_key(info_panel::cover_content_rect(cover), hash))
+                .frame(cover_key(
+                    info_panel::cover_content_rect(cover),
+                    hash,
+                    format,
+                ))
                 .is_none()
         {
             return;
@@ -408,7 +424,14 @@ fn paint_halfblock_cover(
             if let (Some(bytes), Some(hash)) = (snapshot.cover.as_deref(), snapshot.cover_hash) {
                 let _ = bytes;
                 paint_border(target, dx, hash);
-                covers.paint(target, content, cover, dx, 0, cover_key(content, hash));
+                covers.paint(
+                    target,
+                    content,
+                    cover,
+                    dx,
+                    0,
+                    cover_key(content, hash, format),
+                );
             }
         }
     } else if let (Some(bytes), Some(hash)) = (
@@ -417,14 +440,26 @@ fn paint_halfblock_cover(
     ) {
         let _ = bytes;
         paint_border(target, 0, hash);
-        covers.paint(target, content, cover, 0, 0, cover_key(content, hash));
+        covers.paint(
+            target,
+            content,
+            cover,
+            0,
+            0,
+            cover_key(content, hash, format),
+        );
     }
 }
 
-pub(super) fn cover_key(area: Rect, hash: u64) -> CoverKey {
+pub(super) fn cover_key(
+    area: Rect,
+    hash: u64,
+    format: crate::render::cover_pipeline::Format,
+) -> CoverKey {
     CoverKey {
         hash,
         width: area.width,
         height: area.height,
+        format,
     }
 }

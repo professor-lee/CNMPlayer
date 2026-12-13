@@ -2,6 +2,7 @@ use super::App;
 use super::api::ApiState;
 use super::cache_maintenance::CacheMaintenance;
 use super::latest_fetch;
+use super::playback_controller::PlaybackQueue;
 use super::playback_controller::PlaybackTrack;
 use crate::data::atomic_file::write_atomic;
 use crate::data::persistence::PersistenceHandle;
@@ -241,7 +242,7 @@ fn apply_lyric_result(
     generation: u64,
     inflight_song_id: &mut Option<String>,
     now_playing: &mut Option<PlaybackTrack>,
-    queue: &mut [PlaybackTrack],
+    queue: &mut PlaybackQueue,
     index: Option<usize>,
 ) {
     if result.generation != generation {
@@ -260,7 +261,8 @@ fn apply_lyric_result(
         return;
     };
     now.lyrics = Some(lyrics.clone());
-    if let Some(slot) = index.and_then(|index| queue.get_mut(index))
+    let tracks = queue.edit();
+    if let Some(slot) = index.and_then(|index| tracks.get_mut(index))
         && slot.song_id == result.song_id
     {
         slot.lyrics = Some(lyrics);
@@ -336,7 +338,7 @@ impl App {
         };
         if result.song_id.is_empty() {
             if self.playback.playback_queue_cover_url.as_deref() == Some(result.url.as_str()) {
-                self.playback.playback_queue_cover = Some(bytes);
+                self.playback.playback_queue.set_cover(Some(bytes));
                 self.playback.playback_queue_cover_url = Some(result.url);
             }
             return;
@@ -354,8 +356,9 @@ impl App {
         if let Some(now_mut) = self.playback.now_playing.as_mut() {
             now_mut.cover = Some(bytes.clone());
         }
+        let tracks = self.playback.playback_queue.edit();
         if let Some(index) = self.playback.playback_index
-            && let Some(slot) = self.playback.playback_queue.get_mut(index)
+            && let Some(slot) = tracks.get_mut(index)
         {
             slot.cover = Some(bytes);
         }
@@ -404,16 +407,17 @@ impl App {
     }
 
     fn maybe_schedule_queue_cover_fetch(&mut self) {
-        let Some(url) = self.playback.playback_queue_cover_url.clone() else {
-            self.playback.playback_queue_cover = None;
+        let Some(url) = self.playback.playback_queue_cover_url.as_deref() else {
+            self.playback.playback_queue.set_cover(None);
             return;
         };
-        let url = url.trim().to_string();
+        let url = url.trim();
         if url.is_empty() {
-            self.playback.playback_queue_cover = None;
+            self.playback.playback_queue.set_cover(None);
             return;
         }
-        if self.playback.playback_queue_cover.is_some() || self.cover_fetch_inflight_url.is_some() {
+        if self.playback.playback_queue.cover().is_some() || self.cover_fetch_inflight_url.is_some()
+        {
             return;
         }
         let now = Instant::now();
@@ -422,6 +426,7 @@ impl App {
         }) {
             return;
         }
+        let url = url.to_owned();
         let generation = self.cover_fetch_generation.wrapping_add(1);
         if self
             .cover_fetch_tx
@@ -523,7 +528,9 @@ impl App {
         let cover_cache_dir = &self.cover_cache_dir;
         let persistence = &self.persistence;
         let maintenance = &self.cache_maintenance;
-        for (idx, track) in self.playback.playback_queue.iter_mut().enumerate() {
+        // 每次切歌都在此提交一次变更，即使两首歌的 ID、时长和封面大小相同。
+        let tracks = self.playback.playback_queue.edit();
+        for (idx, track) in tracks.iter_mut().enumerate() {
             if idx == current_index {
                 continue;
             }

@@ -1,8 +1,11 @@
+use crate::data::persistence::{PersistenceKey, PersistenceWorker};
 use crate::data::{assets, atomic_file};
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -67,23 +70,55 @@ pub fn load_cookie() -> Result<Option<String>> {
     Ok(Some(cookie))
 }
 
-pub fn save_cookie(cookie: &str) -> Result<()> {
-    let path = session_path();
+/// Only the persistence thread accesses the last successful snapshot. Comparing
+/// here also handles A → B → A when B is already being written or was coalesced.
+pub(crate) struct SessionArchive {
+    saved: Arc<Mutex<Option<String>>>,
+}
+
+impl SessionArchive {
+    pub(crate) fn new(saved: Option<String>) -> Self {
+        Self {
+            saved: Arc::new(Mutex::new(saved)),
+        }
+    }
+
+    pub(crate) fn submit(&self, worker: &PersistenceWorker, cookie: Option<String>) {
+        let saved = self.saved.clone();
+        let _ = worker.enqueue_latest(PersistenceKey::Session, move || {
+            sync_cookie(&mut saved.lock(), cookie, &session_path())
+        });
+    }
+}
+
+fn sync_cookie(saved: &mut Option<String>, next: Option<String>, path: &Path) -> Result<()> {
+    if let Some(cookie) = next.as_deref() {
+        if *saved == next {
+            return Ok(());
+        }
+        save_cookie(path, cookie)?;
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("remove {}", path.display())),
+        }
+    }
+    *saved = next;
+    Ok(())
+}
+
+fn save_cookie(path: &Path, cookie: &str) -> Result<()> {
     let record = SessionRecord {
         cookie: cookie.to_string(),
         updated_at: now_unix(),
     };
     let raw = toml::to_string_pretty(&record).context("serialize session cookie")?;
-    atomic_file::write_atomic_with_mode(&path, raw.as_bytes(), Some(0o600))
+    atomic_file::write_atomic_with_mode(path, raw.as_bytes(), Some(0o600))
 }
 
-pub fn clear_cookie() -> Result<()> {
-    let path = session_path();
-    if path.is_file() {
-        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod tests;
 
 fn session_path() -> PathBuf {
     assets::resolve_asset_path(Path::new("auth/session.toml"))

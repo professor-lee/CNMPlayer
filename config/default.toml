@@ -3,7 +3,7 @@
 theme = "frappe"
 ui_fps = 60
 visualize = "bars"
-transparent_background = true
+transparent_background = false
 album_border = true
 graphics_protocol = "halfblocks"
 bars_gap = false
@@ -27,8 +27,8 @@ lyric_translation = false
 # 只影响动画采样粒度，不改变界面重绘频率。
 lyric_frame_divisor = 2
 audio_quality = "exhigh"
-# 下载音质（可选值与 audio_quality 一致，按 VIP 权限放开）。
-download_audio_quality = "exhigh"
+# 下载音质：follow 跟随播放音质，或指定与 audio_quality 相同的固定档位。
+download_audio_quality = "follow"
 # 下载目录（绝对路径，默认 <系统音乐目录>/cnmplayer/；没有音乐目录时回退 ~/Music/cnmplayer/）。
 # download_path = "/home/user/Music/cnmplayer"
 playback_memory = false
@@ -76,7 +76,7 @@ keybind_private_roam_mode = "M"
 # 自动清理策略：size (按容量) | age (按时间) | both (同时满足)
 clean_strategy = "both"
 
-# 缓存最大容量 (单位: MB)，超过后按 LRU 删除旧文件
+# 缓存最大容量 (单位: MB)，超过后优先删除修改时间最早的文件
 max_size_mb = 500
 
 # 缓存有效期 (单位: 天)，超过该时间的缓存文件将被清理

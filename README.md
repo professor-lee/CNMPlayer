@@ -108,9 +108,10 @@ Artists and playlists are capped at the 5 most relevant hits and never paginate;
 
 - Songs are saved to `cnmplayer/` inside the system music directory (`download_path` overrides it; falls back to `~/Music/cnmplayer/`)
 - Entry points: the download button on single-song rows in the host, the button left of the heart on the fullscreen title row, `Ctrl+Alt+D` (host) and `Ctrl+D` (fullscreen); pressing again cancels the download and removes the partial file
-- One download runs at a time; extra requests queue up and run in order
+- Downloads run in order, one at a time. Each attempt uses its own temporary file and never replaces an existing destination. A transfer that receives no audio data for 15 seconds is retried, up to three attempts in total.
 - File name is `Title - Artist - Album.<mp3|flac>`, with tags written in: title, artists, album, track number, date, embedded cover and lyrics (Vorbis Comment for lossless, ID3v2 for mp3)
-- Download quality and path live in the "Download Settings" page: an absolute path enables downloads; an empty value or the literal `Null` disables them (the download buttons disappear and the quality row greys out)
+- Download Settings defaults to “Follow playback quality”. Each download uses the playback quality selected when you request it. You can choose a fixed quality instead. Existing fixed settings are preserved; restoring defaults switches back to following playback.
+- Use an absolute download path. An empty value or the literal `Null` disables downloads (the download buttons disappear and the quality row greys out).
 
 ### Visualization
 
@@ -150,24 +151,23 @@ Entering the mode closes the sidebar and any open overlay. Settings, the search 
 
 ## Installation
 
-### Install with curl
+### Install with curl or irm
 
-Linux and macOS, from an empty directory:
+Linux and macOS:
 
 ```sh
-curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh -o cnmplayer-install.sh && sh cnmplayer-install.sh
+curl -fsSL https://cnmplayer.professorlee.work/install.sh | sh
 ```
 
-Windows PowerShell (5.1 or later), from an empty directory; no Git Bash or WSL needed:
+Windows PowerShell 5.1 or PowerShell 7:
 
 ```powershell
-curl.exe -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -o cnmplayer-install.ps1
-if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
+irm https://cnmplayer.professorlee.work/install.ps1 | iex
 ```
 
-You can inspect the downloaded script before running it. It installs for the current user without changing `PATH`; follow the path hint it prints. Set `CNMPLAYER_VERSION` to an exact release tag or `CNMPLAYER_INSTALL_DIR` to choose a binary directory. To upgrade, run the installer again. It checks the archive against `SHA256SUMS` from the same tag. If PowerShell policy disallows scripts, use the ZIP below instead.
+These commands run the hosted scripts directly. You can inspect the [Unix](https://cnmplayer.professorlee.work/install.sh) and [PowerShell](https://cnmplayer.professorlee.work/install.ps1) scripts first. Both install for the current user and verify the downloaded archive against `SHA256SUMS` from the same GitHub Release. To upgrade, run the command again. Set `CNMPLAYER_VERSION` to pin a release tag or `CNMPLAYER_INSTALL_DIR` to choose an installation directory.
 
-These release URLs become available with the first tag containing the [Unix](packaging/install.sh) and [Windows](packaging/install.ps1) installers. Older releases (including `v0.7.5`) only provide Linux archives; the Unix installer can install those as well.
+On Windows the installer adds its directory to your user `PATH` and the current PowerShell session, without changing the system `PATH`. Run `cnmplayer` immediately. If your environment restricts scripts, use the ZIP below. Linux and macOS leave `PATH` unchanged and print a hint if needed.
 
 ### Arch Linux (AUR)
 
@@ -212,16 +212,16 @@ sudo apt install -y build-essential cmake pkg-config \
 
 `libchafa-dev` must be chafa ≥ 1.8.0 (the image renderer probes it through `pkg-config`), and `libclang-dev` plus `libpipewire-0.3-dev` are needed because the PipeWire audio backend generates bindings at build time. `libasound2-dev` is a build-time requirement only: `cpal` compiles its ALSA backend unconditionally on Linux, while playback itself goes through PipeWire.
 
-On Windows, `cargo build --release` needs the Rust MSVC toolchain and linker. chafa is not used there (cover art uses halfblocks), TLS uses SChannel and audio uses WASAPI.
+On Windows, `cargo build --release` needs the Rust MSVC toolchain and linker. Halfblocks do not use chafa. TLS uses SChannel and audio uses WASAPI.
 
-On macOS, `cargo build --release` needs Rust and the Xcode Command Line Tools. Cover art uses halfblocks, TLS uses the Security framework and audio uses CoreAudio.
+On macOS, `cargo build --release` needs Rust and the Xcode Command Line Tools. Halfblocks do not use chafa. TLS uses the Security framework and audio uses CoreAudio.
 
 ### Requirements
 
 - Linux with PipeWire for audio (the ALSA backend is deprecated), and the chafa shared library at runtime; macOS needs no extra runtime library
 - A Nerd Font is required for the playback and navigation icons; the application never guesses glyph availability from `TERM`
 
-When the system default output changes or disappears (for example, unplugging headphones), playback pauses and keeps its position. It does not resume on its own; press play to continue on the current output. On macOS, if no output is left at all, the system stops the output stream; pressing play once an output is back opens a new stream and continues from the same position (with no output it stays paused and reports that no audio output device is available). Only real output-stream failures stop playback; the failure is reported as an error (see below).
+When the default output changes or disappears, playback pauses and keeps its position. It does not resume automatically. Press play to continue on the current output. Windows and macOS reopen an invalidated stream on demand. If no device is available, playback stays paused. A fatal output error stops playback and is included in the error report.
 
 ## First Run and Asset Root
 
@@ -253,9 +253,9 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `theme` | `frappe` | Any theme key from `themes/*.toml` (20 built-ins, custom files picked up); a broken file falls back to the default |
 | `language` | `zh` | `zh`, `en` |
 | `visualize` | `bars` | `hidden` (shown as "Off" in settings), `lyrics` ("Lyrics"), `bars`, `oscilloscope`, `vector`; all visualizers are internal |
-| `transparent_background` | `true` | Use the terminal background |
+| `transparent_background` | `false` | Use the terminal background |
 | `album_border` | `true` | Border around the fullscreen cover |
-| `graphics_protocol` | `halfblocks` | `off` (ASCII art) or `halfblocks` (colored halfblock cover rendering; legacy `auto` / `sixel` / `kitty` / `iterm2` values load as this) |
+| `graphics_protocol` | `halfblocks` | `off` (character art), `halfblocks` (colored cells), `kitty`, `iterm2`, `sixel`. Legacy `auto` loads as halfblocks. |
 | `show_hints` | `true` | Hint line on the content pages and in the fullscreen page's panel border |
 | `page_lyrics` | `false` | Two-line lyrics overlay on the content pages |
 | `page_lyrics_drag` | `true` | Lyrics overlay can be dragged with the mouse |
@@ -270,8 +270,8 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `scrobble` | `false` | General Settings → Scrobble to NetEase: report each listen of 20 s or more (paused time excluded) to NetEase listening history when switching songs, when playback stops and on exit; may carry account risk-control risk |
 | `mpris_name` | `""` | General Settings → MPRIS Service Name (Linux only): plain text or `@play` for the current title (retained while paused); empty input or no current title uses `CNMPlayer`. Windows and macOS have no such row: SMTC takes the source name from the app registration and Control Center takes the app name from the process, so neither reads this value |
 | `default_opening_title` | `""` | Replaces the ASCII banner on the login and loading pages; supports `\n` |
-| `audio_quality` | `exhigh` | `standard`, `higher`, `exhigh`, `lossless`, `hires`, `jyeffect`, `sky`, `dolby`, `jymaster`; clamped to `exhigh` without VIP |
-| `download_audio_quality` | `exhigh` | Download quality: same option set as `audio_quality`, VIP-aware as well |
+| `audio_quality` | `exhigh` | `standard`, `higher`, `exhigh`, `lossless`, `hires`, `jyeffect`, `sky`, `dolby`, `jymaster`; capped at `exhigh` until VIP access is confirmed, without changing your preference |
+| `download_audio_quality` | `follow` | `follow` uses the playback quality. Any fixed `audio_quality` level is also accepted, subject to the same VIP limits. |
 | `download_path` | unset | Download directory (absolute; defaults to `<music dir>/cnmplayer/`, falling back to `~/Music/cnmplayer/`); an empty value or the literal `Null` (case-insensitive) disables downloads |
 | `playback_memory` | `false` | Persist and restore the queue, index and repeat mode |
 | `eq_bands_db` | 10 × `0.0` | EQ gains in dB, edited from the fullscreen EQ modal |
@@ -282,12 +282,12 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `ui_fps` | `60` | Positive integer cap for continuous UI animation on the host and the fullscreen page. Dirty input/content updates are submitted immediately; idle surfaces wake on a one-second heartbeat. Actual FPS depends on terminal speed and processing cost |
 | `cache.path` | unset | Cache directory override (defaults to the OS cache directory) |
 | `cache.clean_strategy` | `both` | `size`, `age`, `both` |
-| `cache.max_size_mb` | `500` | Size ceiling for the LRU pass |
+| `cache.max_size_mb` | `500` | Size limit; remove the oldest modified files first |
 | `cache.max_age_days` | `7` | Age limit for the TTL pass |
 | `cache.clean_on_startup` | `true` | Run the cleanup while starting |
 | `keybind_*` | see below | 26 rebindable shortcuts |
 
-Cleanup runs as an age pass followed by a size LRU pass, and only looks at files directly inside the directory.
+With `both`, cleanup applies the age limit first, then the size limit. Both use file modification time, not the last playback time, and consider only files directly in the cache directory.
 
 ## Keyboard Shortcuts
 
@@ -357,6 +357,7 @@ Keys that close a modal follow their slot: the settings modal closes on `keybind
 Login page:
 
 - `F1` refresh the QR code, `F2` account login, `F3` phone login
+- Expired QR codes refresh automatically. If that fails, the player waits 5 seconds before retrying. Press `F1` to refresh immediately or switch login methods to cancel the retry.
 - `Tab` / `Down` next field, `Shift+Tab` / `Up` previous field, `Enter` confirm or submit
 - `Q` quits while no username / password field is focused
 
@@ -391,10 +392,12 @@ Fullscreen page:
 
 ## Notes
 
-- There are no command line flags. The environment variables are `CNMPLAYER_ASSET_DIR` (asset root) and `COLORTERM` / `TERM` (color capability detection); on Windows, color detection also reads `WT_SESSION` (Windows Terminal), `TERM_PROGRAM` and `ConEmuANSI`, and defaults to true color when the console accepts VT sequences.
+- There are no CLI flags. `CNMPLAYER_ASSET_DIR` sets the asset root. Color detection uses `COLORTERM` and `TERM`, plus `WT_SESSION`, `TERM_PROGRAM` and `ConEmuANSI` on Windows.
+- Each launch checks GitHub for the latest stable release once during loading. The check times out after two seconds without retrying. Both Settings → About panels show a newer version at the bottom. No updates are downloaded or installed.
 - AUR packages are for Arch Linux. Media control is MPRIS on Linux, SMTC on Windows (Windows 10 1607 or later) and Now Playing on macOS; other platforms have none. On macOS the program body runs on a worker thread while the main thread runs the Cocoa event loop that Now Playing needs; the app adds no Dock icon and does not take focus from the terminal.
 - API responses and cover downloads have a 30-second deadline covering headers and the complete body; slow audio bodies stay cooperatively cancellable instead of imposing a total song-download deadline.
-- Cover art never falls back to ASCII art: at most a transient halfblock preview is shown while loading, and missing or failed artwork stays blank.
+- Startup checks `TERM_FEATURES`, terminal hints and live capability replies. Settings always offers Off and Halfblocks, plus native protocols available in this session. An unavailable choice falls back to Halfblocks, or Off on a plain console. Only an explicit change replaces the saved preference.
+- Color covers start with a coarse preview. Kitty requires Unicode image placeholders. iTerm2 and Sixel redraw visible regions around overlays. Multiplexer passthrough settings can limit graphics support.
 
 ## Tech Stack
 
@@ -404,7 +407,7 @@ Fullscreen page:
 - NetEase API client: [CRIA](https://github.com/alpaca-herd/cria) (crate `cria-api`, imported as `cria`), split out of this repository; see *Related Projects*
 - Playback: rodio + symphonia (mp3 / flac) over PipeWire (WASAPI on Windows, CoreAudio on macOS)
 - Metadata, artwork and download tags: image + qrcode + lofty
-- Image rendering: ratatui-image + chafa (built-in halfblocks on Windows and macOS)
+- Cover art: ratatui-image (chafa for halfblocks on Linux), Kitty, iTerm2 and Sixel
 - Visualization: internal Cava Rust spectrum port (realfft) fed by a shared playback PCM tap
 - System media control: mpris-server on Linux, SMTC through the `windows` crate on Windows, MPNowPlayingInfoCenter / MPRemoteCommandCenter through `objc2-media-player` on macOS
 - Fullscreen playback: embedded `src/tmplayer/` UI using host playback and shared configuration

@@ -108,9 +108,10 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 
 - 下载到系统音乐目录下的 `cnmplayer/`（`download_path` 可改；系统没有音乐目录时回退 `~/Music/cnmplayer/`）
 - 入口：主程序单曲行上的下载按钮、全屏页标题行爱心左侧的按钮、`Ctrl+Alt+D`（主程序）与 `Ctrl+D`（全屏页）；再按一次会取消下载并删掉半成品文件
-- 同一时间只跑一个下载任务，多次触发会排队依次执行
+- 下载按顺序逐个执行。每次尝试使用独立临时文件，不覆盖已存在的目标文件。连续 15 秒未收到音频数据时重试，含首次在内最多尝试三次。
 - 文件名 `标题 - 作者 - 专辑.<mp3|flac>`，并写入标签：标题、作者、专辑、曲目号、日期、内嵌封面与歌词（无损写 Vorbis Comment，mp3 写 ID3v2）
-- 设置弹窗的「下载设置」可调下载音质与下载路径：绝对路径生效；留空或填字面量 `Null` 即禁用下载（界面不再显示下载入口，「音质」灰置）
+- 「下载设置」默认选择「跟随播放音质」，每次发起下载时使用当时的播放音质。也可以单独指定下载档位。已有的固定档位保持不变，恢复默认后改为跟随播放音质。
+- 下载路径须为绝对路径；留空或填字面量 `Null` 即禁用下载（界面不再显示下载入口，「音质」灰置）。
 
 ### 可视化
 
@@ -150,24 +151,23 @@ CNMPlayer（Customized Netease Music Player）是一个运行在终端中的网�
 
 ## 安装
 
-### 用 curl 安装
+### 用 curl 或 irm 安装
 
-Linux 和 macOS，在空目录中运行：
+Linux 和 macOS：
 
 ```sh
-curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh -o cnmplayer-install.sh && sh cnmplayer-install.sh
+curl -fsSL https://cnmplayer.professorlee.work/install.sh | sh
 ```
 
-Windows PowerShell（5.1 或更新版），在空目录中运行；不需要 Git Bash 或 WSL：
+Windows PowerShell 5.1 或 PowerShell 7：
 
 ```powershell
-curl.exe -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.ps1 -o cnmplayer-install.ps1
-if ($LASTEXITCODE -eq 0) { .\cnmplayer-install.ps1 }
+irm https://cnmplayer.professorlee.work/install.ps1 | iex
 ```
 
-可以先阅读下载的脚本再执行。安装只针对当前用户，不改 `PATH`，请按脚本输出的路径提示启动。可用 `CNMPLAYER_VERSION` 指定完整版本标签，用 `CNMPLAYER_INSTALL_DIR` 指定可执行文件目录；升级时重新运行即可。脚本会用同一标签的 `SHA256SUMS` 校验下载包。如果 PowerShell 策略不允许执行脚本，可改用下文的 ZIP。
+以上命令会直接执行官网托管的脚本。可以先查看 [Unix 脚本](https://cnmplayer.professorlee.work/install.sh) 或 [PowerShell 脚本](https://cnmplayer.professorlee.work/install.ps1)。两者都只为当前用户安装，用同一 GitHub Release 的 `SHA256SUMS` 校验下载包。升级时重新运行即可。可用 `CNMPLAYER_VERSION` 指定完整版本标签，用 `CNMPLAYER_INSTALL_DIR` 指定安装目录。
 
-以上 Release 入口从首个包含 [Unix](packaging/install.sh) 和 [Windows](packaging/install.ps1) 安装器的正式标签起可用。旧版本（包括 `v0.7.5`）只有 Linux 包；Unix 安装器也能安装这些包。
+Windows 安装成功后会把安装目录加入用户级 `PATH` 和当前 PowerShell 会话，可直接运行 `cnmplayer`，不改系统级 `PATH`。若运行环境限制脚本，可使用下文的 ZIP。Linux 和 macOS 不改 `PATH`，需要时会打印路径提示。
 
 ### Arch Linux（AUR）
 
@@ -212,16 +212,16 @@ sudo apt install -y build-essential cmake pkg-config \
 
 `libchafa-dev` 要求 chafa ≥ 1.8.0（图像渲染通过 `pkg-config` 探测），`libclang-dev` 与 `libpipewire-0.3-dev` 则是 PipeWire 音频后端在构建期生成绑定所需。`libasound2-dev` 只在构建期需要：`cpal` 在 Linux 上无条件编译其 ALSA 后端，而播放本身走 PipeWire。
 
-Windows 上 `cargo build --release` 需要 Rust MSVC 工具链与链接器。封面用半块渲染，不使用 chafa；TLS 走 SChannel，音频走 WASAPI。
+Windows 上 `cargo build --release` 需要 Rust MSVC 工具链与链接器。半块模式不使用 chafa；TLS 走 SChannel，音频走 WASAPI。
 
-macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封面用半块渲染，TLS 走 Security 框架，音频走 CoreAudio。
+macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。半块模式不使用 chafa；TLS 走 Security 框架，音频走 CoreAudio。
 
 ### 运行要求
 
 - Linux 上的 PipeWire 音频（ALSA 后端已弃用），以及运行时的 chafa 共享库；macOS 不需要额外的运行时库
 - 播放与导航图标要求 Nerd Font；程序不根据 `TERM` 猜测字形是否可用
 
-系统默认输出设备切换或消失时（例如拔掉耳机），播放会暂停并保留进度，不会自动继续；按播放即在当前输出设备上继续。macOS 上如果已经没有任何输出设备，系统会停掉音频流；设备回来后按播放会换一条新的音频流，从原位置继续（仍没有设备时保持暂停，并提示没有可用的音频输出设备）。只有输出流真正失效才会停止播放，并作为报错记录（见下文）。
+默认输出设备切换或消失时，播放会暂停并保留进度，不会自动继续。按播放可在当前输出设备上继续。Windows 和 macOS 会在需要时重建设备流；仍无可用设备时保持暂停。不可恢复的输出错误会停止播放并记入退出报告。
 
 ## 首次运行与资源目录
 
@@ -253,9 +253,9 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 | `theme` | `frappe` | `themes/*.toml` 里的任意主题 key（内置 20 款，自动识别自定义文件）；选中的主题文件损坏时回退默认主题 |
 | `language` | `zh` | `zh`、`en` |
 | `visualize` | `bars` | `hidden`（设置里显示「关闭」）、`lyrics`（「仅歌词」）、`bars`、`oscilloscope`、`vector`；所有可视化均为内部实现 |
-| `transparent_background` | `true` | 使用终端背景 |
+| `transparent_background` | `false` | 使用终端背景 |
 | `album_border` | `true` | 全屏封面边框 |
-| `graphics_protocol` | `halfblocks` | `off`（ASCII 字符画）或 `halfblocks`（彩色半块渲染封面；旧值 `auto` / `sixel` / `kitty` / `iterm2` 按此项读取） |
+| `graphics_protocol` | `halfblocks` | `off`（字符画）、`halfblocks`（彩色半块）、`kitty`、`iterm2`、`sixel`。旧值 `auto` 按半块读取。 |
 | `show_hints` | `true` | 内容页提示行，以及全屏页面板边框内的提示文字 |
 | `page_lyrics` | `false` | 内容页上的两行歌词浮窗 |
 | `page_lyrics_drag` | `true` | 歌词浮窗可用鼠标拖动 |
@@ -270,8 +270,8 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 | `scrobble` | `false` | 通用设置 → 听歌上报：切歌、播放停止与退出时，把 20 秒以上的实际收听时长（暂停不计）上报网易云“听歌排行”；可能存在风控风险 |
 | `mpris_name` | `""` | 通用设置 → MPRIS服务名称（仅 Linux）：支持纯文本及 `@play`（当前曲名，暂停保留）；留空或无当前曲名时使用 `CNMPlayer`。Windows 与 macOS 上没有这一行：SMTC 的来源名取自应用注册信息，控制中心显示的应用名由系统按进程决定，都不读取这一项 |
 | `default_opening_title` | `""` | 替换登录页与加载页的 ASCII 标题，支持 `\n` |
-| `audio_quality` | `exhigh` | `standard`、`higher`、`exhigh`、`lossless`、`hires`、`jyeffect`、`sky`、`dolby`、`jymaster`；非 VIP 账号会被限制到 `exhigh` |
-| `download_audio_quality` | `exhigh` | 下载音质：与 `audio_quality` 同一套可选值，同样按 VIP 权限放开 |
+| `audio_quality` | `exhigh` | `standard`、`higher`、`exhigh`、`lossless`、`hires`、`jyeffect`、`sky`、`dolby`、`jymaster`；未确认 VIP 权限时最高使用 `exhigh`，不会改写偏好 |
+| `download_audio_quality` | `follow` | `follow` 跟随播放音质，或指定 `audio_quality` 的任一固定档位；同样受 VIP 权限限制 |
 | `download_path` | 未设置 | 下载目录（绝对路径，默认 `<系统音乐目录>/cnmplayer/`，没有音乐目录时回退 `~/Music/cnmplayer/`）；留空或填字面量 `Null`（不区分大小写）表示显式禁用下载 |
 | `playback_memory` | `false` | 持久化并恢复队列、索引与循环模式 |
 | `eq_bands_db` | 10 个 `0.0` | 均衡器各段增益（dB），在全屏 EQ 弹窗中调整 |
@@ -282,12 +282,12 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 | `ui_fps` | `60` | 正整数，控制主程序与全屏页连续动画的 UI 提交上限；输入/内容脏帧立即提交，空闲时按 1 秒心跳刷新。实际 FPS 取决于终端速度与处理开销 |
 | `cache.path` | 未设置 | 缓存目录覆盖（默认用系统缓存目录） |
 | `cache.clean_strategy` | `both` | `size`、`age`、`both` |
-| `cache.max_size_mb` | `500` | LRU 阶段的容量上限 |
+| `cache.max_size_mb` | `500` | 容量上限；超出时优先删除修改时间最早的文件 |
 | `cache.max_age_days` | `7` | 按时间清理阶段的有效期 |
 | `cache.clean_on_startup` | `true` | 启动时执行清理 |
 | `keybind_*` | 见下文 | 26 个可重绑快捷键 |
 
-清理按「先按时间、再按容量 LRU」两遍执行，且只统计目录下直属的文件。
+`both` 策略先按有效期、再按容量清理。两者都以文件修改时间为准，不按最近播放时间排序，只统计缓存目录下的直属文件。
 
 ## 快捷键
 
@@ -357,6 +357,7 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 登录页：
 
 - `F1` 刷新二维码，`F2` 账号登录，`F3` 手机号登录
+- 二维码过期后自动换码。换码失败时，等待 5 秒再试；按 `F1` 可立即刷新，切换登录方式会取消重试。
 - `Tab` / `Down` 下一个字段，`Shift+Tab` / `Up` 上一个字段，`Enter` 确认或提交
 - 用户名 / 密码输入框未聚焦时 `Q` 退出
 
@@ -391,10 +392,12 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 
 ## 注意事项
 
-- 没有命令行参数。可用的环境变量是 `CNMPLAYER_ASSET_DIR`（资产根目录）与 `COLORTERM` / `TERM`（颜色能力探测）；Windows 上颜色探测还读取 `WT_SESSION`（Windows Terminal）、`TERM_PROGRAM` 与 `ConEmuANSI`，控制台能处理 VT 序列时默认真彩色。
+- 没有命令行参数。`CNMPLAYER_ASSET_DIR` 指定资产根目录。颜色探测读取 `COLORTERM`、`TERM`，Windows 上还参考 `WT_SESSION`、`TERM_PROGRAM` 和 `ConEmuANSI`。
+- 每次启动在加载页并行检查一次 GitHub 最新正式版，2 秒超时不重试。若有更新，两个界面的「设置 → 关于」底部显示新版本号，不会自动下载或安装。
 - AUR 包用于 Arch Linux；媒体控制在 Linux 上为 MPRIS、Windows 上为 SMTC（Windows 10 1607 起）、macOS 上为「正在播放」，其他平台没有。macOS 上程序主体运行在子线程，主线程运行「正在播放」所需的 Cocoa 事件循环；程序不会在程序坞显示图标，也不会抢走终端的焦点。
 - API 回包与封面下载从响应头到完整 body 共用 30 秒 deadline；音频 body 不设整首下载总时限，仍可协作式取消。
-- 封面不会回退到 ASCII 字符画：加载阶段最多显示临时 halfblock 预览，无封面或失败时保持空白。
+- 启动时结合 `TERM_FEATURES`、终端环境和能力查询识别图像协议。设置固定保留 Off 与 Halfblocks，只列出当前会话支持的原生协议。无法使用上次选择时，普通终端回退到 Halfblocks，纯 TTY 回退到 Off；只有手动切换才保存新选择。
+- 彩色封面加载时先显示粗颗粒预览。Kitty 终端需要支持 Unicode 图片占位符；iTerm2 和 Sixel 对遮挡后的可见部分单独绘制。复用器的透传设置可能限制图像显示。
 
 ## 技术栈
 
@@ -404,7 +407,7 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 - 网易云 API：[CRIA](https://github.com/alpaca-herd/cria)（crate `cria-api`，导入名 `cria`），由本仓库拆分而来，见「相关项目」
 - 播放：rodio + symphonia（mp3 / flac），后端为 PipeWire（Windows 上为 WASAPI，macOS 上为 CoreAudio）
 - 元数据、封面与下载标签：image + qrcode + lofty
-- 图像渲染：ratatui-image + chafa（Windows 与 macOS 上为自带半块渲染）
+- 封面：ratatui-image（Linux 半块使用 chafa）、Kitty、iTerm2 和 Sixel
 - 可视化：内部 Cava Rust 频谱移植（realfft），由共享播放 PCM 抽头驱动
 - 系统媒体控制：Linux 上为 mpris-server，Windows 上经 `windows` crate 接入 SMTC，macOS 上经 `objc2-media-player` 接入 MPNowPlayingInfoCenter / MPRemoteCommandCenter
 - 全屏播放：内置 `src/tmplayer/` UI，使用主程序播放链路与共享配置

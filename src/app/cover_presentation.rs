@@ -11,7 +11,8 @@ use std::sync::Arc;
 /// Layout records visible resources; task admission happens after painting,
 /// never inside a widget or while a terminal output buffer is borrowed.
 pub(crate) struct CoverPresentation {
-    pipeline: CoverPipeline,
+    pub(crate) pipeline: CoverPipeline,
+    pub(super) format: crate::render::cover_pipeline::Format,
     demands: Vec<(CoverKey, Arc<DynamicImage>)>,
 }
 
@@ -19,11 +20,13 @@ impl CoverPresentation {
     pub(super) fn new(wake: WakeSignal) -> Self {
         Self {
             pipeline: CoverPipeline::new(wake),
+            format: Default::default(),
             demands: Vec::new(),
         }
     }
 
-    pub(crate) fn begin_frame(&mut self) {
+    pub(crate) fn begin_frame(&mut self, config: &crate::data::config::Config) {
+        self.format = crate::render::cover_pipeline::Format::from_config(config);
         self.demands.clear();
         self.pipeline.begin_frame();
     }

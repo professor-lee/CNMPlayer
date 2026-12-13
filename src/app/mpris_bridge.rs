@@ -1,9 +1,19 @@
 use super::playback_controller::PlaybackRuntimeState;
 use super::playback_controller::PlaybackTrack;
+use crate::render::wake::WakeSignal;
+use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SendError, Sender};
 use std::time::Duration;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+pub(super) enum MetadataUpdate {
+    Unchanged,
+    Set(PlaybackTrack),
+    Clear,
+}
+
+#[derive(Debug)]
 pub(super) struct MprisSyncPayload {
     // Every latest-value snapshot retains Identity, even when updates coalesce.
     // Windows 的 SMTC 与 macOS 的「正在播放」显示名都由系统按进程决定，读不到这个字段。
@@ -11,7 +21,49 @@ pub(super) struct MprisSyncPayload {
     pub(super) identity: Arc<String>,
     pub(super) playback: PlaybackRuntimeState,
     pub(super) position: Duration,
-    pub(super) track: Option<PlaybackTrack>,
+    pub(super) metadata: MetadataUpdate,
+}
+
+/// 只保留最新的状态、位置和 Identity；元数据则保留最后一次尚未消费的显式变更。
+/// 从空槽变为非空时才通知消费者。取走后即释放槽位，不在系统 API 调用期间持锁。
+#[derive(Clone, Default)]
+struct PendingSnapshot(Arc<Mutex<Option<MprisSyncPayload>>>);
+
+impl PendingSnapshot {
+    fn push(&self, mut next: MprisSyncPayload) -> bool {
+        let mut slot = self.0.lock();
+        let notify = slot.is_none();
+        if matches!(next.metadata, MetadataUpdate::Unchanged)
+            && let Some(previous) = slot.take()
+        {
+            next.metadata = previous.metadata;
+        }
+        *slot = Some(next);
+        notify
+    }
+
+    fn take(&self) -> Option<MprisSyncPayload> {
+        self.0.lock().take()
+    }
+}
+
+#[derive(Clone)]
+struct ControlSender {
+    tx: Sender<MprisControlEvent>,
+    wake: WakeSignal,
+}
+
+impl ControlSender {
+    fn channel(wake: WakeSignal) -> (Self, Receiver<MprisControlEvent>) {
+        let (tx, rx) = mpsc::channel();
+        (Self { tx, wake }, rx)
+    }
+
+    fn send(&self, event: MprisControlEvent) -> Result<(), SendError<MprisControlEvent>> {
+        self.tx.send(event)?;
+        self.wake.notify();
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -33,10 +85,12 @@ pub(super) enum MprisControlEvent {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::super::cache_maintenance::cleanup_cache_dir;
-    use super::MprisControlEvent;
-    use super::MprisSyncPayload;
+    use super::{
+        ControlSender, MetadataUpdate, MprisControlEvent, MprisSyncPayload, PendingSnapshot,
+    };
     use crate::data::config::CacheConfig;
     use crate::launch;
+    use crate::render::wake::WakeSignal;
 
     use mpris_server::Metadata;
     use mpris_server::PlaybackStatus;
@@ -45,18 +99,19 @@ mod imp {
     use mpris_server::zbus;
     use parking_lot::Mutex;
     use std::collections::hash_map::DefaultHasher;
+    use std::fmt::Write;
     use std::fs;
     use std::hash::Hash;
     use std::hash::Hasher;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
-    use std::sync::mpsc as std_mpsc;
     use std::sync::mpsc::Receiver;
-    use std::sync::mpsc::Sender;
     use std::time::Duration;
     use std::time::Instant;
 
     pub struct MprisBridge {
-        tx: see::unsync::Sender<Option<MprisSyncPayload>>,
+        tx: see::unsync::Sender<()>,
+        pending: PendingSnapshot,
         event_rx: Receiver<MprisControlEvent>,
     }
 
@@ -65,11 +120,14 @@ mod imp {
             cache_root: &Path,
             cache_policy: &CacheConfig,
             identity: std::sync::Arc<String>,
+            wake: WakeSignal,
         ) -> Self {
             let art_dir = cache_root.join("mpris_art");
 
-            let (tx, mut rx) = see::unsync::channel(None);
-            let (event_tx, event_rx) = std_mpsc::channel::<MprisControlEvent>();
+            let (tx, mut rx) = see::unsync::channel(());
+            let pending = PendingSnapshot::default();
+            let inbox = pending.clone();
+            let (event_tx, event_rx) = ControlSender::channel(wake);
             let cache_policy = cache_policy.clone();
 
             let task = async move {
@@ -106,7 +164,8 @@ mod imp {
                 launch(player.run());
 
                 while rx.changed().await.is_ok() {
-                    let Some(payload) = rx.borrow_and_update().clone() else {
+                    rx.mark_unchanged();
+                    let Some(payload) = inbox.take() else {
                         continue;
                     };
 
@@ -119,11 +178,17 @@ mod imp {
             };
             launch(task);
 
-            Self { tx, event_rx }
+            Self {
+                tx,
+                pending,
+                event_rx,
+            }
         }
 
         pub fn update(&self, payload: MprisSyncPayload) {
-            let _ = self.tx.send_replace(Some(payload));
+            if self.pending.push(payload) {
+                let _ = self.tx.send(());
+            }
         }
 
         pub fn drain_control_events(&self) -> Vec<MprisControlEvent> {
@@ -135,7 +200,7 @@ mod imp {
         }
     }
 
-    fn bind_control_callbacks(player: &Player, event_tx: &Sender<MprisControlEvent>) {
+    fn bind_control_callbacks(player: &Player, event_tx: &ControlSender) {
         let tx = event_tx.clone();
         player.connect_play(move |_| {
             let _ = tx.send(MprisControlEvent::Play);
@@ -197,16 +262,20 @@ mod imp {
 
         player.set_position(time_from_duration(payload.position));
 
-        if let Some(track) = payload.track {
-            let art_dir = art_dir.to_path_buf();
-            let cache_policy = cache_policy.clone();
-            match compio::runtime::spawn_blocking(move || {
-                build_metadata(&art_dir, &cache_policy, &track)
-            })
-            .await
-            {
-                Ok(metadata) => player.set_metadata(metadata).await?,
-                Err(_) => log::warn!("mpris metadata export task panicked"),
+        match payload.metadata {
+            MetadataUpdate::Unchanged => {}
+            MetadataUpdate::Clear => player.set_metadata(Metadata::new()).await?,
+            MetadataUpdate::Set(track) => {
+                let art_dir = art_dir.to_path_buf();
+                let cache_policy = cache_policy.clone();
+                match compio::runtime::spawn_blocking(move || {
+                    build_metadata(&art_dir, &cache_policy, &track)
+                })
+                .await
+                {
+                    Ok(metadata) => player.set_metadata(metadata).await?,
+                    Err(_) => log::warn!("mpris metadata export task panicked"),
+                }
             }
         }
 
@@ -295,7 +364,22 @@ mod imp {
             }
         }
 
-        Some(format!("file://{}", path.to_string_lossy()))
+        file_url(&path)
+    }
+
+    fn file_url(path: &Path) -> Option<String> {
+        let path = std::path::absolute(path).ok()?;
+        let bytes = path.as_os_str().as_bytes();
+        let mut url = String::with_capacity("file://".len() + bytes.len());
+        url.push_str("file://");
+        for &byte in bytes {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+                url.push(char::from(byte));
+            } else {
+                write!(url, "%{byte:02X}").ok()?;
+            }
+        }
+        Some(url)
     }
 
     /// `cleanup_cache_dir` 会 `read_dir` 整个目录并对每个文件取 metadata，
@@ -340,6 +424,9 @@ mod imp {
         };
         Time::from_micros(micros)
     }
+
+    #[cfg(test)]
+    mod tests;
 }
 
 /// Windows 系统媒体控件（SMTC），实现放在仓库的 windows/ 补丁目录。
@@ -366,6 +453,7 @@ mod imp {
             _cache_root: &Path,
             _cache_policy: &CacheConfig,
             _identity: std::sync::Arc<String>,
+            _wake: crate::render::wake::WakeSignal,
         ) -> Self {
             Self
         }
@@ -379,3 +467,6 @@ mod imp {
 }
 
 pub(super) use imp::MprisBridge;
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,24 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+impl CacheMaintenance {
+    fn flush(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut state = self.shared.state.lock();
+        while state.running {
+            assert!(
+                !self
+                    .shared
+                    .settled
+                    .wait_until(&mut state, deadline)
+                    .timed_out(),
+                "cache maintenance did not settle"
+            );
+        }
+        assert!(state.pending.is_empty());
+    }
+}
+
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {

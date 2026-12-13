@@ -155,6 +155,69 @@ class Install(unittest.TestCase):
                 self.assertEqual(self.installed(original), old)
                 self.assertEqual(list(old.parent.glob('version.*')), [old])
 
+    def test_changes_during_download_preserve_original_launcher_and_user_edits(self):
+        self.fake_host()
+        original = self.fixture()
+        self.fixture('v2.0.0')
+        self.install()
+        old = self.installed(original)
+        launcher = self.bin / 'cnmplayer'
+        link = os.readlink(launcher)
+        binary = old / 'cnmplayer'
+        receipt = old / 'install-receipt'
+        before_binary = binary.read_bytes()
+        before_receipt = receipt.read_bytes()
+        edited = b'user-edited executable\n'
+        matching = before_receipt.replace(hashlib.sha256(before_binary).hexdigest().encode(),
+                                          hashlib.sha256(edited).hexdigest().encode())
+        self.stub('curl', CURL + '''
+case "$1" in
+  *.tar.xz)
+    cp "$HOME/next-binary" "$old/cnmplayer"
+    cp "$HOME/next-receipt" "$old/install-receipt"
+    ;;
+esac
+''')
+        for issue, new_binary, new_receipt in [
+            ('binary only', edited, before_receipt),
+            ('receipt only', before_binary, before_receipt + b'local-note=keep\n'),
+            ('matching replacement pair', edited, matching),
+        ]:
+            with self.subTest(issue=issue):
+                binary.write_bytes(before_binary)
+                receipt.write_bytes(before_receipt)
+                (self.home / 'next-binary').write_bytes(new_binary)
+                (self.home / 'next-receipt').write_bytes(new_receipt)
+                result = self.install(False, CNMPLAYER_VERSION='v2.0.0', old=str(old))
+                self.assertIn('managed install changed while installing', result.stderr)
+                self.assertEqual(os.readlink(launcher), link)
+                self.assertEqual(binary.read_bytes(), new_binary)
+                self.assertEqual(receipt.read_bytes(), new_receipt)
+                self.assertEqual(list(old.parent.iterdir()), [old])
+
+    def test_linked_receipt_appearing_during_download_is_not_deleted(self):
+        self.fake_host()
+        original = self.fixture()
+        self.fixture('v2.0.0')
+        self.install()
+        old = self.installed(original)
+        old.chmod(0o755)
+        receipt = old / 'install-receipt'
+        before = receipt.read_bytes()
+        self.stub('curl', CURL + '''
+case "$1" in
+  *.tar.xz)
+    mv "$old/install-receipt" "$HOME/saved-receipt"
+    ln -s "$HOME/saved-receipt" "$old/install-receipt"
+    ;;
+esac
+''')
+        self.install(False, CNMPLAYER_VERSION='v2.0.0', old=str(old))
+        self.assertEqual(self.installed(original), old)
+        self.assertTrue(receipt.is_symlink())
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertEqual(list(old.parent.iterdir()), [old])
+
     def test_update_switch_failure_and_independent_bin_directories(self):
         self.fake_host()
         first, second = self.fixture(), self.fixture('v2.0.0')
@@ -196,6 +259,15 @@ class Install(unittest.TestCase):
         self.stub('cnmplayer', 'exit 1')
         self.assertIn(str(self.tools / 'cnmplayer'), self.install().stdout)
         self.assertEqual((self.bin / 'LICENSE').read_text(), 'unrelated')
+
+    def test_hosted_pipeline_installs_the_matching_release(self):
+        self.fake_host()
+        for kernel, platform, arch, cpu in [('Linux', 'linux', 'amd64', 'x86_64'),
+                                             ('Darwin', 'macos', 'aarch64', 'arm64')]:
+            with self.subTest(platform=platform):
+                archive = self.fixture(platform=platform, arch=arch)
+                self.install(source=INSTALLER.read_text(), kernel=kernel, cpu=cpu)
+                self.installed(archive)
 
     def test_incomplete_pipeline_does_not_install(self):
         source = INSTALLER.read_text().rsplit('\nmain "$@"', 1)[0]

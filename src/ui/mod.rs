@@ -16,9 +16,9 @@ pub mod settings;
 pub mod small_window;
 pub mod theme;
 
-pub fn draw_settings(frame: &mut Frame, app: &mut App) {
+pub fn draw_settings(frame: &mut Frame, app: &mut App) -> Option<ratatui::layout::Position> {
     if app.is_small_window_context() {
-        return;
+        return None;
     }
     if matches!(
         app.overlay,
@@ -33,8 +33,9 @@ pub fn draw_settings(frame: &mut Frame, app: &mut App) {
         settings::draw_settings_modal(frame, app);
     }
     if matches!(app.overlay, Some(Overlay::SearchBox)) {
-        search_box::draw_search_box_overlay(frame, app);
+        return search_box::draw_search_box_overlay(frame, app);
     }
+    None
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -57,7 +58,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 /// Untranslated page layout, also used by on-demand transition snapshots.
 pub(crate) fn draw_page(frame: &mut Frame, app: &mut App) -> Option<Rect> {
-    app.covers.begin_frame();
+    app.covers.begin_frame(&app.config);
     let size = frame.area();
     app.set_terminal_size(size.width, size.height);
 

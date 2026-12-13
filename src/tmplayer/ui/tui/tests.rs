@@ -43,7 +43,7 @@ fn fullscreen_drawer_translates_content_and_keeps_cover_geometry() {
     // The first, fully offscreen frame still starts real cover preparation.
     let layout = draw_page_reveal(&mut terminal, &mut app, &mut covers, &mut drawer, 0.0).unwrap();
     let content = info_panel::cover_content_rect(info_panel::layout(layout.left, 120).cover);
-    let key = cover_key(content, 700);
+    let key = cover_key(content, 700, Default::default());
     assert_eq!(covers.status(key), CoverStatus::Loading);
     assert!(
         terminal
@@ -150,7 +150,7 @@ fn fullscreen_handoff_uses_one_terminal_and_a_fresh_exit_snapshot() {
         "offscreen capture cannot submit or clear the Host"
     );
 
-    let mut tui = Tui::new(&mut terminal, WakeSignal::default());
+    let mut tui = Tui::new(&mut terminal, WakeSignal::default(), Default::default());
     tui.draw(&mut app).unwrap();
     let full = tui.terminal_mut().backend().buffer().clone();
     for (progress, offset) in [(0.0, 40), (0.2, 32), (0.5, 20), (0.8, 8), (1.0, 0)] {
@@ -309,6 +309,33 @@ fn playlist_overlay_keeps_the_page_clickable() {
     );
 }
 
+#[test]
+fn download_quality_row_distinguishes_follow_from_the_effective_fixed_level() {
+    use crate::data::config::{AudioQuality, DownloadQuality, Language};
+    let mut app = state(Overlay::DownloadSettingsModal);
+    app.download_root = Some(std::env::temp_dir());
+    for (lang, quality, expected) in [
+        (Language::Zh, DownloadQuality::Follow, "跟随播放音质"),
+        (
+            Language::En,
+            DownloadQuality::Follow,
+            "Followplaybackquality",
+        ),
+        (
+            Language::Zh,
+            DownloadQuality::Fixed(AudioQuality::Hires),
+            "极高",
+        ),
+    ] {
+        app.language = lang;
+        app.config.download_audio_quality = quality;
+        let (rows, buf) = render_to_buffer(&mut app, |f, app, rows| {
+            render_download_settings_modal(f, f.area(), app, rows)
+        });
+        let line = line_text(&buf, rows.get(0).unwrap().y);
+        assert!(compact(&line).contains(expected), "{line}");
+    }
+}
 /// 编辑态只有路径值段落换底色（标签保持 modal 底色）。
 #[test]
 fn download_path_edit_paints_only_the_value_area() {
@@ -452,6 +479,73 @@ fn wait_ready(covers: &mut CoverPipeline, key: CoverKey) {
 }
 
 #[test]
+fn native_kitty_survives_fullscreen_slide_and_modal_without_reuploading() {
+    use crate::data::config::GraphicsProtocol;
+    use crate::render::cover_pipeline::Format;
+    use ratatui::backend::TestBackend;
+    let mut app = state(Overlay::None);
+    app.config.graphics_protocol = GraphicsProtocol::Kitty;
+    app.config.terminal.kitty = true;
+    app.config.terminal.cell = (3, 6);
+    app.player.track.cover = Some(encoded_cover().into());
+    app.player.track.cover_hash = Some(543);
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+    let mut covers = CoverPipeline::new(WakeSignal::default());
+    let mut drawer = PlaylistDrawer::default();
+    let layout = draw_page(&mut terminal, &mut app, &mut covers, &mut drawer).unwrap();
+    let content = info_panel::cover_content_rect(info_panel::layout(layout.left, 100).cover);
+    wait_ready(
+        &mut covers,
+        cover_key(content, 543, Format::from_config(&app.config)),
+    );
+    draw_page(&mut terminal, &mut app, &mut covers, &mut drawer).unwrap();
+    let emitted = |b: &Buffer| {
+        b.content
+            .iter()
+            .filter(|cell| cell.symbol().contains("a=T,U=1"))
+            .count()
+    };
+    assert_eq!(emitted(terminal.backend().buffer()), 1);
+    app.overlay = Overlay::GeneralSettingsModal;
+    draw_page(&mut terminal, &mut app, &mut covers, &mut drawer).unwrap();
+    let b = terminal.backend().buffer();
+    let modal = super::layout::centered_rect(b.area, 70, 20);
+    assert!(content.intersects(modal));
+    // TestBackend only receives the lead cell of each wide character. Its
+    // trailing slot is not visible: the terminal paints both columns at once.
+    for y in modal.top()..modal.bottom() {
+        let mut x = modal.left();
+        while x < modal.right() {
+            let symbol = b[(x, y)].symbol();
+            assert!(
+                !symbol.contains('\u{10eeee}'),
+                "visible placeholder at {x},{y}"
+            );
+            x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+        }
+    }
+    app.overlay = Overlay::None;
+    draw_page_reveal(&mut terminal, &mut app, &mut covers, &mut drawer, 0.75).unwrap();
+    assert_eq!(emitted(terminal.backend().buffer()), 0);
+    draw_page(&mut terminal, &mut app, &mut covers, &mut drawer).unwrap();
+    assert!(content.positions().all(|p| {
+        terminal.backend().buffer()[p]
+            .symbol()
+            .starts_with('\u{10eeee}')
+    }));
+    app.config.graphics_protocol = GraphicsProtocol::Halfblocks;
+    draw_page(&mut terminal, &mut app, &mut covers, &mut drawer).unwrap();
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .all(|c| !c.symbol().contains('\u{10eeee}'))
+    );
+}
+
+#[test]
 fn halfblocks_loading_missing_and_transition_never_emit_ascii_art() {
     use crate::data::config::GraphicsProtocol;
     use crate::tmplayer::app::state::CoverSnapshot;
@@ -483,7 +577,7 @@ fn halfblocks_loading_missing_and_transition_never_emit_ascii_art() {
     draw_page(&mut terminal, &mut app, &mut covers, &mut drawer).unwrap();
     assert_blank(terminal.backend().buffer());
     let content = info_panel::cover_content_rect(cover);
-    wait_ready(&mut covers, cover_key(content, 42));
+    wait_ready(&mut covers, cover_key(content, 42, Default::default()));
     app.cover_anim = None;
     draw_page(&mut terminal, &mut app, &mut covers, &mut drawer).unwrap();
     assert!(
@@ -535,7 +629,7 @@ fn sidebar_slides_preserve_exposed_song_chafa_cells() {
     let content =
         info_panel::cover_content_rect(info_panel::layout(layout.left, layout.full.width).cover);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while halfblocks.status(cover_key(content, 42)) != CoverStatus::Ready {
+    while halfblocks.status(cover_key(content, 42, Default::default())) != CoverStatus::Ready {
         assert!(
             Instant::now() < deadline,
             "song cover preparation timed out"
@@ -621,7 +715,10 @@ fn drawer_prewarms_cover_and_translates_fixed_content_in_both_directions() {
             draw_page(&mut terminal, &mut app, &mut song_covers, &mut drawer).unwrap();
         let background = terminal.backend().buffer().clone();
         let final_layout = playlist_panel::compute_layout(closed_layout.left, &app);
-        wait_ready(&mut song_covers, cover_key(final_layout.cover_rect, 91));
+        wait_ready(
+            &mut song_covers,
+            cover_key(final_layout.cover_rect, 91, Default::default()),
+        );
         app.overlay = Overlay::Playlist;
         draw_page(&mut terminal, &mut app, &mut song_covers, &mut drawer).unwrap();
         let fully_open = terminal.backend().buffer().clone();
@@ -724,7 +821,7 @@ fn drawer_failed_cover_is_blank_without_ascii_or_retry_loop() {
     let layout = draw_page(&mut terminal, &mut app, &mut covers, &mut drawer).unwrap();
     let cover = playlist_panel::compute_layout(layout.left, &app).cover_rect;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while covers.status(cover_key(cover, 19)) != CoverStatus::Failed {
+    while covers.status(cover_key(cover, 19, Default::default())) != CoverStatus::Failed {
         assert!(std::time::Instant::now() < deadline);
         covers.poll();
         std::thread::sleep(std::time::Duration::from_millis(1));

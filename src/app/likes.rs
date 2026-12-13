@@ -505,13 +505,6 @@ impl App {
         );
     }
 
-    pub(super) async fn refresh_liked_song_cache(&mut self) -> Result<()> {
-        let uid = self.resolve_current_user_id().await?;
-        let ids = fetch_liked_song_ids(&mut self.api, &uid, self.config.language).await?;
-        self.apply_liked_song_ids(ids);
-        Ok(())
-    }
-
     /// 应用「我喜欢的音乐」全量 id 集合。
     pub(super) fn apply_liked_song_ids(&mut self, ids: HashSet<String>) {
         self.playback.like_machine.replace_confirmed(ids);

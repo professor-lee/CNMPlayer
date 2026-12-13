@@ -19,6 +19,68 @@ fn request(song_id: &str) -> DownloadRequest {
     }
 }
 
+#[compio::test]
+async fn long_playlist_resolves_only_visible_rows_and_tracks_scroll_without_a_new_generation() {
+    use super::DownloadController;
+    use crate::app::api::ApiState;
+    use crate::app::download::DownloadManager;
+    use crate::app::download::DownloadRowCache;
+    use crate::app::playlist::PlaylistPageKind;
+    use crate::app::playlist::PlaylistState;
+    use crate::app::tracks::PlaylistTrack;
+    use crate::app::tracks::PlaylistTrackKind;
+    use std::time::Instant;
+
+    let api = ApiState::new(None, cyper::Client::builder().build().unwrap()).unwrap();
+    let mut controller = DownloadController {
+        manager: DownloadManager::new(api),
+        playlist_cache: DownloadRowCache::default(),
+        search_cache: DownloadRowCache::default(),
+        rows_epoch: 0,
+        spinner_start: Instant::now(),
+        now_playing_state: DownloadState::NotDownloaded,
+        root: Some(std::env::temp_dir()),
+        page_kind: PlaylistPageKind::Playlist,
+        pending_intents: PendingDownloads::default(),
+    };
+    let mut playlist = PlaylistState::default();
+    playlist.set_tracks(
+        (0..5000)
+            .map(|index| PlaylistTrack {
+                kind: PlaylistTrackKind::Song,
+                id: Some(index.to_string()),
+                title: format!("song-{index}"),
+                artist: String::new(),
+                album: String::new(),
+                cover_url: None,
+                duration_ms: 0,
+                duration: String::new(),
+            })
+            .collect(),
+    );
+    playlist.set_visible_rows(3);
+    playlist.set_focus(4999);
+    controller.refresh_playlist(&playlist);
+    assert_eq!(controller.playlist_cache.state_at(0), None);
+    assert_eq!(controller.playlist_cache.state_at(4996), None);
+    assert_eq!(
+        controller.playlist_cache.state_at(4997),
+        Some(DownloadState::NotDownloaded)
+    );
+    assert_eq!(
+        controller.playlist_cache.state_at(4999),
+        Some(DownloadState::NotDownloaded)
+    );
+    playlist.set_focus(0);
+    controller.refresh_playlist(&playlist);
+    assert_eq!(
+        controller.playlist_cache.state_at(0),
+        Some(DownloadState::NotDownloaded)
+    );
+    assert_eq!(controller.playlist_cache.state_at(3), None);
+    assert_eq!(controller.playlist_cache.state_at(4999), None);
+}
+
 #[test]
 fn second_toggle_cancels_pending_without_admission() {
     let mut pending = PendingDownloads::default();

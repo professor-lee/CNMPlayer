@@ -632,9 +632,10 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cnmplayer"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
+ "base64-simd",
  "block2",
  "compio",
  "cpal",
@@ -646,6 +647,7 @@ dependencies = [
  "ftail",
  "futures",
  "http",
+ "icy_sixel",
  "image",
  "libc",
  "lofty",
@@ -663,9 +665,11 @@ dependencies = [
  "realfft",
  "rodio",
  "see",
+ "semver",
  "serde",
  "serde_json",
  "symphonia",
+ "tempfile",
  "toml",
  "unicode-width",
  "windows 0.62.2",

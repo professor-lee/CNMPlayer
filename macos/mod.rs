@@ -5,6 +5,5 @@
 //!
 //! 例外：`now_playing.rs` 需要访问 `app::mpris_bridge` 的私有类型，由该文件直接以 `#[path]` 挂载。
 
-pub(crate) mod audio_output;
 pub(crate) mod keybinds;
 pub(crate) mod main_thread;

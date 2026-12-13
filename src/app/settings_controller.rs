@@ -325,7 +325,7 @@ impl App {
                 self.overlay = Some(Overlay::SettingsLyrics);
             }
             6 => self.open_download_settings(),
-            7 => self.logout_to_login().await,
+            7 => self.logout_to_login(),
             8 => self.overlay = Some(Overlay::SettingsAbout),
             _ => {}
         }
@@ -535,7 +535,6 @@ impl App {
         }
     }
 
-    /// 音质行：与播放设置同一套可选值（按会员放开）。
     fn apply_settings_download_delta(&mut self, delta: i32) {
         if delta == 0 || self.settings.download_selected != 0 || !self.download_settings_enabled() {
             return;
@@ -904,11 +903,8 @@ impl App {
                 self.persist_config();
             }
             1 => {
-                let next_protocol = self.config.graphics_protocol.cycle(delta);
-                if next_protocol != self.config.graphics_protocol {
-                    self.config.graphics_protocol = next_protocol;
-                    self.persist_config();
-                }
+                self.config.cycle_graphics(delta);
+                self.persist_config();
             }
             2 => {
                 self.config.show_hints = !self.config.show_hints;
@@ -926,17 +922,8 @@ impl App {
             4 => {
                 self.config.home_more_recommend = !self.config.home_more_recommend;
                 self.persist_config();
-                if self.page == Page::Home
-                    && let Err(err) = self.load_home_recommendations().await
-                {
-                    status::error(format!(
-                        "{}: {}",
-                        self.lang_text(
-                            "推荐歌单刷新失败",
-                            "Failed to refresh home recommendations",
-                        ),
-                        err
-                    ));
+                if !matches!(self.page, Page::Login | Page::Loading) {
+                    self.refresh_home_recommendations();
                 }
             }
             5 => {
@@ -981,7 +968,8 @@ impl App {
                     .config
                     .audio_quality
                     .cycle(delta, self.vip_audio_unlocked);
-                self.set_audio_quality(next);
+                self.config.audio_quality = next;
+                self.persist_config();
             }
             6 => {
                 self.config.playback_memory = !self.config.playback_memory;

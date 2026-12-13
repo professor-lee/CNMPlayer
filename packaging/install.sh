@@ -1,6 +1,6 @@
 #!/bin/sh
 # CNMPlayer installer: GNU/Linux (glibc) and macOS. No sudo, no profile edits.
-# Usage: curl -fsSL https://github.com/professor-lee/CNMPlayer/releases/latest/download/install.sh | sh
+# Usage: curl -fsSL https://cnmplayer.professorlee.work/install.sh | sh
 # Env:   CNMPLAYER_VERSION (vX.Y.Z, default latest), CNMPLAYER_INSTALL_DIR.
 # Each install keeps a private version directory under the bin directory and
 # switches the cnmplayer symlink once, after checksum, archive and notices are
@@ -116,6 +116,17 @@ setup() {
     fi
 }
 
+existing_hashes() {
+    if [ -L "$PRIV" ] || [ ! -d "$OLD_DIR" ] || [ -L "$OLD_DIR" ] \
+        || [ ! -f "$OLD_DIR/cnmplayer" ] || [ -L "$OLD_DIR/cnmplayer" ]; then
+        die "refusing to overwrite broken managed install: $LAUNCHER"
+    fi
+    _rec=$OLD_DIR/install-receipt
+    [ -f "$_rec" ] && [ ! -L "$_rec" ] || die "refusing to overwrite install without receipt: $LAUNCHER"
+    _receipt_hash=$(sha_of "$_rec") || die "cannot hash existing receipt"
+    _binary_hash=$(sha_of "$OLD_DIR/cnmplayer") || die "cannot hash existing install"
+}
+
 owner() {
     if [ -L "$LAUNCHER" ]; then
         OLD_LINK=$(readlink "$LAUNCHER") || die "cannot read launcher symlink: $LAUNCHER"
@@ -125,16 +136,12 @@ owner() {
         case "$_name" in version.??????) ;; *) die "refusing to overwrite malformed managed symlink: $LAUNCHER" ;; esac
         case "$_name" in */*) die "refusing to overwrite malformed managed symlink: $LAUNCHER" ;; esac
         OLD_DIR=$PRIV/$_name
-        if [ ! -d "$OLD_DIR" ] || [ -L "$OLD_DIR" ] \
-            || [ ! -f "$OLD_DIR/cnmplayer" ] || [ -L "$OLD_DIR/cnmplayer" ]; then
-            die "refusing to overwrite broken managed install: $LAUNCHER"
-        fi
-        _rec=$OLD_DIR/install-receipt
-        [ -f "$_rec" ] && [ ! -L "$_rec" ] || die "refusing to overwrite install without receipt: $LAUNCHER"
+        existing_hashes
         _want=$(sed -n 's/^binary_sha256=//p' "$_rec" | awk 'NF {print; exit}')
         [ -n "$_want" ] || die "refusing to overwrite install with invalid receipt: $LAUNCHER"
-        _have=$(sha_of "$OLD_DIR/cnmplayer") || die "cannot hash existing install"
-        [ "$_have" = "$_want" ] || die "refusing to overwrite modified install: $LAUNCHER"
+        [ "$_binary_hash" = "$_want" ] || die "refusing to overwrite modified install: $LAUNCHER"
+        OLD_RECEIPT_HASH=$_receipt_hash
+        OLD_BINARY_HASH=$_binary_hash
     elif [ -e "$LAUNCHER" ]; then
         die "refusing to overwrite $LAUNCHER: not managed by this installer"
     fi
@@ -181,12 +188,15 @@ install_release() {
 commit() {
     _target=.cnmplayer/${STAGE##*/}/cnmplayer
     if [ -n "$OLD_DIR" ]; then
-        [ "$(readlink "$LAUNCHER" 2>/dev/null || true)" = "$OLD_LINK" ] || die "launcher changed while installing"
-        [ -f "$OLD_DIR/cnmplayer" ] && [ ! -L "$OLD_DIR/cnmplayer" ] \
-            || die "managed install changed while installing"
         TMPLINK=$(mktemp "$PRIV/.link.XXXXXX") || die "cannot stage launcher"
         rm -f "$TMPLINK"
         ln -s "$_target" "$TMPLINK" || die "cannot create launcher"
+        # Recheck the original bytes, not just the new receipt/binary pair.
+        existing_hashes
+        if [ "$_receipt_hash" != "$OLD_RECEIPT_HASH" ] || [ "$_binary_hash" != "$OLD_BINARY_HASH" ]; then
+            die "managed install changed while installing"
+        fi
+        [ "$(readlink "$LAUNCHER" 2>/dev/null || true)" = "$OLD_LINK" ] || die "launcher changed while installing"
         KEEP=1
         mv -f "$TMPLINK" "$LAUNCHER" || { KEEP=0; die "cannot switch launcher"; }
         TMPLINK=

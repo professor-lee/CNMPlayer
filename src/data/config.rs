@@ -7,15 +7,15 @@ use std::sync::LazyLock;
 const LEGACY_STARTUP_FOLDER_KEY: &str = concat!("default", "_opening", "_folder");
 const LEGACY_STARTUP_FOLDER_KEY_KEBAB: &str = concat!("default", "-opening", "-folder");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GraphicsProtocol {
     Off,
     #[serde(alias = "auto")]
-    #[serde(alias = "sixel")]
-    #[serde(alias = "kitty")]
-    #[serde(alias = "iterm2")]
     Halfblocks,
+    Kitty,
+    Iterm2,
+    Sixel,
 }
 
 impl Default for GraphicsProtocol {
@@ -25,25 +25,30 @@ impl Default for GraphicsProtocol {
 }
 
 impl GraphicsProtocol {
-    const ALL: [Self; 2] = [Self::Off, Self::Halfblocks];
+    const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Halfblocks,
+        Self::Kitty,
+        Self::Iterm2,
+        Self::Sixel,
+    ];
 
-    pub fn cycle(self, delta: i32) -> Self {
-        if delta == 0 {
-            return self;
+    fn supported(self, caps: crate::terminal::graphics::Capabilities) -> bool {
+        match self {
+            Self::Off | Self::Halfblocks => true,
+            Self::Kitty => caps.kitty,
+            Self::Iterm2 => caps.iterm2,
+            Self::Sixel => caps.sixel,
         }
-
-        let current = match self {
-            GraphicsProtocol::Off => 0,
-            GraphicsProtocol::Halfblocks => 1,
-        };
-        let next = (current + delta).rem_euclid(Self::ALL.len() as i32) as usize;
-        Self::ALL[next]
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
-            GraphicsProtocol::Off => "off",
-            GraphicsProtocol::Halfblocks => "Halfblocks",
+            Self::Off => "Off",
+            Self::Halfblocks => "Halfblocks",
+            Self::Kitty => "Kitty",
+            Self::Iterm2 => "iTerm2",
+            Self::Sixel => "Sixel",
         }
     }
 }
@@ -57,6 +62,11 @@ pub struct Config {
     pub transparent_background: bool,
     pub album_border: bool,
     pub graphics_protocol: GraphicsProtocol,
+    // Session-only, including in fullscreen's Config clone. Never persist a fallback.
+    #[serde(skip)]
+    pub(crate) terminal: crate::terminal::graphics::Capabilities,
+    #[serde(skip)]
+    pub(crate) tty_halfblocks: bool,
     pub bars_gap: bool,
     pub bar_number: BarNumber,
     pub bar_channels: BarChannels,
@@ -78,9 +88,8 @@ pub struct Config {
     /// 歌词刷新间隔 = 全局帧间隔 × 该倍率（1 = 跟随 `ui_fps`）。
     pub lyric_frame_divisor: u32,
     pub audio_quality: AudioQuality,
-    /// 下载音频档位，默认值由内嵌配置模板提供。
-    pub download_audio_quality: AudioQuality,
-    /// None 使用系统音乐目录下的 cnmplayer/，无音乐目录时回退 ~/Music/。
+    pub download_audio_quality: DownloadQuality,
+    /// 缺省使用系统音乐目录；显式空串或 Null 禁用，其他值必须是绝对路径。
     pub download_path: Option<String>,
     pub playback_memory: bool,
     pub show_hints: bool,
@@ -239,8 +248,7 @@ pub enum AudioQuality {
 }
 
 impl AudioQuality {
-    pub const FREE_LEVELS: [Self; 3] = [Self::Standard, Self::Higher, Self::Exhigh];
-    pub const ALL_LEVELS: [Self; 9] = [
+    const ALL_LEVELS: [Self; 9] = [
         Self::Standard,
         Self::Higher,
         Self::Exhigh,
@@ -277,20 +285,51 @@ impl AudioQuality {
         }
     }
 
-    pub fn cycle(self, delta: i32, vip_unlocked: bool) -> Self {
-        let options: &[Self] = if vip_unlocked {
+    fn levels(vip_unlocked: bool) -> &'static [Self] {
+        if vip_unlocked {
             &Self::ALL_LEVELS
         } else {
-            &Self::FREE_LEVELS
-        };
+            &Self::ALL_LEVELS[..=Self::Exhigh as usize]
+        }
+    }
 
-        let current = self.clamp_for_vip(vip_unlocked);
-        let index = options
-            .iter()
-            .position(|item| *item == current)
-            .unwrap_or(0) as i32;
-        let next = (index + delta).rem_euclid(options.len() as i32) as usize;
-        options[next]
+    pub fn cycle(self, delta: i32, vip_unlocked: bool) -> Self {
+        let options = Self::levels(vip_unlocked);
+        let current = self.clamp_for_vip(vip_unlocked) as i32;
+        options[(current + delta).rem_euclid(options.len() as i32) as usize]
+    }
+}
+
+/// `follow` 仅是下载偏好，不是可发送给音频 API 的档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadQuality {
+    #[serde(rename = "follow")]
+    Follow,
+    #[serde(untagged)]
+    Fixed(AudioQuality),
+}
+
+impl DownloadQuality {
+    pub(crate) fn cycle(self, delta: i32, vip_unlocked: bool) -> Self {
+        let levels = AudioQuality::levels(vip_unlocked);
+        let current = match self {
+            Self::Follow => 0,
+            Self::Fixed(level) => level.clamp_for_vip(vip_unlocked) as i32 + 1,
+        };
+        match (current + delta).rem_euclid(levels.len() as i32 + 1) {
+            0 => Self::Follow,
+            next => Self::Fixed(levels[next as usize - 1]),
+        }
+    }
+}
+
+/// 只解析已经提供的值。缺少该键与显式禁用的含义不同。
+pub(crate) fn configured_download_directory(raw: &str) -> Option<&std::path::Path> {
+    let value = raw.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("Null") {
+        None
+    } else {
+        Some(std::path::Path::new(value))
     }
 }
 
@@ -347,6 +386,43 @@ fn complete_missing_fields(user: &mut toml::Table, defaults: &toml::Table) -> bo
 }
 
 impl Config {
+    pub(crate) fn cover_protocol(&self) -> GraphicsProtocol {
+        if self.terminal.tty && !self.tty_halfblocks {
+            GraphicsProtocol::Off
+        } else if self.graphics_protocol.supported(self.terminal) {
+            self.graphics_protocol
+        } else {
+            GraphicsProtocol::Halfblocks
+        }
+    }
+
+    pub(crate) fn cycle_graphics(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let current = self.cover_protocol();
+        let mut choices = GraphicsProtocol::ALL
+            .into_iter()
+            .filter(|p| p.supported(self.terminal));
+        let count = choices.clone().count() as i32;
+        let index = choices.clone().position(|p| p == current).unwrap() as i32;
+        let next = (index + delta.rem_euclid(count)) % count;
+        self.graphics_protocol = choices.nth(next as usize).unwrap();
+        self.tty_halfblocks =
+            self.terminal.tty && self.graphics_protocol == GraphicsProtocol::Halfblocks;
+    }
+    /// 权限属于本次会话，不能用临时降档覆盖用户偏好。
+    pub(crate) fn playback_quality(&self, vip_unlocked: bool) -> AudioQuality {
+        self.audio_quality.clamp_for_vip(vip_unlocked)
+    }
+
+    pub(crate) fn download_quality(&self, vip_unlocked: bool) -> AudioQuality {
+        match self.download_audio_quality {
+            DownloadQuality::Follow => self.playback_quality(vip_unlocked),
+            DownloadQuality::Fixed(level) => level.clamp_for_vip(vip_unlocked),
+        }
+    }
+
     pub fn load_or_default() -> Result<Self> {
         LazyLock::force(&DEFAULT_CONFIG);
         assets::ensure_assets_ready()?;
@@ -365,14 +441,29 @@ impl Config {
             toml::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
         let legacy_startup_folder_key_present = user.contains_key(LEGACY_STARTUP_FOLDER_KEY_KEBAB)
             || user.contains_key(LEGACY_STARTUP_FOLDER_KEY);
-        let graphics_protocol_needs_save = matches!(
-            user.get("graphics_protocol").and_then(toml::Value::as_str),
-            Some("auto" | "sixel" | "kitty" | "iterm2")
-        );
         let completed = complete_missing_fields(&mut user, &DEFAULT_CONFIG.table);
         let mut cfg: Config = toml::Value::Table(user)
             .try_into()
             .with_context(|| format!("parse {}", path.display()))?;
+        if let Some(raw) = &mut cfg.download_path {
+            match configured_download_directory(raw) {
+                None => *raw = "Null".to_owned(),
+                Some(dir) if !dir.is_absolute() => {
+                    let reason = match cfg.language {
+                        Language::Zh => "download_path 必须是绝对路径、空字符串或 Null",
+                        Language::En => {
+                            "download_path must be an absolute path, an empty string, or Null"
+                        }
+                    };
+                    anyhow::bail!("{reason}: {}", path.display());
+                }
+                Some(_) => {
+                    if raw.len() != raw.trim().len() {
+                        *raw = raw.trim().to_owned();
+                    }
+                }
+            }
+        }
 
         anyhow::ensure!(
             cfg.ui_fps != 0,
@@ -391,11 +482,7 @@ impl Config {
             migrated_legacy_sidebar = true;
         }
 
-        if completed
-            || graphics_protocol_needs_save
-            || legacy_startup_folder_key_present
-            || migrated_legacy_sidebar
-        {
+        if completed || legacy_startup_folder_key_present || migrated_legacy_sidebar {
             cfg.save_to_path(path)?;
         }
 

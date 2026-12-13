@@ -9,8 +9,8 @@ use crate::tmplayer::ui::tui::Tui;
 use crate::tmplayer::ui::tui::layout::UiLayout;
 use crate::tmplayer::utils::input::{Action, map_key, map_mouse};
 use crate::tmplayer::{
-    HostPlaybackBridge, HostPlaybackRuntimeSnapshot, HostPlaybackSnapshot, HostPlaybackState,
-    HostRepeatMode,
+    FullscreenExit, HostPlaybackBridge, HostPlaybackRuntimeSnapshot, HostPlaybackSnapshot,
+    HostPlaybackState, HostRepeatMode,
 };
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyEventKind};
@@ -99,11 +99,6 @@ async fn apply_host_config_sync(app: &mut AppState, config: Config, vip_audio_un
     app.config = config;
     app.language = app.config.language;
     app.vip_audio_unlocked = vip_audio_unlocked;
-    app.config.audio_quality = app.config.audio_quality.clamp_for_vip(vip_audio_unlocked);
-    app.config.download_audio_quality = app
-        .config
-        .download_audio_quality
-        .clamp_for_vip(vip_audio_unlocked);
     app.eq.bands_db = app.config.eq_bands_db;
     if theme_changed {
         app.apply_theme(
@@ -412,7 +407,11 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     // No screen-mode changes here. Tui owns only fullscreen rendering resources.
-    let mut tui = Tui::new(terminal, host_bridge.wake_signal());
+    let mut tui = Tui::new(
+        terminal,
+        host_bridge.wake_signal(),
+        host_bridge.image_layer(),
+    );
     app.pcm_ring = Some(host_bridge.pcm_ring());
     let mut last_layout =
         play_page_transition(&mut tui, app, host_bridge, true, host_snapshot).await?;
@@ -453,6 +452,10 @@ where
                         let action = map_key(k, app.overlay, &app.config);
                         let exits_fullscreen = matches!(action, Action::Quit);
                         handle_action(app, host_bridge, action, &last_layout).await?;
+                        if app.exit_request == Some(FullscreenExit::QuitApplication) {
+                            // 不再消费同一批输入，防止跳页动作覆盖强退请求。
+                            return Ok(());
+                        }
                         if exits_fullscreen || app.exit_request.is_some() {
                             tui.request_quit();
                         }
@@ -467,7 +470,10 @@ where
                         }
                         state_changed = true;
                     }
-                    Event::Resize(_, _) => state_changed = true,
+                    Event::Resize(_, _) => {
+                        app.config.terminal.refresh_size();
+                        state_changed = true;
+                    }
                     _ => {}
                 }
             }
@@ -501,21 +507,14 @@ where
     }
     .await;
 
+    loop_result?;
+    if app.exit_request == Some(FullscreenExit::QuitApplication) {
+        return Ok(FullscreenExit::QuitApplication);
+    }
     // The host applies fullscreen theme changes immediately, so this fresh
     // snapshot is rendered with the target palette instead of the old frame.
-    let transition_result = if loop_result.is_ok() {
-        async {
-            let snapshot = host_bridge.host_snapshot(tui.terminal_mut())?;
-            play_page_transition(&mut tui, app, host_bridge, false, snapshot)
-                .await
-                .map(|_| ())
-        }
-        .await
-    } else {
-        Ok(())
-    };
-    loop_result?;
-    transition_result?;
+    let snapshot = host_bridge.host_snapshot(tui.terminal_mut())?;
+    play_page_transition(&mut tui, app, host_bridge, false, snapshot).await?;
 
     let exit = match app.exit_request {
         Some(exit) => exit,
@@ -622,6 +621,7 @@ async fn handle_action(
     }
     match action {
         Action::Quit => {}
+        Action::QuitApplication => app.exit_request = Some(FullscreenExit::QuitApplication),
         Action::OpenSettingsModal => {
             app.open_modal(Overlay::SettingsModal);
             app.settings_selected = app.settings_selected.min(8);
@@ -1316,7 +1316,7 @@ async fn apply_general_settings_delta(
             };
             app.config.language = app.language;
         }
-        1 => app.config.graphics_protocol = app.config.graphics_protocol.cycle(delta),
+        1 => app.config.cycle_graphics(delta),
         2 => app.config.show_hints = !app.config.show_hints,
         3 => app.config.small_window_display = !app.config.small_window_display,
         4 => app.config.home_more_recommend = !app.config.home_more_recommend,
@@ -1372,7 +1372,6 @@ async fn activate_download_settings_item(
     }
 }
 
-/// 音质行：与播放设置同一套可选值（按会员放开）。
 async fn apply_download_settings_delta(
     app: &mut AppState,
     host_bridge: &mut impl HostPlaybackBridge,

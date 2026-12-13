@@ -1,5 +1,57 @@
-use super::{GraphicsProtocol, VisualizeMode};
+use super::{AudioQuality, Config, DownloadQuality, GraphicsProtocol, VisualizeMode};
 use serde::Deserialize;
+
+#[test]
+fn missing_download_quality_follows_playback_without_rewriting_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("default.toml");
+    std::fs::write(&path, "audio_quality = 'hires'\n").unwrap();
+    let mut config = Config::load_from_path(&path).unwrap();
+    assert_eq!(config.playback_quality(false), AudioQuality::Exhigh);
+    assert_eq!(config.download_quality(false), AudioQuality::Exhigh);
+    assert_eq!(config.download_quality(true), AudioQuality::Hires);
+    let saved: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(saved.audio_quality, AudioQuality::Hires);
+    assert_eq!(saved.download_audio_quality, DownloadQuality::Follow);
+    config.audio_quality = AudioQuality::Higher;
+    assert_eq!(config.download_quality(false), AudioQuality::Higher);
+}
+
+#[test]
+fn fixed_download_levels_survive_upgrade_and_cycle_without_entering_playback() {
+    use DownloadQuality::{Fixed, Follow};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("default.toml");
+    for level in AudioQuality::ALL_LEVELS {
+        let raw = level.as_api_level();
+        std::fs::write(
+            &path,
+            format!("audio_quality = 'higher'\ndownload_audio_quality = '{raw}'\n"),
+        )
+        .unwrap();
+        let config = Config::load_from_path(&path).unwrap();
+        assert_eq!(config.download_quality(true), level);
+        assert_eq!(config.download_quality(false), level.clamp_for_vip(false));
+        assert_eq!(
+            Config::load_from_path(&path)
+                .unwrap()
+                .download_audio_quality,
+            Fixed(level)
+        );
+    }
+    for (vip, last) in [
+        (false, AudioQuality::Exhigh),
+        (true, AudioQuality::Jymaster),
+    ] {
+        assert_eq!(Follow.cycle(-1, vip), Fixed(last));
+        assert_eq!(Fixed(last).cycle(1, vip), Follow);
+        assert_eq!(Follow.cycle(1, vip), Fixed(AudioQuality::Standard));
+        assert_eq!(Fixed(AudioQuality::Standard).cycle(-1, vip), Follow);
+        assert_eq!(last.cycle(1, vip), AudioQuality::Standard);
+    }
+    std::fs::write(&path, "audio_quality = 'follow'\n").unwrap();
+    assert!(Config::load_from_path(&path).is_err());
+}
 
 #[derive(Debug, Deserialize)]
 struct GraphicsProtocolWrapper {
@@ -12,15 +64,69 @@ fn graphics_protocol_keeps_legacy_values_loadable() {
         ("off", GraphicsProtocol::Off),
         ("halfblocks", GraphicsProtocol::Halfblocks),
         ("auto", GraphicsProtocol::Halfblocks),
-        ("sixel", GraphicsProtocol::Halfblocks),
-        ("kitty", GraphicsProtocol::Halfblocks),
-        ("iterm2", GraphicsProtocol::Halfblocks),
+        ("sixel", GraphicsProtocol::Sixel),
+        ("kitty", GraphicsProtocol::Kitty),
+        ("iterm2", GraphicsProtocol::Iterm2),
     ];
 
     for (raw, expected) in cases {
         let parsed: GraphicsProtocolWrapper =
             toml::from_str(&format!("protocol = \"{}\"", raw)).unwrap();
         assert_eq!(parsed.protocol, expected);
+    }
+}
+
+#[test]
+fn protocol_fallback_does_not_change_the_saved_choice() {
+    use GraphicsProtocol::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("default.toml");
+    let original = Config {
+        graphics_protocol: Kitty,
+        ..Config::default()
+    };
+    original.save_to_path(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut cfg = Config::load_from_path(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(cfg.cover_protocol(), Halfblocks);
+    cfg.terminal.sixel = true;
+    cfg.show_hints = !cfg.show_hints;
+    cfg.save_to_path(&path).unwrap();
+    let mut reloaded = Config::load_from_path(&path).unwrap();
+    assert!(!reloaded.terminal.sixel);
+    reloaded.terminal.kitty = true;
+    assert_eq!(reloaded.cover_protocol(), Kitty);
+    cfg.cycle_graphics(1);
+    assert_eq!(cfg.cover_protocol(), Sixel);
+    cfg.save_to_path(&path).unwrap();
+    assert_eq!(
+        Config::load_from_path(&path).unwrap().graphics_protocol,
+        Sixel
+    );
+    cfg.cycle_graphics(1);
+    assert_eq!(cfg.cover_protocol(), Off);
+    cfg.cycle_graphics(-1);
+    assert_eq!(cfg.cover_protocol(), Sixel);
+}
+
+#[test]
+fn protocol_menu_follows_session_capabilities_and_starts_plain_tty_in_ascii() {
+    use GraphicsProtocol::*;
+    let mut cfg = Config::default();
+    cfg.terminal.tty = true;
+    assert_eq!(cfg.cover_protocol(), Off);
+    cfg.cycle_graphics(1);
+    assert_eq!(cfg.cover_protocol(), Halfblocks);
+    cfg.cycle_graphics(1);
+    assert_eq!(cfg.cover_protocol(), Off);
+    cfg.terminal.tty = false;
+    cfg.terminal.kitty = true;
+    cfg.terminal.iterm2 = true;
+    cfg.terminal.sixel = true;
+    for p in [Halfblocks, Kitty, Iterm2, Sixel, Off] {
+        cfg.cycle_graphics(1);
+        assert_eq!(cfg.cover_protocol(), p);
     }
 }
 
@@ -100,12 +206,12 @@ fn partial_user_configuration_preserves_overrides_and_completes_nested_fields() 
     let path = dir.join("default.toml");
     std::fs::write(
         &path,
-        "ui_fps = 144\ntransparent_background = false\nmpris_name = '播放器 · @play'\n[cache]\nmax_age_days = 11\n",
+        "ui_fps = 144\ntransparent_background = true\nmpris_name = '播放器 · @play'\n[cache]\nmax_age_days = 11\n",
     )
     .unwrap();
     let loaded = super::Config::load_from_path(&path).unwrap();
     assert_eq!(loaded.ui_fps, 144);
-    assert!(!loaded.transparent_background);
+    assert!(loaded.transparent_background);
     assert_eq!(loaded.cache.max_age_days, 11);
     assert_eq!(loaded.mpris_name, "播放器 · @play");
     let saved = std::fs::read_to_string(&path).unwrap();
@@ -149,6 +255,9 @@ fn invalid_user_values_are_rejected_without_defaulting_or_rewriting() {
     let path = dir.join("default.toml");
     for raw in [
         "ui_fps = 'fast'\n",
+        "download_path = 'relative/downloads'\n",
+        "download_path = '  ../downloads  '\n",
+        "download_path = false\n",
         "cache = false\n",
         "[cache]\nmax_age_days = -1\n",
     ] {
@@ -157,6 +266,46 @@ fn invalid_user_values_are_rejected_without_defaulting_or_rewriting() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn download_path_distinguishes_missing_disabled_and_absolute_across_save() {
+    let dir = std::env::temp_dir().join(format!(
+        "cnmplayer-download-config-test-{}",
+        std::process::id(),
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("default.toml");
+    std::fs::write(&path, "ui_fps = 42\n").unwrap();
+    let missing = super::Config::load_from_path(&path).unwrap();
+    assert_eq!(missing.download_path, None);
+    assert_eq!(
+        super::Config::load_from_path(&path).unwrap().download_path,
+        None
+    );
+    for value in ["", "   ", "Null", "  nUlL  "] {
+        std::fs::write(&path, format!("download_path = '{value}'\n")).unwrap();
+        let disabled = super::Config::load_from_path(&path).unwrap();
+        assert_eq!(disabled.download_path.as_deref(), Some("Null"));
+        disabled.save_to_path(&path).unwrap();
+        assert_eq!(
+            super::Config::load_from_path(&path)
+                .unwrap()
+                .download_path
+                .as_deref(),
+            Some("Null")
+        );
+    }
+    let absolute = dir.join("not-created-by-loading");
+    let cfg = super::Config {
+        download_path: Some(format!("  {}  ", absolute.display())),
+        ..super::Config::default()
+    };
+    cfg.save_to_path(&path).unwrap();
+    let loaded = super::Config::load_from_path(&path).unwrap();
+    assert_eq!(loaded.download_path.as_deref(), absolute.to_str());
+    assert!(!absolute.exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

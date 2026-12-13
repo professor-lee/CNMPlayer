@@ -20,7 +20,17 @@ if (-not ('System.IO.Compression.ZipFile' -as [type])) {
     catch { Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop }
 }
 $installScriptPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../packaging/install.ps1'))
-. $installScriptPath
+$tokens = $parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($installScriptPath, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors) { throw $parseErrors[0] }
+# Dot-source the isolated installer body so fixtures can replace its transport
+# without leaking functions from an actual Invoke-Expression invocation.
+$body = $ast.EndBlock.Statements[0].PipelineElements[0].CommandElements[0].ScriptBlock.GetScriptBlock()
+. $body
+
+function Update-UserPath($Directory) {
+    $script:UserPath = Add-PathDirectory $script:UserPath $Directory
+}
 
 $script:RealPlatformSnapshot = ${function:Get-PlatformSnapshot}
 $script:Platform = $null
@@ -37,26 +47,33 @@ function Get-PlatformSnapshot {
     $script:Platform
 }
 
-function Invoke-CurlDownload($Uri, $OutFile) {
-    [void]$script:Uris.Add($Uri)
+function Invoke-RestMethod {
+    [CmdletBinding()]
+    param([uri]$Uri, [switch]$UseBasicParsing, [int]$MaximumRedirection, [int]$TimeoutSec)
+    [void]$script:Uris.Add($Uri.AbsoluteUri)
+    if ($Uri.AbsoluteUri -cne 'https://api.github.com/repos/professor-lee/CNMPlayer/releases/latest') { throw "stub: unexpected URL $Uri" }
+    if ($script:NativeMode) { return [pscustomobject]@{ tag_name = $script:Native.Tag } }
+    return [pscustomobject]@{ tag_name = $script:Latest }
+}
+
+function Get-ReleaseResponse([uri]$Uri) {
+    $url = $Uri.AbsoluteUri
+    [void]$script:Uris.Add($url)
     if ($script:NativeMode) {
         $base = 'https://github.com/professor-lee/CNMPlayer/releases/download/' + $script:Native.Tag + '/'
-        if ($Uri -ceq 'https://api.github.com/repos/professor-lee/CNMPlayer/releases/latest') { Copy-Item -LiteralPath $script:Native.Latest -Destination $OutFile -Force; return }
-        if ($Uri -ceq ($base + 'SHA256SUMS')) { Copy-Item -LiteralPath $script:Native.Sums -Destination $OutFile -Force; return }
-        if ($Uri -ceq ($base + $script:Native.Name)) { Copy-Item -LiteralPath $script:Native.Archive -Destination $OutFile -Force; return }
-        throw "stub: unexpected URL $Uri"
+        if ($url -ceq ($base + 'SHA256SUMS')) { $file = $script:Native.Sums }
+        elseif ($url -ceq ($base + $script:Native.Name)) { $file = $script:Native.Archive }
+        else { throw "stub: unexpected URL $url" }
     }
-    if ($Uri -match '^https://api\.github\.com/repos/professor-lee/CNMPlayer/releases/latest$') {
-        Copy-Item -LiteralPath $script:Latest -Destination $OutFile -Force
-        return
-    }
-    if ($Uri -match '^https://github\.com/professor-lee/CNMPlayer/releases/download/(?<tag>[^/]+)/(?<name>[^/]+)$') {
+    elseif ($url -cmatch '^https://github\.com/professor-lee/CNMPlayer/releases/download/(?<tag>[^/]+)/(?<name>[^/]+)$') {
         $file = Join-Path (Join-Path $script:Fixtures $matches['tag']) $matches['name']
-        if (-not (Test-Path -LiteralPath $file)) { throw "stub: HTTP 404 $Uri" }
-        Copy-Item -LiteralPath $file -Destination $OutFile -Force
-        return
+        if (-not (Test-Path -LiteralPath $file)) { throw "stub: HTTP 404 $url" }
     }
-    throw "stub: unexpected URL $Uri"
+    else { throw "stub: unexpected URL $url" }
+    $response = [pscustomobject]@{ StatusCode = 200; Stream = [System.IO.File]::OpenRead($file) }
+    $response | Add-Member ScriptMethod GetResponseStream { $this.Stream }
+    $response | Add-Member ScriptMethod Dispose { $this.Stream.Dispose() }
+    return $response
 }
 
 function Assert-Equal($Expected, $Actual, $Name) {
@@ -79,6 +96,8 @@ function Test-Case($Name, [scriptblock]$Body) {
     $script:Tests++
     $root = Join-Path ([System.IO.Path]::GetTempPath()) ('cnmplayer-powershell-test-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $root | Out-Null
+    $savedPath = $env:PATH
+    $script:UserPath = ''
     try {
         & $Body $root
         Write-Host "PASS  $Name"
@@ -89,6 +108,7 @@ function Test-Case($Name, [scriptblock]$Body) {
         Write-Host ("      " + $_.Exception.Message)
     }
     finally {
+        $env:PATH = $savedPath
         $script:NativeMode = $false
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -103,11 +123,7 @@ function Init($Root, [string]$Arch = 'AMD64') {
     New-Item -ItemType Directory -Force -Path $script:Fixtures | Out-Null
     $script:Uris = New-Object System.Collections.ArrayList
     $script:Platform = [pscustomobject]@{ IsWindows = $true; Proc = $Arch; Wow = $null; Os = $Arch }
-    Set-Latest 'v9.9.9'
-}
-function Set-Latest($Tag) {
-    $script:Latest = Join-Path $script:Fixtures 'latest.json'
-    [System.IO.File]::WriteAllText($script:Latest, ('{"tag_name":"' + $Tag + '"}'), (New-Object System.Text.UTF8Encoding($false)))
+    $script:Latest = 'v9.9.9'
 }
 function Add-Release {
     param([string]$Tag, [string]$Arch, [hashtable]$Payload, [string]$Hash, [switch]$NoSums, [switch]$Duplicate, [switch]$CaseVariant, [switch]$NoArchive)
@@ -147,7 +163,7 @@ function Write-Marker($Dir) {
     [System.IO.File]::WriteAllText((Join-Path $Dir '.cnmplayer-install.json'), ($marker | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
 }
 
-Test-Case 'latest tag installs amd64 with notices and no permanent PATH change' {
+Test-Case 'latest tag installs amd64 with notices and appends the directory to both PATHs' {
     param($root)
     Init $root
     Add-Release 'v9.9.9' 'amd64' | Out-Null
@@ -157,9 +173,10 @@ Test-Case 'latest tag installs amd64 with notices and no permanent PATH change' 
     $result = Invoke-CNMPlayerInstaller
     Assert-Equal 'v9.9.9' $result.Version 'version'
     Assert-Equal 'amd64' $result.Architecture 'architecture'
+    Assert-Equal 'cnmplayer' $result.StartCommand 'normal launch command'
     Assert-Equal ([System.IO.Path]::GetFullPath($dir)) $result.InstallDir 'install dir'
-    Assert-True (-not $result.PathContainsInstallDir) 'PATH flag'
-    Assert-Equal $path $env:PATH 'PATH unchanged'
+    Assert-Equal ($path.TrimEnd([IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $dir) $env:PATH 'current PATH'
+    Assert-Equal $dir $script:UserPath 'user PATH contains no machine entries'
     Assert-Equal 4 @(Get-ChildItem -LiteralPath $dir -Force).Count 'three files plus marker'
     Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $dir 'cnmplayer.exe'))) 'binary v9.9.9 amd64' 'binary payload'
     Assert-Equal 'license text' ([System.IO.File]::ReadAllText((Join-Path $dir 'LICENSE'))) 'license payload'
@@ -170,6 +187,147 @@ Test-Case 'latest tag installs amd64 with notices and no permanent PATH change' 
     Assert-Contains $uris 'releases/latest' 'latest lookup'
     Assert-Contains $uris 'releases/download/v9.9.9/SHA256SUMS' 'checksums URL'
     Assert-Contains $uris 'releases/download/v9.9.9/CNMPlayer_v9.9.9_windows_amd64.zip' 'archive URL'
+}
+
+function Assert-DirectLaunch($Result) {
+    $statements = [scriptblock]::Create($Result.StartCommand).Ast.EndBlock.Statements
+    Assert-Equal 1 $statements.Count 'single launch statement'
+    Assert-Equal 1 $statements[0].PipelineElements.Count 'single launch command'
+    $command = $statements[0].PipelineElements[0]
+    Assert-Equal 'Ampersand' $command.InvocationOperator 'call operator'
+    Assert-Equal 1 $command.CommandElements.Count 'no extra launch arguments'
+    Assert-Equal $Result.BinaryPath $command.CommandElements[0].Value 'literal executable path'
+}
+
+Test-Case 'a session PATH failure after upgrade still registers the user PATH' {
+    param($root)
+    Init $root
+    $dir = Join-Path $root "player's folder"
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    Add-Release 'v1.2.3' 'amd64' | Out-Null
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    Invoke-CNMPlayerInstaller | Out-Null
+    $env:CNMPLAYER_VERSION = $null
+    $env:PATH = $savedPath
+    $script:UserPath = ''
+    function Add-PathDirectory($Current, $Directory) { throw 'invalid session entry' }
+    function Update-UserPath($Directory) { $script:UserPath = $Directory }
+    $WarningPreference = 'Stop'
+    $warnings = Join-Path $root 'warnings.txt'
+    $result = Invoke-CNMPlayerInstaller 3> $warnings
+    Assert-Contains (Get-Content -Raw -LiteralPath $warnings) 'invalid session entry' 'session warning'
+    Assert-Equal $savedPath $env:PATH 'failed session PATH unchanged'
+    Assert-Equal $dir $script:UserPath 'independent user registration'
+    Assert-Equal 'v9.9.9' (Get-Marker $dir).version 'upgrade committed'
+    Assert-Contains ([IO.File]::ReadAllText($result.BinaryPath)) 'binary v9.9.9 amd64' 'new binary'
+    Assert-DirectLaunch $result
+}
+
+Test-Case 'a user PATH failure keeps the new session entry and gives a direct command' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root 'install'
+    function Update-UserPath($Directory) { throw 'user PATH denied' }
+    $warnings = Join-Path $root 'warnings.txt'
+    $result = Invoke-CNMPlayerInstaller 3> $warnings
+    Assert-Contains (Get-Content -Raw -LiteralPath $warnings) 'user PATH denied' 'user warning'
+    Assert-Contains $env:PATH $result.InstallDir 'session registration retained'
+    Assert-True (Test-Path -LiteralPath $result.BinaryPath) 'executable installed'
+    Assert-DirectLaunch $result
+}
+
+Test-Case 'both PATH updates can fail without losing the command for a smart-quoted path' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root ('O' + [char]0x2019 + 'Brien Player')
+    function Add-PathDirectory { throw 'session-denied' }
+    function Update-UserPath { throw 'user-denied' }
+    $WarningPreference = 'Stop'
+    $warnings = Join-Path $root 'warnings.txt'
+    $result = Invoke-CNMPlayerInstaller 3> $warnings
+    $messages = Get-Content -Raw -LiteralPath $warnings
+    Assert-Contains $messages 'session-denied' 'session warning'
+    Assert-Contains $messages 'user-denied' 'user warning'
+    Assert-Equal $savedPath $env:PATH 'unchanged session PATH'
+    Assert-True (Test-Path -LiteralPath $result.BinaryPath) 'executable installed'
+    Assert-DirectLaunch $result
+}
+
+Test-Case 'quoted, expanded, case-insensitive path entries are preserved without duplication' {
+    param($root)
+    Init $root
+    $dir = Join-Path $env:LOCALAPPDATA 'CNMPlayer Space'
+    $entry = '"%LOCALAPPDATA%/cnmplayer space/"'
+    $script:UserPath = $entry
+    $env:PATH = $dir.ToUpperInvariant() + [IO.Path]::DirectorySeparatorChar
+    $current = $env:PATH
+    Assert-True (Register-InstallDirectory $dir) 'both PATH updates succeeded'
+    Assert-Equal $entry $script:UserPath 'raw expandable user PATH'
+    Assert-Equal $current $env:PATH 'current PATH'
+    $script:UserPath = 'prior' + [IO.Path]::PathSeparator
+    Assert-True (Register-InstallDirectory $dir) 'both PATH updates succeeded'
+    Assert-Equal ('prior' + [IO.Path]::PathSeparator + $dir) $script:UserPath 'trailing separator reused'
+}
+
+Test-Case 'hosted installer errors do not exit or change the caller or PATH' {
+    param($root)
+    Init $root
+    $env:CNMPLAYER_VERSION = 'invalid-tag'
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root 'never-installed'
+    $saved = $env:PATH
+    $ErrorActionPreference = 'Continue'
+    $cnmRepo = 'caller'
+    $before = ${function:Get-PlatformSnapshot}
+    $failed = $false
+    try { [IO.File]::ReadAllText($installScriptPath) | Invoke-Expression }
+    catch {
+        Assert-True ($_.Exception.Message -match 'Invalid release tag|Unsupported OS|Unsupported architecture') 'installer ran'
+        $failed = $true
+    }
+    Assert-True $failed 'invalid install must fail'
+    Assert-Equal 'Continue' $ErrorActionPreference 'caller preference'
+    Assert-Equal 'caller' $cnmRepo 'caller variable'
+    Assert-True ($before -eq ${function:Get-PlatformSnapshot}) 'caller function'
+    Assert-Equal $saved $env:PATH 'current PATH not touched on failure'
+    Assert-True (-not (Test-Path -LiteralPath $env:CNMPLAYER_INSTALL_DIR)) 'no installation created'
+}
+
+Test-Case 'invalid latest metadata cannot select release assets' {
+    param($root)
+    Init $root
+    $script:Latest = "v1.2.3`n"
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'Invalid release tag' 'malformed latest'
+    Assert-Equal 1 $script:Uris.Count 'no assets downloaded'
+}
+
+Test-Case 'a path separator in the target cannot insert extra PATH entries' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root ('one' + [IO.Path]::PathSeparator + 'two')
+    $result = Invoke-CNMPlayerInstaller
+    Assert-True (Test-Path -LiteralPath $result.BinaryPath) 'valid directory still installs'
+    Assert-Equal $savedPath $env:PATH 'no split process entry'
+    Assert-Equal '' $script:UserPath 'no split user entry'
+    Assert-DirectLaunch $result
+}
+
+Test-Case 'release redirects cannot downgrade to HTTP' {
+    param($root)
+    Init $root
+    function Get-ReleaseResponse([uri]$Uri) {
+        [void]$script:Uris.Add($Uri.AbsoluteUri)
+        $response = [pscustomobject]@{ StatusCode = 302; Headers = @{ Location = 'http://example.invalid/archive.zip' } }
+        $response | Add-Member ScriptMethod Dispose {}
+        return $response
+    }
+    $dest = Join-Path $root 'archive.zip'
+    Assert-Throws { Save-ReleaseAsset 'https://example.invalid/archive.zip' $dest } 'non-HTTPS' 'insecure redirect'
+    Assert-Equal 1 $script:Uris.Count 'insecure location never contacted'
+    Assert-True (-not (Test-Path -LiteralPath $dest)) 'no archive written'
 }
 
 Test-Case 'pinned tag skips latest and installs aarch64' {
@@ -211,6 +369,45 @@ Test-Case 'install directory containing spaces works' {
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'CNMPlayer Test'))) 'path must not be split'
 }
 
+Test-Case 'relative install directory follows PowerShell rather than the process' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $location = Join-Path $root 'shell location'
+    $process = Join-Path $root 'process location'
+    New-Item -ItemType Directory -Path $location, $process | Out-Null
+    $saved = [System.Environment]::CurrentDirectory
+    Push-Location -LiteralPath $location
+    try {
+        [System.Environment]::CurrentDirectory = $process
+        $env:CNMPLAYER_INSTALL_DIR = './new folder/../player files'
+        $expected = Join-Path $location 'player files'
+        $wrong = Join-Path $process 'player files'
+        $result = Invoke-CNMPlayerInstaller
+        Assert-Equal $expected $result.InstallDir 'PowerShell-relative destination'
+        Assert-True (Test-Path -LiteralPath (Join-Path $expected 'cnmplayer.exe')) 'installed at shell location'
+        Assert-True (-not (Test-Path -LiteralPath $wrong)) 'process directory untouched'
+        [System.IO.File]::WriteAllText($result.BinaryPath, 'user edit')
+        $script:Uris.Clear()
+        Assert-Throws { Invoke-CNMPlayerInstaller } 'modified' 'ownership checked at shell location'
+        Assert-Equal 0 $script:Uris.Count 'refused before download'
+        Assert-Equal 'user edit' ([System.IO.File]::ReadAllText($result.BinaryPath)) 'user edit preserved'
+        Assert-True (-not (Test-Path -LiteralPath $wrong)) 'no fallback to process directory'
+    }
+    finally {
+        Pop-Location
+        [System.Environment]::CurrentDirectory = $saved
+    }
+}
+
+Test-Case 'non-filesystem install targets are refused before download' {
+    param($root)
+    Init $root
+    $env:CNMPLAYER_INSTALL_DIR = 'Env:\CNMPLAYER_INSTALL_DIR'
+    Assert-Throws { Invoke-CNMPlayerInstaller } 'Invalid CNMPLAYER_INSTALL_DIR' 'non-filesystem provider'
+    Assert-Equal 0 $script:Uris.Count 'no download attempted'
+}
+
 Test-Case 'reinstall upgrades in place through the same command' {
     param($root)
     Init $root
@@ -225,6 +422,8 @@ Test-Case 'reinstall upgrades in place through the same command' {
     $second = Invoke-CNMPlayerInstaller
     Assert-True $second.Reinstalled 'second install is a reinstall'
     Assert-Equal 'v1.3.0' $second.Version 'upgraded version'
+    Assert-Equal $dir $script:UserPath 'user PATH not duplicated on upgrade'
+    Assert-Equal 1 @($env:PATH.Split([IO.Path]::PathSeparator) | Where-Object { $_ -ieq $dir }).Count 'process PATH not duplicated'
     Assert-Equal 'v1.3.0' (Get-Marker $dir).version 'marker upgraded'
     Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $dir 'cnmplayer.exe'))) 'binary v1.3.0 amd64' 'upgraded binary'
 }
@@ -238,9 +437,13 @@ Test-Case 'checksum mismatch preserves the previous install' {
     $env:CNMPLAYER_VERSION = 'v1.2.3'
     Invoke-CNMPlayerInstaller | Out-Null
     $before = Get-Hash (Join-Path $dir 'cnmplayer.exe')
+    $env:PATH = $savedPath
+    $script:UserPath = 'prior'
     Add-Release 'v1.3.0' 'amd64' -Hash ('0' * 64) | Out-Null
     $env:CNMPLAYER_VERSION = 'v1.3.0'
     Assert-Throws { Invoke-CNMPlayerInstaller } 'Checksum mismatch' 'checksum failure'
+    Assert-Equal 'prior' $script:UserPath 'failed install leaves user PATH alone'
+    Assert-Equal $savedPath $env:PATH 'failed install leaves process PATH alone'
     Assert-Equal $before (Get-Hash (Join-Path $dir 'cnmplayer.exe')) 'binary preserved'
     Assert-Equal 'v1.2.3' (Get-Marker $dir).version 'marker preserved'
 }
@@ -418,8 +621,6 @@ function Test-NativeArchive {
     try {
         $network = Join-Path $root 'network'
         New-Item -ItemType Directory -Path $network | Out-Null
-        $latest = Join-Path $network 'latest.json'
-        [System.IO.File]::WriteAllText($latest, ('{"tag_name":"' + $tag + '"}'), (New-Object System.Text.UTF8Encoding($false)))
         $sums = Join-Path $network 'SHA256SUMS'
         [System.IO.File]::WriteAllText($sums, ((Get-Hash $archive) + '  ' + $name + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
@@ -428,7 +629,6 @@ function Test-NativeArchive {
             Tag = $tag
             Name = $name
             Archive = [System.IO.Path]::GetFullPath($archive)
-            Latest = $latest
             Sums = $sums
         }
         $script:Uris = New-Object System.Collections.ArrayList
