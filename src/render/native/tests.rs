@@ -126,6 +126,37 @@ fn decode(protocol: GraphicsProtocol, encoded: &str) -> RgbaImage {
 }
 
 #[test]
+fn leaving_a_raster_cover_repaints_text_and_blank_columns_through_terminal_diff() {
+    use ratatui::{Terminal, backend::TestBackend};
+    for protocol in [GraphicsProtocol::Sixel, GraphicsProtocol::Iterm2] {
+        let (covers, key) = source(protocol);
+        let mut terminal = Terminal::new(TestBackend::new(6, 4)).unwrap();
+        // Paint a prior text screen so each column to be erased is observable.
+        terminal
+            .draw(|f| f.buffer_mut().content.fill(Cell::new("X")))
+            .unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                covers.paint(f.buffer_mut(), area, area, 0, 0, key);
+                covers.compose(f.buffer_mut());
+            })
+            .unwrap();
+        covers.layer.flush(terminal.backend_mut()).unwrap();
+        terminal
+            .draw(|f| {
+                f.buffer_mut()[(1, 1)].set_char('T');
+                covers.compose(f.buffer_mut());
+            })
+            .unwrap();
+        let b = terminal.backend().buffer();
+        for p in b.area.positions() {
+            assert_eq!(b[p].symbol(), if (p.x, p.y) == (1, 1) { "T" } else { " " });
+        }
+    }
+}
+
+#[test]
 fn raster_protocols_only_send_visible_pixels_and_restore_full_frame_from_cache() {
     for protocol in [GraphicsProtocol::Iterm2, GraphicsProtocol::Sixel] {
         let (mut covers, key) = source(protocol);

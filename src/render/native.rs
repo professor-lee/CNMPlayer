@@ -27,9 +27,10 @@ use std::{
 const CLIP_BYTES: usize = 8 * 1024 * 1024;
 const CLIP_ENTRIES: usize = 48;
 const MAX_PENDING: usize = 4;
-// A private in-memory tag, never written to the terminal. The RGB fields carry
-// the image and source-cell offset through the existing cell compositor.
-const PIXEL: &str = "\0";
+// Must have normal single-cell width even when clipped or skipped: Ratatui
+// reads the *previous* symbol's width when text replaces a raster. RGB carries
+// the image and source offset until compose() consumes this private marker.
+const PIXEL: &str = "\u{f0000}";
 
 fn color(n: u32) -> Color {
     let [_, r, g, b] = n.to_be_bytes();
@@ -277,7 +278,7 @@ impl Layer {
                     {
                         break;
                     }
-                    c.set_diff_option(CellDiffOption::Skip);
+                    c.set_char(' ').set_diff_option(CellDiffOption::Skip);
                     dx += 1;
                 }
                 if dx == start {
