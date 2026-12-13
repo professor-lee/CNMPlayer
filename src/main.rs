@@ -39,7 +39,7 @@ use std::io::Stdout;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 impl From<PlaybackRuntimeState> for tmplayer::HostPlaybackState {
     fn from(state: PlaybackRuntimeState) -> Self {

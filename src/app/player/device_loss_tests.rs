@@ -3,7 +3,6 @@ use super::error_cb;
 use crate::render::wake::WakeSignal;
 use rodio::cpal::Error;
 use rodio::cpal::ErrorKind;
-use rodio::cpal::traits::HostTrait;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 

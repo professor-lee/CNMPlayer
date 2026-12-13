@@ -187,7 +187,7 @@ mod imp {
 
         pub fn update(&self, payload: MprisSyncPayload) {
             if self.pending.push(payload) {
-                self.tx.send_replace(());
+                let _ = self.tx.send(());
             }
         }
 
