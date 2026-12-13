@@ -1,0 +1,63 @@
+name: Publish installer scripts
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/install.sh'
+      - 'packaging/install.ps1'
+      - '.github/scripts/sync_pages_installers.sh'
+      - '.github/workflows/pages-installers.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-installers
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: python3 .github/scripts/test_install_unix.py
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: ./.github/scripts/test_install_windows.ps1
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/test_install_windows.ps1
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # A push with GITHUB_TOKEN would update the branch but not trigger Pages.
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        id: pages
+        with:
+          client-id: ${{ vars.RELEASE_BACKMERGE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BACKMERGE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+          path: site
+          token: ${{ steps.pages.outputs.token }}
+      - name: Publish only the tested installers
+        run: bash .github/scripts/sync_pages_installers.sh site
