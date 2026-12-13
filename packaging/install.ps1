@@ -79,7 +79,18 @@ function Resolve-TargetArchitecture($Snapshot) {
 function Get-InstallDirectory {
     $override = $env:CNMPLAYER_INSTALL_DIR
     if (-not [string]::IsNullOrWhiteSpace($override)) {
-        try { $full = [System.IO.Path]::GetFullPath($override.Trim()).TrimEnd('\', '/') }
+        try {
+            # PowerShell's location can differ from the process working directory.
+            $paths = $ExecutionContext.SessionState.Path
+            $path = $override.Trim()
+            if ($PWD.Provider.Name -ne 'FileSystem' -and -not [System.IO.Path]::IsPathRooted($path)) {
+                $path = [System.IO.Path]::Combine($paths.CurrentFileSystemLocation.ProviderPath, $path)
+            }
+            $provider = $drive = $null
+            $resolved = $paths.GetUnresolvedProviderPathFromPSPath($path, [ref]$provider, [ref]$drive)
+            if ($provider.Name -ne 'FileSystem') { throw 'Expected a FileSystem path.' }
+            $full = [System.IO.Path]::GetFullPath($resolved).TrimEnd('\', '/')
+        }
         catch { throw "Invalid CNMPLAYER_INSTALL_DIR '$override': $($_.Exception.Message)" }
         if (-not $full -or $full -ieq [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')) { throw 'Choose a dedicated directory, not a volume root.' }
         return $full
