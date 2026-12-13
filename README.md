@@ -254,7 +254,7 @@ The repository's `config/default.toml` is embedded at build time and is the sing
 | `theme` | `frappe` | Any theme key from `themes/*.toml` (20 built-ins, custom files picked up); a broken file falls back to the default |
 | `language` | `zh` | `zh`, `en` |
 | `visualize` | `bars` | `hidden` (shown as "Off" in settings), `lyrics` ("Lyrics"), `bars`, `oscilloscope`, `vector`; all visualizers are internal |
-| `transparent_background` | `true` | Use the terminal background |
+| `transparent_background` | `false` | Use the terminal background |
 | `album_border` | `true` | Border around the fullscreen cover |
 | `graphics_protocol` | `halfblocks` | `off` (ASCII art) or `halfblocks` (colored halfblock cover rendering; legacy `auto` / `sixel` / `kitty` / `iterm2` values load as this) |
 | `show_hints` | `true` | Hint line on the content pages and in the fullscreen page's panel border |

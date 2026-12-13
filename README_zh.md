@@ -254,7 +254,7 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 | `theme` | `frappe` | `themes/*.toml` 里的任意主题 key（内置 20 款，自动识别自定义文件）；选中的主题文件损坏时回退默认主题 |
 | `language` | `zh` | `zh`、`en` |
 | `visualize` | `bars` | `hidden`（设置里显示「关闭」）、`lyrics`（「仅歌词」）、`bars`、`oscilloscope`、`vector`；所有可视化均为内部实现 |
-| `transparent_background` | `true` | 使用终端背景 |
+| `transparent_background` | `false` | 使用终端背景 |
 | `album_border` | `true` | 全屏封面边框 |
 | `graphics_protocol` | `halfblocks` | `off`（ASCII 字符画）或 `halfblocks`（彩色半块渲染封面；旧值 `auto` / `sixel` / `kitty` / `iterm2` 按此项读取） |
 | `show_hints` | `true` | 内容页提示行，以及全屏页面板边框内的提示文字 |
