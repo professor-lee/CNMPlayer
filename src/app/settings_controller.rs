@@ -325,7 +325,7 @@ impl App {
                 self.overlay = Some(Overlay::SettingsLyrics);
             }
             6 => self.open_download_settings(),
-            7 => self.logout_to_login().await,
+            7 => self.logout_to_login(),
             8 => self.overlay = Some(Overlay::SettingsAbout),
             _ => {}
         }
@@ -926,17 +926,8 @@ impl App {
             4 => {
                 self.config.home_more_recommend = !self.config.home_more_recommend;
                 self.persist_config();
-                if self.page == Page::Home
-                    && let Err(err) = self.load_home_recommendations().await
-                {
-                    status::error(format!(
-                        "{}: {}",
-                        self.lang_text(
-                            "推荐歌单刷新失败",
-                            "Failed to refresh home recommendations",
-                        ),
-                        err
-                    ));
+                if !matches!(self.page, Page::Login | Page::Loading) {
+                    self.refresh_home_recommendations();
                 }
             }
             5 => {

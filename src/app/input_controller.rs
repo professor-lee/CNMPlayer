@@ -167,7 +167,7 @@ impl App {
         }
 
         match self.page {
-            Page::Login => self.handle_login_key(key).await,
+            Page::Login => self.handle_login_key(key),
             Page::Loading => {}
             Page::Home => self.handle_home_key(key).await,
             Page::Playlist => self.handle_playlist_key(key).await,

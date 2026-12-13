@@ -13,12 +13,17 @@ use super::response::first_non_empty;
 use super::response::parse_value_as_string;
 use super::response::response_code;
 use super::roam::fetch_private_roam_page;
+use crate::render::wake::WakeSignal;
 use crate::status;
-use anyhow::Result;
+use compio::runtime::JoinHandle;
 use cria::ApiResponse;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
+use futures::FutureExt;
 use serde_json::Value;
+use std::time::Duration;
+
+const HOME_REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(crate) struct HomeTile {
     pub(crate) id: Option<String>,
@@ -71,6 +76,8 @@ pub(crate) struct HomeState {
     pub(crate) tiles: Vec<HomeTile>,
     pub(super) scroll_row_offset: usize,
     pub(super) visible_rows: usize,
+    // HomeTile 持有不可复制的封面状态，直接拥有任务并移动结果，不克隆整个首页。
+    refresh: Option<JoinHandle<Option<Vec<HomeTile>>>>,
 }
 
 impl Default for HomeState {
@@ -81,11 +88,43 @@ impl Default for HomeState {
             tiles: vec![HomeTile::placeholder_daily()],
             scroll_row_offset: 0,
             visible_rows: 1,
+            refresh: None,
         }
     }
 }
 
 impl HomeState {
+    fn start_refresh(
+        &mut self,
+        request: impl Future<Output = Vec<HomeTile>> + 'static,
+        wake: WakeSignal,
+    ) {
+        // 替换句柄即取消前一代；登出时 reset_pages 整体丢弃 HomeState。
+        self.refresh = Some(compio::runtime::spawn(async move {
+            let result = compio::time::timeout(HOME_REFRESH_TIMEOUT, request)
+                .await
+                .ok();
+            wake.notify();
+            result
+        }));
+    }
+
+    fn take_refresh(&mut self) -> Option<Result<Vec<HomeTile>, &'static str>> {
+        let completed = self.refresh.as_mut()?.now_or_never()?;
+        self.refresh = None;
+        Some(match completed {
+            Ok(Some(tiles)) => Ok(tiles),
+            Ok(None) => Err(status::localized(
+                "推荐歌单刷新超时",
+                "Home recommendation refresh timed out",
+            )),
+            Err(_) => Err(status::localized(
+                "推荐歌单刷新任务异常退出",
+                "Home recommendation refresh task failed",
+            )),
+        })
+    }
+
     fn total_virtual_rows(&self) -> usize {
         if self.tiles.is_empty() {
             return 0;
@@ -631,10 +670,21 @@ impl App {
         self.open_browse_page(Page::Playlist);
     }
 
-    pub(super) async fn load_home_recommendations(&mut self) -> Result<()> {
-        let tiles = fetch_home_tiles(&mut self.api, self.config.home_more_recommend).await;
-        self.apply_home_tiles(tiles);
-        Ok(())
+    pub(super) fn refresh_home_recommendations(&mut self) {
+        let mut api = self.api.clone();
+        let show_more = self.config.home_more_recommend;
+        self.browse.home.start_refresh(
+            async move { fetch_home_tiles(&mut api, show_more).await },
+            self.wake.clone(),
+        );
+    }
+
+    pub(super) fn tick_home_recommendations(&mut self) {
+        match self.browse.home.take_refresh() {
+            Some(Ok(tiles)) => self.apply_home_tiles(tiles),
+            Some(Err(message)) => status::error(message),
+            None => {}
+        }
     }
 
     /// 应用首页推荐 tile（首页刷新与启动初始化共用）。
@@ -644,3 +694,6 @@ impl App {
         self.sync_home_roam_tile_cover();
     }
 }
+
+#[cfg(test)]
+mod tests;

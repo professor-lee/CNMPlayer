@@ -96,6 +96,7 @@ impl App {
         self.sync_mpris_exposure();
         // 全屏页不跑宿主主循环，收藏的派发/收敛要在这里推进。
         self.tick_like_sync();
+        self.tick_home_recommendations();
         // 下载结果与图标状态同理（全屏页也能发起下载）。
         self.tick_download();
         self.sync_analysis_demand();
@@ -341,14 +342,8 @@ impl App {
                 self.clear_playback_memory();
             }
         }
-        if recommendations_changed
-            && self.page != Page::Login
-            && let Err(error) = self.load_home_recommendations().await
-        {
-            status::error(format!(
-                "{}: {error}",
-                self.lang_text("推荐歌单刷新失败", "Failed to refresh home recommendations"),
-            ));
+        if recommendations_changed && !matches!(self.page, Page::Login | Page::Loading) {
+            self.refresh_home_recommendations();
         }
     }
 

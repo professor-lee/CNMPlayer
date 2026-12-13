@@ -41,7 +41,6 @@ pub(crate) mod tracks;
 #[cfg(feature = "easter-egg")]
 use self::about::AboutEasterEgg;
 use self::api::ApiState;
-use self::auth::LoginMethod;
 use self::auth::LoginState;
 use self::browse_controller::BrowseController;
 use self::cache_maintenance::CacheMaintenance;
@@ -211,7 +210,6 @@ pub(crate) struct App {
     /// 作者页的上一级：从搜索页进是搜索页，从全屏页点作者名进是首页。
     author_return_page: Page,
     playlist_section_return_snapshot: Option<PlaylistState>,
-    qr_last_poll_at: Option<Instant>,
     last_global_hotkey_at: Option<Instant>,
     last_content_click: Option<(Instant, Page, usize)>,
     mini_spectrum: Spectrum,
@@ -370,7 +368,6 @@ impl App {
             playlist_return_page: Page::Home,
             author_return_page: Page::Home,
             playlist_section_return_snapshot: None,
-            qr_last_poll_at: None,
             last_global_hotkey_at: None,
             last_content_click: None,
             mini_spectrum: Spectrum::new(MINI_BARS),
@@ -518,26 +515,13 @@ impl App {
         trim_allocator_periodically();
         self.tick_startup_init().await;
         self.tick_startup_loading();
+        self.tick_home_recommendations();
+        if self.page == Page::Login {
+            self.tick_login();
+        }
         self.sync_analysis_demand();
         #[cfg(feature = "easter-egg")]
         self.tick_about_easter_egg();
-
-        if self.page == Page::Login && self.login.method == LoginMethod::Qr {
-            if self.login.qr_key.trim().is_empty() {
-                return;
-            }
-
-            let now = Instant::now();
-            if let Some(last) = self.qr_last_poll_at
-                && now.duration_since(last) < Duration::from_millis(1400)
-            {
-                return;
-            }
-
-            self.qr_last_poll_at = Some(now);
-            self.check_qr_status_and_login().await;
-            self.sync_analysis_demand();
-        }
     }
 
     /// Periodic stderr maintenance runs off the UI reactor, with one job at a time.

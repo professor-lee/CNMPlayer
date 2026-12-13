@@ -1,4 +1,6 @@
+use super::super::startup::load_playback_memory;
 use super::super::startup::step;
+use crate::data::config::Language;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -32,4 +34,15 @@ async fn restore_uses_remaining_budget_and_drops_pending_work() {
     .await;
     assert!(result.is_none());
     assert!(dropped.get());
+}
+
+#[compio::test]
+async fn exhausted_restore_deadline_returns_a_localized_failure_before_disk_access() {
+    for (lang, expected) in [
+        (Language::Zh, "播放记忆恢复超时"),
+        (Language::En, "Playback memory restore timed out"),
+    ] {
+        let result = load_playback_memory(Instant::now(), lang).await;
+        assert!(matches!(result, Err(error) if error.starts_with(expected)));
+    }
 }

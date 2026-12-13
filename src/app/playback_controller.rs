@@ -1010,34 +1010,10 @@ impl App {
             });
     }
 
-    pub(super) async fn try_restore_playback_memory(&mut self) {
-        if !self.config.playback_memory {
-            return;
-        }
-
-        let result = compio::runtime::spawn_blocking(playback_session::load).await;
-        let detail = match result {
-            Ok(Ok(Some(record))) => Ok(record),
-            Ok(Ok(None)) => return,
-            Ok(Err(error)) => Err(format!("{error:#}")),
-            Err(_) => Err(self
-                .lang_text("读取任务异常退出", "the load task panicked")
-                .to_string()),
-        };
-        let record = match detail {
-            Ok(record) => record,
-            Err(detail) => {
-                status::error(format!(
-                    "{}: {detail}",
-                    self.lang_text(
-                        "播放记忆读取失败，保留原文件",
-                        "Playback memory could not be read; original preserved",
-                    )
-                ));
-                return;
-            }
-        };
-
+    pub(super) async fn apply_playback_memory(
+        &mut self,
+        record: playback_session::PlaybackSessionRecord,
+    ) {
         let is_roam = record.source_playlist_id.as_deref() == Some(HOME_PRIVATE_ROAM_TILE_ID);
         let window = if is_roam {
             private_roam_window(record.queue.len(), record.current_index).0
