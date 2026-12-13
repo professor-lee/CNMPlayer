@@ -173,6 +173,7 @@ Test-Case 'latest tag installs amd64 with notices and appends the directory to b
     $result = Invoke-CNMPlayerInstaller
     Assert-Equal 'v9.9.9' $result.Version 'version'
     Assert-Equal 'amd64' $result.Architecture 'architecture'
+    Assert-Equal 'cnmplayer' $result.StartCommand 'normal launch command'
     Assert-Equal ([System.IO.Path]::GetFullPath($dir)) $result.InstallDir 'install dir'
     Assert-Equal ($path.TrimEnd([IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $dir) $env:PATH 'current PATH'
     Assert-Equal $dir $script:UserPath 'user PATH contains no machine entries'
@@ -188,6 +189,47 @@ Test-Case 'latest tag installs amd64 with notices and appends the directory to b
     Assert-Contains $uris 'releases/download/v9.9.9/CNMPlayer_v9.9.9_windows_amd64.zip' 'archive URL'
 }
 
+Test-Case 'a session PATH failure after upgrade still registers the user PATH' {
+    param($root)
+    Init $root
+    $dir = Join-Path $root "player's folder"
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    Add-Release 'v1.2.3' 'amd64' | Out-Null
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    Invoke-CNMPlayerInstaller | Out-Null
+    $env:CNMPLAYER_VERSION = $null
+    $env:PATH = $savedPath
+    $script:UserPath = ''
+    function Add-PathDirectory($Current, $Directory) { throw 'invalid session entry' }
+    function Update-UserPath($Directory) { $script:UserPath = $Directory }
+    $WarningPreference = 'Stop'
+    $warnings = Join-Path $root 'warnings.txt'
+    $result = Invoke-CNMPlayerInstaller 3> $warnings
+    Assert-Contains (Get-Content -Raw -LiteralPath $warnings) 'invalid session entry' 'session warning'
+    Assert-Equal $savedPath $env:PATH 'failed session PATH unchanged'
+    Assert-Equal $dir $script:UserPath 'independent user registration'
+    Assert-Equal 'v9.9.9' (Get-Marker $dir).version 'upgrade committed'
+    Assert-Contains ([IO.File]::ReadAllText($result.BinaryPath)) 'binary v9.9.9 amd64' 'new binary'
+    $command = [scriptblock]::Create($result.StartCommand).Ast.EndBlock.Statements[0].PipelineElements[0]
+    Assert-Equal 'Ampersand' $command.InvocationOperator 'call operator'
+    Assert-Equal $result.BinaryPath $command.CommandElements[0].Value 'direct launch path with apostrophe'
+}
+
+Test-Case 'a user PATH failure keeps the new session entry and gives a direct command' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root 'install'
+    function Update-UserPath($Directory) { throw 'user PATH denied' }
+    $warnings = Join-Path $root 'warnings.txt'
+    $result = Invoke-CNMPlayerInstaller 3> $warnings
+    Assert-Contains (Get-Content -Raw -LiteralPath $warnings) 'user PATH denied' 'user warning'
+    Assert-Contains $env:PATH $result.InstallDir 'session registration retained'
+    Assert-True (Test-Path -LiteralPath $result.BinaryPath) 'executable installed'
+    Assert-Equal "& '$($result.BinaryPath)'" $result.StartCommand 'direct launch'
+}
+
 Test-Case 'quoted, expanded, case-insensitive path entries are preserved without duplication' {
     param($root)
     Init $root
@@ -196,11 +238,11 @@ Test-Case 'quoted, expanded, case-insensitive path entries are preserved without
     $script:UserPath = $entry
     $env:PATH = $dir.ToUpperInvariant() + [IO.Path]::DirectorySeparatorChar
     $current = $env:PATH
-    Register-InstallDirectory $dir
+    Assert-True (Register-InstallDirectory $dir) 'both PATH updates succeeded'
     Assert-Equal $entry $script:UserPath 'raw expandable user PATH'
     Assert-Equal $current $env:PATH 'current PATH'
     $script:UserPath = 'prior' + [IO.Path]::PathSeparator
-    Register-InstallDirectory $dir
+    Assert-True (Register-InstallDirectory $dir) 'both PATH updates succeeded'
     Assert-Equal ('prior' + [IO.Path]::PathSeparator + $dir) $script:UserPath 'trailing separator reused'
 }
 

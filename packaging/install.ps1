@@ -319,9 +319,23 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
     }
 
     function Register-InstallDirectory([string]$Directory) {
-        $env:PATH = Add-PathDirectory $env:PATH $Directory
+        if ($Directory.Contains([string][System.IO.Path]::PathSeparator)) {
+            Write-Warning 'The install directory contains a PATH separator.' -WarningAction Continue
+            return $false
+        }
+        # The directory switch has committed. Neither PATH update depends on the other.
+        $registered = $true
+        try { $env:PATH = Add-PathDirectory $env:PATH $Directory }
+        catch {
+            $registered = $false
+            Write-Warning "Installed successfully, but could not update the current session PATH. $($_.Exception.Message)" -WarningAction Continue
+        }
         try { Update-UserPath $Directory }
-        catch { Write-Warning "Installed successfully, but could not update or broadcast your user PATH. Check '$Directory' in your user PATH. $($_.Exception.Message)" }
+        catch {
+            $registered = $false
+            Write-Warning "Installed successfully, but could not update or broadcast your user PATH. Check '$Directory' in your user PATH. $($_.Exception.Message)" -WarningAction Continue
+        }
+        return $registered
     }
 
     function Invoke-CNMPlayerInstaller {
@@ -359,14 +373,17 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
             $state = Get-InstallState $installDir
             Move-InstallTree $payload $installDir $parent ($state -ne 'missing')
 
-            $pathSafe = -not $installDir.Contains([string][System.IO.Path]::PathSeparator)
-            if ($pathSafe) { Register-InstallDirectory $installDir }
+            $binaryPath = Join-Path $installDir 'cnmplayer.exe'
+            $startCommand = 'cnmplayer'
+            if (-not (Register-InstallDirectory $installDir)) {
+                $startCommand = "& '{0}'" -f $binaryPath.Replace("'", "''")
+            }
             [pscustomobject]@{
-                PathSafe = $pathSafe
+                StartCommand = $startCommand
                 Version = $tag
                 Architecture = $architecture
                 InstallDir = $installDir
-                BinaryPath = (Join-Path $installDir 'cnmplayer.exe')
+                BinaryPath = $binaryPath
                 Reinstalled = ($state -eq 'owned')
             }
         }
@@ -380,8 +397,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
         Write-Host ("Installed CNMPlayer {0} ({1}) to {2}" -f $result.Version, $result.Architecture, $result.InstallDir)
         foreach ($name in $cnmFiles) { Write-Host ('  ' + (Join-Path $result.InstallDir $name)) }
         Write-Host ('  ' + (Join-Path $result.InstallDir $cnmMarker))
-        if ($result.PathSafe) { Write-Host 'Run cnmplayer to start.' }
-        else { Write-Warning "The install directory contains a PATH separator. Run '$($result.BinaryPath)' directly." }
+        Write-Host ("Run {0} to start." -f $result.StartCommand)
         Write-Host 'Re-run the same command to upgrade or reinstall.'
         Write-Host 'To uninstall, delete only the files listed above and remove the install directory from your user PATH.'
     }
