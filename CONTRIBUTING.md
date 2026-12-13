@@ -129,7 +129,7 @@ CI (`.github/workflows/ci.yml`) runs on pull requests targeting `main` / `develo
 - `quality` runs on stable with the `rustfmt` and `clippy` components:
   `cargo fmt --all -- --check`, then two clippy runs with `-D warnings` — with
   `--all-features` and with `--no-default-features`.
-- macOS runs clippy and tests on Apple silicon and Intel. Windows builds the native MSVC executable on x64 and ARM64. All three systems run offline installer tests.
+- macOS (Apple silicon and Intel) and Windows (native MSVC on x64 and ARM64) run Clippy and the full Rust tests with and without default features. All three systems run offline installer tests.
 - `aur-packaging` exercises the AUR recipes with isolated local Git remotes (see
   *AUR packaging* below).
 
@@ -151,7 +151,7 @@ cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
 A bare `cargo clippy` is not the gate: the `quality` job adds `-D warnings` and covers both feature sets, so passing it locally does not mean that job will pass.
 
-Release version bumps are separate from normal pull requests. Changes to the release workflow or installers on `develop` rehearse the build without publishing. A `v*` tag matching `Cargo.toml` publishes Linux (`.tar.xz`), macOS (`.tar.gz`, ad-hoc signed) and Windows (`.zip`) archives for amd64/aarch64, the two installers, and `SHA256SUMS`. The gate checks all six archives and their flat contents before publication. AUR sync and backmerge follow the tag release; manual `sync_aur` reuses an existing release instead of rebuilding its binaries. To rehearse an older tag, run the workflow from that tag.
+Release version bumps are separate from normal pull requests. Changes to the release workflow or installers on `develop` rehearse the build without publishing. A `v*` tag matching `Cargo.toml` publishes Linux (`.tar.xz`), macOS (`.tar.gz`, ad-hoc signed) and Windows (`.zip`) archives for amd64/aarch64, the two installers, and `SHA256SUMS`. The gate checks all six archives and their flat contents before publication. AUR sync and backmerge follow the tag release; manual `sync_aur` reuses an existing release instead of rebuilding its binaries. To rehearse an older tag, run the workflow from that tag. Rerunning publication skips identical files and uploads only missing assets. A digest mismatch or an unpublished release requires manual review; reruns never replace existing assets.
 
 ### Release backmerge
 

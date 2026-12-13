@@ -107,7 +107,7 @@ CI（`.github/workflows/ci.yml`）在面向 `main` / `develop` 的 PR 以及推�
 
 - `build-and-test`：在 stable 上以默认特性与 `--no-default-features` 两组运行 `cargo check` 与 `cargo test`（`--workspace --locked --all-targets`）。
 - `quality`：在 stable 上并装好 `rustfmt`、`clippy` 组件后运行 `cargo fmt --all -- --check`，随后是两次带 `-D warnings` 的 clippy —— `--all-features` 与 `--no-default-features`。
-- macOS 在 Apple 芯片与 Intel 上运行 clippy 和测试；Windows 在 x64 与 ARM64 上编译原生 MSVC 可执行文件。三个系统都运行离线安装测试。
+- macOS（Apple 芯片与 Intel）和 Windows（x64 与 ARM64 原生 MSVC）均在默认特性和无默认特性下运行 Clippy 与完整 Rust 测试。三个系统都运行离线安装测试。
 - `aur-packaging`：用隔离的本地 Git 远端检查 AUR 配方（见下文「AUR 打包维护」）。
 
 对应的本地命令（按 job 分组）：
@@ -127,7 +127,7 @@ cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
 随手一条 `cargo clippy` 不等同于门禁：`quality` 额外要求 `-D warnings` 并覆盖两种特性组合，因此本地单独跑通并不代表该 job 会通过。
 
-版本号调整不属于普通 PR。`develop` 上的发版工作流或安装器改动只演练构建，不发布。与 `Cargo.toml` 版本一致的 `v*` tag 会发布 Linux（`.tar.xz`）、macOS（`.tar.gz`，ad-hoc 签名）、Windows（`.zip`）各自的 amd64/aarch64 包、两个安装器与 `SHA256SUMS`。发布前核对全部六个压缩包及其平铺内容。AUR 同步与回合并跟随正式发版；手动 `sync_aur` 复用已有 Release，不重新编译二进制。演练旧标签请从该标签运行相应版本的工作流。
+版本号调整不属于普通 PR。`develop` 上的发版工作流或安装器改动只演练构建，不发布。与 `Cargo.toml` 版本一致的 `v*` tag 会发布 Linux（`.tar.xz`）、macOS（`.tar.gz`，ad-hoc 签名）、Windows（`.zip`）各自的 amd64/aarch64 包、两个安装器与 `SHA256SUMS`。发布前核对全部六个压缩包及其平铺内容。AUR 同步与回合并跟随正式发版；手动 `sync_aur` 复用已有 Release，不重新编译二进制。演练旧标签请从该标签运行相应版本的工作流。重跑发布时只补传缺失的资产，摘要相同则跳过。遇到摘要不符或尚未公开的发布会停止，交由维护者核实，不覆盖已有资产。
 
 ### 发版后回合并
 

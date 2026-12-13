@@ -37,6 +37,10 @@ jobs:
         if: matrix.feature_name == 'default'
         run: python3 .github/scripts/test_install_unix.py
 
+      - name: Test release publication offline
+        if: matrix.feature_name == 'default'
+        run: python3 .github/scripts/test_publish_release.py
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -179,11 +183,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
       - run: cargo build --locked --target ${{ matrix.target }}
-      - run: 'cargo test --locked --target ${{ matrix.target }} --bin cnmplayer -- win::'
+      - run: cargo check --workspace --locked --all-targets --target ${{ matrix.target }}
+      - run: cargo check --workspace --locked --all-targets --target ${{ matrix.target }} --no-default-features
+      - run: cargo clippy --workspace --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+      - run: cargo clippy --workspace --locked --all-targets --target ${{ matrix.target }} --no-default-features -- -D warnings
+      - run: cargo test --workspace --locked --all-targets --target ${{ matrix.target }}
+      - run: cargo test --workspace --locked --all-targets --target ${{ matrix.target }} --no-default-features
 
   aur-packaging:
     name: AUR packaging integration
