@@ -27,7 +27,9 @@ use crate::data::playback_session;
 use crate::data::playback_session::PlaybackSessionRecord;
 use crate::data::private_roam::PrivateRoamMode;
 use crate::status;
+use crate::tmplayer::data::about::record_release_check;
 use compio::runtime::JoinHandle;
+use semver::Version;
 use std::collections::HashSet;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
@@ -43,6 +45,71 @@ use std::time::Instant;
 const STARTUP_INIT_BUDGET: Duration = Duration::from_secs(12);
 /// 单步超时上限：一次挂死不许吃光整条预算。
 const STARTUP_INIT_STEP_TIMEOUT: Duration = Duration::from_secs(6);
+const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/professor-lee/CNMPlayer/releases/latest";
+const RELEASE_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn newer_release(current: &str, body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Release<'a> {
+        tag_name: &'a str,
+        draft: bool,
+        prerelease: bool,
+    }
+
+    // serde 也允许用位置数组反序列化结构体；该端点只接受具名字段的对象。
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let release: Release<'_> = serde_json::from_slice(body).ok()?;
+    if release.draft || release.prerelease {
+        return None;
+    }
+    let tag = release.tag_name;
+    let latest = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
+    let current = Version::parse(current).ok()?;
+    // 构建元数据不参与版本优先级比较，也不显示在更新提示里。
+    if !latest.pre.is_empty() || !latest.cmp_precedence(&current).is_gt() {
+        return None;
+    }
+    Some(format!(
+        "{}.{}.{}",
+        latest.major, latest.minor, latest.patch
+    ))
+}
+
+async fn check_latest_release(
+    builder: cyper::ClientBuilder,
+    url: &str,
+    current: &str,
+    timeout: Duration,
+) -> Option<String> {
+    // 不复用音乐请求的默认头或会话；只请求一次，响应头和正文共用一个截止时间。
+    compio::time::timeout(timeout, async {
+        let client = builder
+            .redirect(cyper::redirect::Policy::none())
+            .build()
+            .ok()?;
+        let response = client
+            .get(url)
+            .ok()?
+            .header(
+                http::header::USER_AGENT,
+                concat!("CNMPlayer/", env!("CARGO_PKG_VERSION")),
+            )
+            .ok()?
+            .send()
+            .await
+            .ok()?;
+        if response.status() != http::StatusCode::OK {
+            return None;
+        }
+        newer_release(current, &response.bytes().await.ok()?)
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionSource {
@@ -85,6 +152,7 @@ enum StartupEvent {
     },
     /// 扫码登录二维码。
     QrCode(QrLoginCode),
+    Release(Option<String>),
     Error(String),
     /// 只有完成读盘后才交给 UI 更新队列，超时不再需要回滚半个播放状态。
     Done {
@@ -153,7 +221,22 @@ impl StartupInit {
         let (tx, rx) = mpsc::channel();
         let wake = api.wake_signal();
         let runner = compio::runtime::spawn(async move {
-            run_startup_init(api, config, source, roam, tx).await;
+            let session = run_startup_init(api, config, source, roam, &tx);
+            let done = if source == SessionSource::JustLoggedIn {
+                session.await
+            } else {
+                // 仅冷启动时并行检查，不占登录链的步骤，进入主界面前两处 about 已共享结果。
+                let check = check_latest_release(
+                    cyper::Client::builder(),
+                    LATEST_RELEASE_URL,
+                    env!("CARGO_PKG_VERSION"),
+                    RELEASE_CHECK_TIMEOUT,
+                );
+                let (done, version) = futures::join!(session, check);
+                let _ = tx.send(StartupEvent::Release(version));
+                done
+            };
+            let _ = tx.send(done);
             wake.notify();
         });
         Self {
@@ -291,8 +374,8 @@ async fn run_startup_init(
     config: Config,
     source: SessionSource,
     roam: Option<PrivateRoamMode>,
-    tx: Sender<StartupEvent>,
-) {
+    tx: &Sender<StartupEvent>,
+) -> StartupEvent {
     let lang = config.language;
     let deadline = Instant::now() + STARTUP_INIT_BUDGET;
     let mut done = 0usize;
@@ -361,11 +444,10 @@ async fn run_startup_init(
             }
         }
         let _ = tx.send(StartupEvent::Step { done: done.max(1) });
-        let _ = tx.send(StartupEvent::Done {
+        return StartupEvent::Done {
             api,
             playback: Ok(None),
-        });
-        return;
+        };
     }
 
     let unlocked = step(deadline, fetch_vip_unlocked(&mut api)).await;
@@ -458,7 +540,7 @@ async fn run_startup_init(
     } else {
         Ok(None)
     };
-    let _ = tx.send(StartupEvent::Done { api, playback });
+    StartupEvent::Done { api, playback }
 }
 
 impl App {
@@ -506,6 +588,7 @@ impl App {
             StartupEvent::Roam { tracks } => self.apply_private_roam_refresh(tracks),
             StartupEvent::Home { tiles } => self.apply_home_tiles(tiles),
             StartupEvent::QrCode(code) => self.apply_qr_login_code(code),
+            StartupEvent::Release(version) => record_release_check(version),
             StartupEvent::Error(message) => status::error(message),
             StartupEvent::Done { api, playback } => {
                 self.api = api;

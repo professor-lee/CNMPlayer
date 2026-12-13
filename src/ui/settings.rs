@@ -6,10 +6,10 @@ use crate::data::config::{
     AudioQuality, BarChannels, BarNumber, DownloadQuality, Language, VisualizeMode,
 };
 use crate::data::keymap::{self, KeyRow, KeyView};
-use crate::tmplayer::data::about::{BrailleImage, about_info};
+use crate::tmplayer::data::about::{BrailleImage, about_info, about_version_line};
 use crate::tmplayer::ui::borders::SOLID_BORDER;
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
@@ -994,6 +994,7 @@ fn draw_about_version(frame: &mut Frame, app: &App, area: Rect) {
     #[cfg(feature = "easter-egg")]
     if app.about_egg.phase == crate::app::about::EasterEggPhase::Active {
         use crate::render::mascot;
+        use ratatui::layout::Alignment;
 
         frame.render_widget(
             Paragraph::new(mascot::MASCOT_CAPTION)
@@ -1008,15 +1009,12 @@ fn draw_about_version(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let info = about_info();
     frame.render_widget(
-        Paragraph::new(format!("v{}", info.version))
-            .alignment(Alignment::Center)
-            .style(
-                Style::default()
-                    .fg(app.theme.color_subtext())
-                    .bg(app.theme.color_surface()),
-            ),
+        Paragraph::new(about_version_line(app.theme.color_accent())).style(
+            Style::default()
+                .fg(app.theme.color_subtext())
+                .bg(app.theme.color_surface()),
+        ),
         area,
     );
 }
