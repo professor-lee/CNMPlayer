@@ -1,11 +1,14 @@
 use crate::data::config::Config;
-use crate::data::keymap::{KEY_TOGGLE_KEYBINDS, keybind_matches};
+use crate::data::keymap::{KEY_FORCE_QUIT, KEY_TOGGLE_KEYBINDS, keybind_matches};
 use crate::tmplayer::app::state::Overlay;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
+    /// 只退出全屏，返回宿主。
     Quit,
+    /// 退出整个应用，由宿主完成正常退出清理。
+    QuitApplication,
     TogglePlayPause,
     Prev,
     Next,
@@ -84,7 +87,10 @@ pub enum Action {
 }
 
 pub fn map_key(ev: KeyEvent, overlay: Overlay, config: &Config) -> Action {
-    // modal-specific handling first
+    // 固定强退键优先于弹窗、行内编辑及用户配置的快捷键。
+    if keybind_matches(KEY_FORCE_QUIT, ev) {
+        return Action::QuitApplication;
+    }
     if overlay == Overlay::SettingsModal {
         if keybind_matches(&config.keybind_settings, ev) {
             return Action::CloseOverlay;

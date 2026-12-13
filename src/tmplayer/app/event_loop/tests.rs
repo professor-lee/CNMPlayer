@@ -278,6 +278,28 @@ impl HostPlaybackBridge for TransitionHost {
 }
 
 #[compio::test]
+async fn force_quit_from_text_input_supersedes_pending_navigation() {
+    use crate::data::config::Language;
+    use crate::ui::theme::Theme;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = AppState::new(Config::default(), Theme::default(), Language::Zh);
+    let mut host = TransitionHost {
+        wake: crate::render::wake::WakeSignal::default(),
+    };
+    app.overlay = Overlay::DownloadPathEditModal;
+    app.artist_cycle = Some((0, Instant::now()));
+    app.exit_request = Some(FullscreenExit::BackToHostOpenAlbum);
+    let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let action = map_key(key, app.overlay, &app.config);
+    handle_action(&mut app, &mut host, action, &UiLayout::default())
+        .await
+        .unwrap();
+    assert_eq!(app.exit_request, Some(FullscreenExit::QuitApplication));
+    assert!(app.artist_cycle.is_none());
+}
+
+#[compio::test]
 async fn fullscreen_page_transition_keeps_animation_frame_pacing() {
     let mut app = AppState::new(
         Config::default(),

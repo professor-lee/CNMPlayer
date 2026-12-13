@@ -1,12 +1,11 @@
 use super::App;
 use super::Overlay;
 use super::Page;
-use super::keybinds::KeybindAction;
-use super::keybinds::keybind_matches;
 use super::presentation::SmallWindowMode;
 use super::search_controller::SEARCH_BOX_ANIM_DURATION;
 use super::sidebar::HomeSidebarHit;
 use super::sidebar::HomeSidebarSection;
+use crate::data::keymap::{KeybindAction, host_action, keybind_matches};
 use crate::render::motion::Curve;
 use crate::render::motion::Toggle;
 use crate::ui::page_lyrics;
@@ -120,10 +119,7 @@ impl App {
 
         if self.page_transition_active()
             && !(key.code == KeyCode::Esc && self.page_transition_can_go_back())
-            && !matches!(
-                self.keybind_action_from_event(key),
-                Some(KeybindAction::Quit)
-            )
+            && host_action(&self.config, key) != Some(KeybindAction::Quit)
         {
             return;
         }
@@ -160,10 +156,7 @@ impl App {
         if self.page == Page::Loading {
             // 加载页不响应页面快捷键，但退出键必须留着：初始化万一被网络
             // 拖住，用户不能只剩 Ctrl+C。
-            if matches!(
-                self.keybind_action_from_event(key),
-                Some(KeybindAction::Quit)
-            ) {
+            if host_action(&self.config, key) == Some(KeybindAction::Quit) {
                 self.should_quit = true;
             }
             return;
@@ -191,7 +184,7 @@ impl App {
             return;
         }
 
-        let Some(action) = self.keybind_action_from_event(key) else {
+        let Some(action) = host_action(&self.config, key) else {
             return;
         };
         match action {
@@ -595,25 +588,9 @@ impl App {
     }
 
     async fn try_handle_configured_hotkey(&mut self, key: KeyEvent) -> bool {
-        let Some(action) = self.keybind_action_from_event(key) else {
+        let Some(action) = host_action(&self.config, key) else {
             return false;
         };
-
-        if matches!(
-            action,
-            KeybindAction::ToggleLikeFullscreen
-                | KeybindAction::FullscreenPrev
-                | KeybindAction::FullscreenNext
-                | KeybindAction::FullscreenTogglePlayPause
-                | KeybindAction::FullscreenToggleMode
-                | KeybindAction::FullscreenEq
-                | KeybindAction::FullscreenEqReset
-                | KeybindAction::SmallWindowToggle
-                | KeybindAction::FullscreenOpenArtist
-                | KeybindAction::FullscreenOpenAlbum
-        ) {
-            return false;
-        }
         // 只在私人漫游页生效；其它页面继续按页面导航处理。
         if matches!(action, KeybindAction::PrivateRoamMode) && !self.private_roam_page_active() {
             return false;
@@ -659,20 +636,9 @@ impl App {
             KeybindAction::Next => self.play_next_hotkey().await,
             KeybindAction::TogglePlayPause => self.toggle_play_pause_hotkey().await,
             KeybindAction::ToggleMode => self.cycle_repeat_mode_hotkey(),
-            KeybindAction::FullscreenPrev => {}
-            KeybindAction::FullscreenNext => {}
-            KeybindAction::FullscreenTogglePlayPause => {}
-            KeybindAction::FullscreenToggleMode => {}
-            KeybindAction::FullscreenEq => {}
-            KeybindAction::FullscreenEqReset => {}
-            KeybindAction::ToggleLikeFullscreen => {}
             KeybindAction::ToggleLikeCollapsed => self.toggle_like_hotkey(),
-            KeybindAction::SmallWindowToggle => {}
             KeybindAction::Download => self.download_focused_song().await,
-            // 全屏页专用：宿主侧不处理（与其余 Fullscreen* 动作同理）。
-            KeybindAction::DownloadFullscreen => {}
             KeybindAction::ToggleSubscribe => self.toggle_subscription_hotkey(),
-            KeybindAction::FullscreenOpenArtist | KeybindAction::FullscreenOpenAlbum => {}
             KeybindAction::PrivateRoamMode => self.cycle_private_roam_mode_hotkey(),
         }
     }

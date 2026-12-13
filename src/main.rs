@@ -492,6 +492,7 @@ async fn launch_tmplayer_fullscreen(
     app.set_fullscreen_context(false);
     app.reset_main_spectrum();
     match exit {
+        Some(tmplayer::FullscreenExit::QuitApplication) => app.should_quit = true,
         Some(tmplayer::FullscreenExit::BackToHostOpenSettings) => {
             app.open_settings_from_fullscreen()
         }
