@@ -87,6 +87,11 @@ pub(super) struct DownloadCandidate {
 }
 
 impl App {
+    pub(crate) async fn shutdown_downloads(&mut self) {
+        self.downloads.pending_intents.invalidate_session();
+        self.downloads.manager.shutdown().await;
+    }
+
     /// 当前播放歌曲的下载图标状态（每帧缓存一次，全屏页只读不再查磁盘）。
     pub(crate) fn current_download_state(&self) -> Option<DownloadState> {
         if self.downloads.root.is_none() || self.playback.now_playing.is_none() {

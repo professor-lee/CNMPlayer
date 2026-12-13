@@ -353,6 +353,9 @@ async fn run() -> Result<()> {
     let run_result = run_app(&mut terminal, &mut app).await;
     drop(terminal);
     let restore_result = guard.restore();
+    if run_result.is_err() {
+        app.shutdown_downloads().await;
+    }
     let persistence_result = app.flush_persistence();
     run_result?;
     restore_result?;
@@ -436,6 +439,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
         if app.should_quit {
             app.persist_playback_memory_on_exit();
             app.persist_session_cookie();
+            app.shutdown_downloads().await;
             app.flush_listen_session_on_exit().await;
             break Ok(());
         }
