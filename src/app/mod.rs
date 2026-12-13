@@ -282,8 +282,12 @@ impl App {
         let download_root =
             crate::app::download::resolve_download_root(config.download_path.as_deref());
         let mpris_name = MprisName::new(&config.mpris_name, None);
-        let mpris_bridge =
-            MprisBridge::new(&cache_root, &config.cache, mpris_name.identity.clone());
+        let mpris_bridge = MprisBridge::new(
+            &cache_root,
+            &config.cache,
+            mpris_name.identity.clone(),
+            wake.clone(),
+        );
         if config.cache.clean_on_startup {
             cache_maintenance.request(cover_cache_dir.clone());
         }

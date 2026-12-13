@@ -8,11 +8,10 @@
 //! 需要的 HWND；这里借一个只用来承载 SMTC 的 `MediaPlayer`（关闭其命令管理器，按钮事件全部
 //! 转给宿主），Windows 10 1607 起可用。SMTC 对象放在专用线程里，绝不阻塞 UI。
 
-use super::MprisControlEvent;
-use super::MprisSyncPayload;
-use super::PlaybackRuntimeState;
-use super::PlaybackTrack;
+use super::{ControlSender, MetadataUpdate, MprisControlEvent, MprisSyncPayload, PendingSnapshot};
+use crate::app::playback_controller::{PlaybackRuntimeState, PlaybackTrack};
 use crate::data::config::CacheConfig;
+use crate::render::wake::WakeSignal;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -30,7 +29,8 @@ use windows::Storage::Streams::{
 use windows::core::{HSTRING, Ref, Result};
 
 pub struct MprisBridge {
-    tx: Sender<MprisSyncPayload>,
+    tx: Sender<()>,
+    pending: PendingSnapshot,
     event_rx: Receiver<MprisControlEvent>,
 }
 
@@ -41,20 +41,29 @@ impl MprisBridge {
         _cache_root: &Path,
         _cache_policy: &CacheConfig,
         _identity: std::sync::Arc<String>,
+        wake: WakeSignal,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<MprisSyncPayload>();
-        let (event_tx, event_rx) = mpsc::channel::<MprisControlEvent>();
+        let (tx, rx) = mpsc::channel();
+        let pending = PendingSnapshot::default();
+        let inbox = pending.clone();
+        let (event_tx, event_rx) = ControlSender::channel(wake);
         let spawned = std::thread::Builder::new()
             .name("cnmplayer-smtc".into())
-            .spawn(move || run(rx, event_tx));
+            .spawn(move || run(rx, inbox, event_tx));
         if let Err(err) = spawned {
             log::warn!("smtc thread spawn failed: {err}");
         }
-        Self { tx, event_rx }
+        Self {
+            tx,
+            pending,
+            event_rx,
+        }
     }
 
     pub fn update(&self, payload: MprisSyncPayload) {
-        let _ = self.tx.send(payload);
+        if self.pending.push(payload) {
+            let _ = self.tx.send(());
+        }
     }
 
     pub fn drain_control_events(&self) -> Vec<MprisControlEvent> {
@@ -62,7 +71,7 @@ impl MprisBridge {
     }
 }
 
-fn run(rx: Receiver<MprisSyncPayload>, events: Sender<MprisControlEvent>) {
+fn run(rx: Receiver<()>, pending: PendingSnapshot, events: ControlSender) {
     let mut session = match Session::new(events) {
         Ok(session) => session,
         Err(err) => {
@@ -71,17 +80,10 @@ fn run(rx: Receiver<MprisSyncPayload>, events: Sender<MprisControlEvent>) {
         }
     };
 
-    while let Ok(mut payload) = rx.recv() {
-        // 积压的快照只取最新状态，但中间那次携带的曲目元数据不能丢。
-        let mut track = payload.track.take();
-        while let Ok(mut next) = rx.try_recv() {
-            if let Some(next_track) = next.track.take() {
-                track = Some(next_track);
-            }
-            payload = next;
-        }
-        payload.track = track;
-
+    while rx.recv().is_ok() {
+        let Some(payload) = pending.take() else {
+            continue;
+        };
         if let Err(err) = session.apply(payload) {
             log::debug!("smtc sync failed: {err}");
         }
@@ -92,12 +94,12 @@ struct Session {
     // SMTC 属于这个 MediaPlayer，必须与之同生命周期。
     _player: MediaPlayer,
     smtc: SystemMediaTransportControls,
-    status: Option<MediaPlaybackStatus>,
+    status: MediaPlaybackStatus,
     duration: TimeSpan,
 }
 
 impl Session {
-    fn new(events: Sender<MprisControlEvent>) -> Result<Self> {
+    fn new(events: ControlSender) -> Result<Self> {
         let player = MediaPlayer::new()?;
         player.CommandManager()?.SetIsEnabled(false)?;
         let smtc = player.SystemMediaTransportControls()?;
@@ -138,27 +140,41 @@ impl Session {
         Ok(Self {
             _player: player,
             smtc,
-            status: None,
+            status: MediaPlaybackStatus::Closed,
             duration: TimeSpan::default(),
         })
     }
 
     fn apply(&mut self, payload: MprisSyncPayload) -> Result<()> {
-        let status = match payload.playback {
-            PlaybackRuntimeState::Playing => MediaPlaybackStatus::Playing,
-            PlaybackRuntimeState::Paused => MediaPlaybackStatus::Paused,
-            PlaybackRuntimeState::Stopped => MediaPlaybackStatus::Stopped,
+        let status = match (&payload.metadata, payload.playback) {
+            (MetadataUpdate::Clear, _) => MediaPlaybackStatus::Closed,
+            (MetadataUpdate::Unchanged, _) if self.status == MediaPlaybackStatus::Closed => {
+                return Ok(());
+            }
+            (_, PlaybackRuntimeState::Playing) => MediaPlaybackStatus::Playing,
+            (_, PlaybackRuntimeState::Paused) => MediaPlaybackStatus::Paused,
+            (_, PlaybackRuntimeState::Stopped) => MediaPlaybackStatus::Stopped,
         };
-        if self.status != Some(status) {
+        if self.status != status {
             self.smtc.SetPlaybackStatus(status)?;
-            self.status = Some(status);
+            self.status = status;
         }
 
-        if let Some(track) = payload.track {
-            self.duration = TimeSpan {
-                Duration: track.duration_ms.max(0).saturating_mul(10_000),
-            };
-            self.set_metadata(&track)?;
+        match payload.metadata {
+            MetadataUpdate::Unchanged => {}
+            MetadataUpdate::Set(track) => {
+                self.duration = TimeSpan {
+                    Duration: track.duration_ms.max(0).saturating_mul(10_000),
+                };
+                self.set_metadata(&track)?;
+            }
+            MetadataUpdate::Clear => {
+                self.duration = TimeSpan::default();
+                let updater = self.smtc.DisplayUpdater()?;
+                updater.ClearAll()?;
+                updater.Update()?;
+                return self.set_timeline(Duration::ZERO);
+            }
         }
 
         self.set_timeline(payload.position)
@@ -175,15 +191,16 @@ impl Session {
         music.SetAlbumArtist(&HSTRING::from(track.artist.trim()))?;
         music.SetAlbumTitle(&HSTRING::from(track.album.trim()))?;
 
-        if let Some(bytes) = track.cover.as_deref().filter(|bytes| !bytes.is_empty()) {
-            // 封面失败不影响标题等其余信息。
-            match thumbnail(bytes) {
-                Ok(reference) => updater.SetThumbnail(&reference)?,
-                Err(err) => log::debug!("smtc thumbnail failed: {err}"),
-            }
-        }
-
-        updater.Update()
+        let cover = track
+            .cover
+            .as_deref()
+            .filter(|bytes| !bytes.is_empty())
+            .map(thumbnail);
+        commit_metadata(
+            cover,
+            |reference| updater.SetThumbnail(reference),
+            || updater.Update(),
+        )
     }
 
     fn set_timeline(&self, position: Duration) -> Result<()> {
@@ -202,6 +219,20 @@ impl Session {
         timeline.SetPosition(TimeSpan { Duration: position })?;
         self.smtc.UpdateTimelineProperties(&timeline)
     }
+}
+
+/// 创建缩略图和向 SMTC 设置缩略图都可能失败，均不应阻断文本提交。
+fn commit_metadata<T>(
+    cover: Option<Result<T>>,
+    set_thumbnail: impl FnOnce(&T) -> Result<()>,
+    update: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Some(result) = cover
+        && let Err(err) = result.and_then(|reference| set_thumbnail(&reference))
+    {
+        log::debug!("smtc thumbnail failed: {err}");
+    }
+    update()
 }
 
 fn map_button(button: SystemMediaTransportControlsButton) -> Option<MprisControlEvent> {
@@ -226,3 +257,7 @@ fn thumbnail(bytes: &[u8]) -> Result<RandomAccessStreamReference> {
     stream.Seek(0)?;
     RandomAccessStreamReference::CreateFromStream(&stream)
 }
+
+#[cfg(test)]
+#[path = "smtc/tests.rs"]
+mod tests;
