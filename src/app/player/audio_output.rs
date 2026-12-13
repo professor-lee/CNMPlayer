@@ -39,7 +39,7 @@ struct LossState {
 }
 
 impl OutputLoss {
-    pub(crate) fn mark_lost(&self) {
+    pub(super) fn mark_lost(&self) {
         if !self.0.lost.swap(true, Ordering::AcqRel)
             && let Some(wake) = self.0.wake.get()
         {
@@ -47,19 +47,19 @@ impl OutputLoss {
         }
     }
 
-    pub(crate) fn is_lost(&self) -> bool {
+    pub(super) fn is_lost(&self) -> bool {
         self.0.lost.load(Ordering::Acquire)
     }
 }
 
-pub(crate) struct OutputSink {
+pub(super) struct OutputSink {
     device: MixerDeviceSink,
     mixer: Mixer,
     idle: IdlePump,
 }
 
 impl OutputSink {
-    pub(crate) fn new(device: MixerDeviceSink, loss: OutputLoss) -> Result<Self> {
+    pub(super) fn new(device: MixerDeviceSink, loss: OutputLoss) -> Result<Self> {
         let config = device.config();
         let (mixer, source) = rodio::mixer::mixer(config.channel_count(), config.sample_rate());
         let idle = IdlePump::spawn(source)?;
@@ -71,7 +71,7 @@ impl OutputSink {
         })
     }
 
-    pub(crate) fn mixer(&self) -> &Mixer {
+    pub(super) fn mixer(&self) -> &Mixer {
         &self.mixer
     }
 

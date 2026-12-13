@@ -1,12 +1,8 @@
-use super::AudioPlayerState;
-use super::track::Track;
-use super::wasapi_backend_is_fatal;
+use super::{AudioPlayerState, Track};
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use rodio::Source;
 use rodio::buffer::SamplesBuffer;
-use rodio::cpal::Error;
-use rodio::cpal::ErrorKind;
 use rodio::mixer::Mixer;
 use rodio::mixer::MixerSource;
 use rodio::mixer::mixer;
@@ -240,22 +236,4 @@ fn device_standby_consumes_seek_without_advancing_playback() {
     assert_eq!(track.position(), Duration::from_secs(3));
     pull(&mut output);
     assert_eq!(track.position(), Duration::from_secs(3));
-}
-
-#[test]
-fn wasapi_priority_warning_is_not_a_dead_output_loop() {
-    assert!(!wasapi_backend_is_fatal(&Error::with_message(
-        ErrorKind::BackendError,
-        "Failed to promote audio thread to real-time priority: access denied",
-    )));
-    for message in [
-        "IAudioClock::GetFrequency returned zero",
-        "Failed to get current padding: device error",
-        "Failed to get clock position: device error",
-    ] {
-        assert!(wasapi_backend_is_fatal(&Error::with_message(
-            ErrorKind::BackendError,
-            message
-        )));
-    }
 }

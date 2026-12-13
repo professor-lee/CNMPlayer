@@ -24,6 +24,9 @@ use self::track::Track;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use audio_output::OutputSink;
 mod track;
+#[cfg(any(windows, test))]
+#[path = "../../windows/wasapi.rs"]
+mod wasapi;
 use rodio::Source;
 use rodio::cpal::Error;
 use rodio::cpal::ErrorKind;
@@ -134,10 +137,8 @@ fn error_cb(output: Arc<OutputEvents>, host: HostId) -> impl Fn(Error) {
             output.loss.mark_lost();
             output.request_pause();
         }
-        // cpal 0.18.2 WASAPI 的线程提权失败会继续运行；时钟、缓冲区、
-        // 命令等其他 BackendError 则令 run_output 退出。
-        #[cfg(target_os = "windows")]
-        ErrorKind::BackendError if wasapi_backend_is_fatal(&e) => {
+        #[cfg(windows)]
+        ErrorKind::BackendError if wasapi::backend_is_fatal(&e) => {
             // 旧端点已经失效时，其后续退出不能把原地暂停升级成丢失曲目的停止。
             if !output.loss.is_lost() {
                 *output.failure.lock() = Some(e);
@@ -155,13 +156,6 @@ fn error_cb(output: Arc<OutputEvents>, host: HostId) -> impl Fn(Error) {
             output.wake.notify();
         }
     }
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn wasapi_backend_is_fatal(error: &Error) -> bool {
-    !error.message().is_some_and(|message| {
-        message.starts_with("Failed to promote audio thread to real-time priority: ")
-    })
 }
 
 fn open_device_sink(output: Arc<OutputEvents>) -> Result<MixerDeviceSink> {
@@ -807,11 +801,8 @@ pub(super) fn resolve_cache_root(config: &Config) -> PathBuf {
 #[cfg(all(test, target_os = "linux"))]
 mod error_callback_tests;
 
-#[cfg(test)]
-mod track_tests;
-
 #[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
-mod device_loss_tests;
+mod tests;
 
 #[cfg(test)]
 mod eq_source_tests;

@@ -130,3 +130,6 @@ impl Track {
         self.player.set_volume(volume);
     }
 }
+
+#[cfg(test)]
+mod tests;
