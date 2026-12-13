@@ -407,7 +407,11 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     // No screen-mode changes here. Tui owns only fullscreen rendering resources.
-    let mut tui = Tui::new(terminal, host_bridge.wake_signal());
+    let mut tui = Tui::new(
+        terminal,
+        host_bridge.wake_signal(),
+        host_bridge.image_layer(),
+    );
     app.pcm_ring = Some(host_bridge.pcm_ring());
     let mut last_layout =
         play_page_transition(&mut tui, app, host_bridge, true, host_snapshot).await?;

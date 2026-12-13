@@ -635,6 +635,7 @@ name = "cnmplayer"
 version = "1.0.1"
 dependencies = [
  "anyhow",
+ "base64-simd",
  "block2",
  "compio",
  "cpal",
@@ -646,6 +647,7 @@ dependencies = [
  "ftail",
  "futures",
  "http",
+ "icy_sixel",
  "image",
  "libc",
  "lofty",

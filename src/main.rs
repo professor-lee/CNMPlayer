@@ -78,6 +78,10 @@ impl tmplayer::HostPlaybackBridge for AppFullscreenBridge<'_> {
         capture_host_snapshot(terminal, self.app)
     }
 
+    fn image_layer(&self) -> crate::render::native::Layer {
+        self.app.covers.pipeline.layer.clone()
+    }
+
     fn wake_signal(&self) -> crate::render::wake::WakeSignal {
         self.app.wake.clone()
     }
@@ -351,6 +355,8 @@ async fn run() -> Result<()> {
     let guard = terminal::TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let run_result = run_app(&mut terminal, &mut app).await;
+    let release = app.covers.pipeline.layer.release(terminal.backend_mut());
+    let run_result = run_result.and(release.map_err(Into::into));
     drop(terminal);
     let restore_result = guard.restore();
     if run_result.is_err() {
@@ -464,7 +470,9 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
             terminal.draw(|frame| {
                 ui::draw(frame, app);
                 ui::draw_settings(frame, app);
+                app.covers.pipeline.compose(frame.buffer_mut());
             })?;
+            app.covers.pipeline.layer.flush(terminal.backend_mut())?;
             app.covers.prepare();
             app.page_transition_presented(Instant::now());
             clock.presented(Instant::now());

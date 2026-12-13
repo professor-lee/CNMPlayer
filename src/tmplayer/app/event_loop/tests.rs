@@ -257,6 +257,10 @@ struct TransitionHost {
 impl HostPlaybackBridge for TransitionHost {
     async fn tick(&mut self) {}
 
+    fn image_layer(&self) -> crate::render::native::Layer {
+        Default::default()
+    }
+
     fn wake_signal(&self) -> crate::render::wake::WakeSignal {
         self.wake.clone()
     }
@@ -343,7 +347,7 @@ async fn fullscreen_page_transition_keeps_animation_frame_pacing() {
     );
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     let wake = crate::render::wake::WakeSignal::default();
-    let mut tui = Tui::new(&mut terminal, wake.clone());
+    let mut tui = Tui::new(&mut terminal, wake.clone(), Default::default());
     let mut host = TransitionHost { wake };
     let snapshot = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, 24));
     let started = Instant::now();
@@ -509,7 +513,7 @@ async fn settings_preserve_sidebar_visibility_focus_and_modal_input() {
             wake: crate::render::wake::WakeSignal::default(),
         };
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        let mut tui = Tui::new(&mut terminal, host.wake.clone());
+        let mut tui = Tui::new(&mut terminal, host.wake.clone(), Default::default());
         sync_from_host_snapshot(&mut app, snapshot(5));
         let layout = tui.draw(&mut app).unwrap();
         if sidebar_open {

@@ -57,7 +57,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 /// Untranslated page layout, also used by on-demand transition snapshots.
 pub(crate) fn draw_page(frame: &mut Frame, app: &mut App) -> Option<Rect> {
-    app.covers.begin_frame();
+    app.covers.begin_frame(&app.config);
     let size = frame.area();
     app.set_terminal_size(size.width, size.height);
 

@@ -214,9 +214,9 @@ sudo apt install -y build-essential cmake pkg-config \
 
 `libchafa-dev` 要求 chafa ≥ 1.8.0（图像渲染通过 `pkg-config` 探测），`libclang-dev` 与 `libpipewire-0.3-dev` 则是 PipeWire 音频后端在构建期生成绑定所需。`libasound2-dev` 只在构建期需要：`cpal` 在 Linux 上无条件编译其 ALSA 后端，而播放本身走 PipeWire。
 
-Windows 上 `cargo build --release` 需要 Rust MSVC 工具链与链接器。封面用半块渲染，不使用 chafa；TLS 走 SChannel，音频走 WASAPI。
+Windows 上 `cargo build --release` 需要 Rust MSVC 工具链与链接器。半块模式不使用 chafa；TLS 走 SChannel，音频走 WASAPI。
 
-macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封面用半块渲染，TLS 走 Security 框架，音频走 CoreAudio。
+macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。半块模式不使用 chafa；TLS 走 Security 框架，音频走 CoreAudio。
 
 ### 运行要求
 
@@ -257,7 +257,7 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 | `visualize` | `bars` | `hidden`（设置里显示「关闭」）、`lyrics`（「仅歌词」）、`bars`、`oscilloscope`、`vector`；所有可视化均为内部实现 |
 | `transparent_background` | `false` | 使用终端背景 |
 | `album_border` | `true` | 全屏封面边框 |
-| `graphics_protocol` | `halfblocks` | `off`（ASCII 字符画）或 `halfblocks`（彩色半块渲染封面；旧值 `auto` / `sixel` / `kitty` / `iterm2` 按此项读取） |
+| `graphics_protocol` | `halfblocks` | `off`（字符画）、`halfblocks`（彩色半块）、`kitty`、`iterm2`、`sixel`。旧值 `auto` 按半块读取。 |
 | `show_hints` | `true` | 内容页提示行，以及全屏页面板边框内的提示文字 |
 | `page_lyrics` | `false` | 内容页上的两行歌词浮窗 |
 | `page_lyrics_drag` | `true` | 歌词浮窗可用鼠标拖动 |
@@ -394,10 +394,12 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 
 ## 注意事项
 
-- 没有命令行参数。可用的环境变量是 `CNMPLAYER_ASSET_DIR`（资产根目录）与 `COLORTERM` / `TERM`（颜色能力探测）；Windows 上颜色探测还读取 `WT_SESSION`（Windows Terminal）、`TERM_PROGRAM` 与 `ConEmuANSI`，控制台能处理 VT 序列时默认真彩色。
+- 没有命令行参数。`CNMPLAYER_ASSET_DIR` 指定资产根目录。颜色探测读取 `COLORTERM`、`TERM`，Windows 上还参考 `WT_SESSION`、`TERM_PROGRAM` 和 `ConEmuANSI`。
+- 每次启动在加载页并行检查一次 GitHub 最新正式版，2 秒超时不重试。若有更新，两个界面的「设置 → 关于」底部显示新版本号，不会自动下载或安装。
 - AUR 包用于 Arch Linux；媒体控制在 Linux 上为 MPRIS、Windows 上为 SMTC（Windows 10 1607 起）、macOS 上为「正在播放」，其他平台没有。macOS 上程序主体运行在子线程，主线程运行「正在播放」所需的 Cocoa 事件循环；程序不会在程序坞显示图标，也不会抢走终端的焦点。
 - API 回包与封面下载从响应头到完整 body 共用 30 秒 deadline；音频 body 不设整首下载总时限，仍可协作式取消。
-- 封面不会回退到 ASCII 字符画：加载阶段最多显示临时 halfblock 预览，无封面或失败时保持空白。
+- 启动时结合 `TERM_FEATURES`、终端环境和能力查询识别图像协议。设置固定保留 Off 与 Halfblocks，只列出当前会话支持的原生协议。无法使用上次选择时，普通终端回退到 Halfblocks，纯 TTY 回退到 Off；只有手动切换才保存新选择。
+- 彩色封面加载时先显示粗颗粒预览。Kitty 终端需要支持 Unicode 图片占位符；iTerm2 和 Sixel 对遮挡后的可见部分单独绘制。复用器的透传设置可能限制图像显示。
 
 ## 技术栈
 
@@ -407,7 +409,7 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。封
 - 网易云 API：[CRIA](https://github.com/alpaca-herd/cria)（crate `cria-api`，导入名 `cria`），由本仓库拆分而来，见「相关项目」
 - 播放：rodio + symphonia（mp3 / flac），后端为 PipeWire（Windows 上为 WASAPI，macOS 上为 CoreAudio）
 - 元数据、封面与下载标签：image + qrcode + lofty
-- 图像渲染：ratatui-image + chafa（Windows 与 macOS 上为自带半块渲染）
+- 封面：ratatui-image（Linux 半块使用 chafa）、Kitty、iTerm2 和 Sixel
 - 可视化：内部 Cava Rust 频谱移植（realfft），由共享播放 PCM 抽头驱动
 - 系统媒体控制：Linux 上为 mpris-server，Windows 上经 `windows` crate 接入 SMTC，macOS 上经 `objc2-media-player` 接入 MPNowPlayingInfoCenter / MPRemoteCommandCenter
 - 全屏播放：内置 `src/tmplayer/` UI，使用主程序播放链路与共享配置
