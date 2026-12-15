@@ -336,6 +336,24 @@ fn download_quality_row_distinguishes_follow_from_the_effective_fixed_level() {
         assert!(compact(&line).contains(expected), "{line}");
     }
 }
+#[test]
+fn fullscreen_download_editor_keeps_a_combining_mark_with_its_base() {
+    use crate::app::settings_controller::SettingsTextEdit;
+    use ratatui::style::Modifier;
+
+    let mut app = state(Overlay::DownloadPathEditModal);
+    let mut edit = SettingsTextEdit::new("/tmp/e\u{301}X".into());
+    edit.move_cursor(-2);
+    app.download_path_edit = Some(edit);
+    let (rows, buf) = render_to_buffer_sized(50, 22, &mut app, |f, app, rows| {
+        render_download_settings_modal(f, f.area(), app, rows)
+    });
+    let row = rows.get(1).unwrap();
+    let glyph = row.x + crate::ui::settings::display_width("  下载路径: /tmp/") as u16;
+    assert_eq!(buf[(glyph, row.y)].symbol(), "e\u{301}");
+    assert!(buf[(glyph, row.y)].modifier.contains(Modifier::REVERSED));
+    assert_eq!(buf[(glyph + 1, row.y)].symbol(), "X");
+}
 /// 编辑态只有路径值段落换底色（标签保持 modal 底色）。
 #[test]
 fn download_path_edit_paints_only_the_value_area() {

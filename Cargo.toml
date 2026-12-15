@@ -40,6 +40,7 @@ cyper = { version = "0.9", features = ["json", "cookies", "stream", "http2", "gz
 compio = { version = "0.19", features = ["macros", "time"] }
 http = "1.5"
 see = "0.1"
+unicode-segmentation = "1"
 unicode-width = "0.2"
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia"] }
 cpal = { version = "0.18", features = ["pipewire"] }

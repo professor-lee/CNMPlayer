@@ -13,6 +13,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::borrow::Cow;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 pub fn draw_settings_modal(frame: &mut Frame, app: &mut App) {
@@ -127,17 +128,25 @@ const KEYBIND_PAGE_HINT: [&str; 2] = [
 #[cfg(target_os = "macos")]
 use crate::mac::keybinds::KEYBIND_PAGE_HINT;
 
-// Match Ratatui's extra cell for halfwidth kana sound marks when scrolling.
-fn edit_char_width(ch: char) -> usize {
-    if ch.is_control() {
+// Match Buffer::set_stringn: a grapheme is either fully visible or omitted.
+fn edit_width(glyph: &str) -> usize {
+    if glyph.chars().any(char::is_control) {
         return 0;
     }
-    usize::from(ch.encode_utf8(&mut [0; 4]).cell_width())
+    usize::from(glyph.cell_width())
 }
 
-/// 光标所在的显示列（按字符宽度累计）。
-pub(crate) fn caret_display_col(text: &str, cursor: usize) -> usize {
-    text.chars().take(cursor).map(edit_char_width).sum()
+/// 编辑器使用字符下标；落在组合字素内的光标反显整个字素。
+pub(crate) fn caret_display_col(text: &str, mut cursor: usize) -> usize {
+    let mut col = 0;
+    for glyph in text.graphemes(true) {
+        let Some(remaining) = cursor.checked_sub(glyph.chars().count()) else {
+            break;
+        };
+        col += edit_width(glyph);
+        cursor = remaining;
+    }
+    col
 }
 
 /// 编辑态窗口的左边界：**只在光标撞到边界时**挪动，且**一次只挪一个字符**。
@@ -159,7 +168,7 @@ pub(crate) fn adjust_path_window(window: usize, caret_col: usize, width: usize) 
     }
 }
 
-/// 路径行的可见窗口：`(窗口串, 光标在窗口内的字符下标)`；`start_col` 是窗口左边界的显示列。
+/// 返回窗口串与光标在窗口内的字素下标。`start_col` 是窗口左边界的显示列。
 pub(crate) fn path_window(
     text: &str,
     cursor: usize,
@@ -174,32 +183,31 @@ pub(crate) fn path_window(
     let mut end = text.len();
     let mut col = 0;
     let mut padding = 0;
-    let mut chars = 0;
+    let mut index = 0;
+    let mut visible_glyphs = 0;
     let mut caret = None;
-    for (idx, (pos, ch)) in text.char_indices().enumerate() {
-        let next = col + edit_char_width(ch);
+    for (pos, glyph) in text.grapheme_indices(true) {
+        let next = col + edit_width(glyph);
+        let next_index = index + glyph.chars().count();
         if next <= start_col || col < start_col {
-            start = pos + ch.len_utf8();
+            start = pos + glyph.len();
             // Only a wide glyph cut by the left edge needs replacement spaces.
             padding = next.saturating_sub(start_col).min(width);
-            chars = padding;
+            visible_glyphs = padding;
         } else {
-            if idx == cursor {
-                caret = Some(chars);
+            if (index..next_index).contains(&cursor) {
+                caret = Some(visible_glyphs);
             }
             if next - start_col > width {
                 end = pos;
                 break;
             }
-            chars += 1;
+            visible_glyphs += 1;
         }
+        index = next_index;
         col = next;
     }
-    let caret = match caret {
-        Some(index) => index,
-        None if cursor >= text.chars().count() => chars,
-        None => 0,
-    };
+    let caret = caret.unwrap_or(if cursor >= index { visible_glyphs } else { 0 });
     let visible = &text[start..end];
     let window = if padding == 0 {
         Cow::Borrowed(visible)
@@ -211,20 +219,6 @@ pub(crate) fn path_window(
 
 pub(crate) fn display_width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
-}
-
-fn clip_to_display_width(text: &str, max_width: usize) -> &str {
-    if max_width == 0 {
-        return "";
-    }
-    let mut used = 0;
-    for (pos, ch) in text.char_indices() {
-        used += edit_char_width(ch);
-        if used > max_width {
-            return &text[..pos];
-        }
-    }
-    text
 }
 
 /// 与应用内列表一致的聚焦滚动：`scroll` 是当前偏移，**只在焦点行越过可视

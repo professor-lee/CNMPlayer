@@ -2,8 +2,7 @@
 
 use super::{
     MEDIA_NAME_LABEL, adjust_path_window, audio_quality_label, caret_display_col,
-    clip_to_display_width, download_quality_label, draw_theme_preview, modal_block, path_window,
-    scroll_for_focus,
+    download_quality_label, draw_theme_preview, modal_block, path_window, scroll_for_focus,
 };
 use crate::app::settings_controller::{
     SETTINGS_DOWNLOAD_ITEMS, SETTINGS_GENERAL_ROWS, SettingsTextEdit, lyrics_settings_row_enabled,
@@ -16,6 +15,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Paragraph, Wrap};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) struct SettingsPanel<'a> {
     pub(crate) area: Rect,
@@ -397,12 +397,11 @@ impl SettingsPanel<'_> {
                 } => {
                     write_part(frame, &mut rest, label, style);
                     write_part(frame, &mut rest, ": ", style);
-                    let width = usize::from(rest.width).max(*min_width);
                     if let Some(edit) = edit {
+                        let width = usize::from(rest.width).max(*min_width);
                         self.draw_edit(frame, rest, edit, width);
                     } else {
-                        let clipped = clip_to_display_width(value, width);
-                        frame.render_widget(Span::styled(clipped, style), rest);
+                        frame.render_widget(Span::styled(*value, style), rest);
                     }
                 }
             }
@@ -423,11 +422,8 @@ impl SettingsPanel<'_> {
         let style = Style::default()
             .fg(self.theme.color_text())
             .bg(self.theme.color_buff());
-        let (head, cursor, tail) = match window.char_indices().nth(caret) {
-            Some((pos, ch)) => {
-                let end = pos + ch.len_utf8();
-                (&window[..pos], &window[pos..end], &window[end..])
-            }
+        let (head, cursor, tail) = match window.grapheme_indices(true).nth(caret) {
+            Some((pos, glyph)) => (&window[..pos], glyph, &window[pos + glyph.len()..]),
             None => (window.as_ref(), " ", ""),
         };
         write_part(frame, &mut area, head, style);

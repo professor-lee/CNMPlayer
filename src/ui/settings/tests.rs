@@ -85,6 +85,59 @@ fn download_editor_uses_painted_cells_for_caret_and_scroll() {
         }
     }
 }
+
+#[test]
+fn download_path_clips_whole_graphemes_at_both_edges() {
+    use crate::app::settings_controller::SettingsTextEdit;
+    use crate::data::config::Config;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+
+    let config = Config::default();
+    let theme = Theme::default();
+    let path = "/1234567890123ｶﾞ";
+    let mut terminal = Terminal::new(TestBackend::new(38, 22)).unwrap();
+    let mut edit = SettingsTextEdit::new(path.into());
+    edit.home();
+    for (editing, at_end) in [(false, false), (true, false), (true, true)] {
+        if at_end {
+            edit.end();
+        }
+        let mut row = Rect::default();
+        terminal
+            .draw(|frame| {
+                let panel = SettingsPanel {
+                    area: centered_rect(70, 20, frame.area()),
+                    theme: &theme,
+                    config: &config,
+                    language: Language::En,
+                    vip: false,
+                    fullscreen: false,
+                };
+                let rows =
+                    panel.download(frame, 1, true, path, editing.then_some(&mut edit), false);
+                row = rows.iter().nth(1).unwrap().1;
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let right = row.right();
+        if !at_end {
+            assert_eq!(buf[(right - 2, row.y)].symbol(), "3");
+            assert_eq!(buf[(right - 1, row.y)].symbol(), " ");
+        } else {
+            assert_eq!(buf[(right - 3, row.y)].symbol(), "ｶﾞ");
+            assert!(
+                buf[(right - 1, row.y)]
+                    .modifier
+                    .contains(Modifier::REVERSED)
+            );
+        }
+    }
+    let (text, caret) = path_window("ｶﾞXY", 4, 4, 1);
+    assert_eq!((text.as_ref(), caret), (" XY", 3));
+}
+
 /// 窗口串：从 `start_col` 起截断，光标下标按窗口内字符位置给出。
 #[test]
 fn path_window_slices_from_the_start_column() {
