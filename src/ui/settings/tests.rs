@@ -103,7 +103,7 @@ fn scroll_is_zero_when_everything_fits() {
 #[test]
 fn scrolled_rows_match_the_rendered_offsets() {
     for scroll in [0usize, 1, 7, 12] {
-        let rows = scrolled_rows(keybind_row_count(), 8, scroll);
+        let rows: Vec<_> = scrolled_rows(keybind_row_count(), 8, scroll).collect();
         for (idx, offset) in &rows {
             assert_eq!(*idx as isize - *offset as isize, scroll as isize);
             assert!(*offset < 8);
@@ -117,7 +117,7 @@ fn scrolled_rows_match_the_rendered_offsets() {
 
 #[test]
 fn scrolled_rows_is_empty_without_room() {
-    assert!(scrolled_rows(keybind_row_count(), 0, 3).is_empty());
+    assert_eq!(scrolled_rows(keybind_row_count(), 0, 3).next(), None);
 }
 
 /// about 左侧 logo 在各种高度下都垂直居中：上下空行差不超过 1。

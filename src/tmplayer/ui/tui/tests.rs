@@ -3,7 +3,7 @@ use super::input::{
 };
 use super::layout::ModalRows;
 use super::modals::download::render_download_settings_modal;
-use super::modals::help::{help_row_text, help_rows, render_help_modal};
+use super::modals::help::{help_rows, render_help_modal};
 use super::modals::lyrics::render_lyrics_settings_modal;
 use super::modals::settings::{render_general_settings_modal, render_settings_modal};
 use super::page::{cover_key, slide_page_from_bottom};
@@ -1326,6 +1326,11 @@ fn progress_drag_ignores_missing_or_degenerate_tracks() {
         assert_eq!(progress_for_drag(&layout, 10), None);
         assert_eq!(hit_test(&layout, &app, 10, 6), None);
     }
+}
+
+fn help_row_text(app: &AppState, row: crate::data::keymap::KeyRow) -> String {
+    use crate::data::keymap::{self, KeyView};
+    keymap::row_text(row, &app.config, app.language, KeyView::Fullscreen)
 }
 
 /// 按键提示弹窗只列全屏页可用的键：宿主专用的键（例如小窗口切换）不出现。
