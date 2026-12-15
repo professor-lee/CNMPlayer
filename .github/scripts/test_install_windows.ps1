@@ -456,11 +456,14 @@ Test-Case 'backup cleanup failure warns but still registers the upgrade under St
     $script:UserPath = ''
     $env:CNMPLAYER_VERSION = 'v1.3.0'
     $WarningPreference = 'Stop'
-    $warnings = Join-Path $root 'warnings.txt'
-    $result = Invoke-CNMPlayerInstaller 3> $warnings
+    # Inspect the original warning, not a file formatted to the host's output width.
+    $records = @(Invoke-CNMPlayerInstaller 3>&1)
+    $warnings = @($records | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+    $result = $records | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] }
     $backup = Get-ChildItem -LiteralPath $root -Force -Directory -Filter '.cnmplayer-backup-*'
     Assert-Equal 'keep' ([IO.File]::ReadAllText((Join-Path $backup.FullName 'note.txt'))) 'foreign file preserved'
-    Assert-Contains (Get-Content -Raw -LiteralPath $warnings) $backup.FullName 'warning identifies backup'
+    Assert-Equal 1 $warnings.Count 'one backup cleanup warning'
+    Assert-Contains $warnings[0].Message $backup.FullName 'warning identifies backup'
     Assert-Equal 'v1.3.0' (Get-Marker $dir).version 'new version active'
     Assert-Equal 'cnmplayer' $result.StartCommand 'launch command returned'
     Assert-Contains $env:PATH $dir 'session PATH registered'
