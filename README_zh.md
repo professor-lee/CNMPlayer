@@ -415,6 +415,9 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。半
 
 ## 开发
 
+本联调分支使用与播放器仓库同级的 `../cria` 源码，需包含 `PlaylistSnapshot` 和 `ApiResponse::business_code`。
+已发布的 `cria-api 0.1.1` 不含这些接口。
+
 ```bash
 cargo run                              # 开发构建
 cargo build --release                  # release 构建

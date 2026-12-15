@@ -30,7 +30,8 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 directories = "6"
 futures = "0.3"
 # 网易云 API 客户端：独立仓库 CRIA（https://github.com/alpaca-herd/cria，crate cria-api，导入名 cria）。
-cria-api = "0.1.1"
+# 本地联调分支使用尚未发布的分页快照和业务码接口。
+cria-api = { path = "../cria" }
 qrcode = "0.14"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 parking_lot = "0.12"

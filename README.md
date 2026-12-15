@@ -415,6 +415,9 @@ Fullscreen page:
 
 ## Development
 
+This integration branch builds against a sibling `../cria` checkout that provides `PlaylistSnapshot`
+and `ApiResponse::business_code`. Those APIs are not available in the published `cria-api 0.1.1`.
+
 ```bash
 cargo run                              # development build
 cargo build --release                  # release build

@@ -1100,12 +1100,12 @@ dependencies = [
 [[package]]
 name = "cria-api"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8617814eefec95f0dfd348aa4ef1d3ea85f97ce68a1bf4595ba6af2e05d8bbb"
 dependencies = [
  "aes",
  "aes-gcm",
+ "async-lock",
  "base64 0.23.1",
+ "bytes",
  "cbc",
  "chrono",
  "compio",
