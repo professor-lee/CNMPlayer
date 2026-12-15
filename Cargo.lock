@@ -1118,6 +1118,7 @@ dependencies = [
  "md-5",
  "rand 0.10.3",
  "regex-lite",
+ "roxmltree",
  "rsa",
  "serde",
  "serde_json",
@@ -3571,6 +3572,15 @@ dependencies = [
  "num-rational",
  "symphonia",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
