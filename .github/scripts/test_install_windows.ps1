@@ -97,6 +97,9 @@ function Test-Case($Name, [scriptblock]$Body) {
     $root = Join-Path ([System.IO.Path]::GetTempPath()) ('cnmplayer-powershell-test-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $root | Out-Null
     $savedPath = $env:PATH
+    $savedVersion = $env:CNMPLAYER_VERSION
+    $savedDir = $env:CNMPLAYER_INSTALL_DIR
+    $savedLocalAppData = $env:LOCALAPPDATA
     $script:UserPath = ''
     try {
         & $Body $root
@@ -109,6 +112,9 @@ function Test-Case($Name, [scriptblock]$Body) {
     }
     finally {
         $env:PATH = $savedPath
+        $env:CNMPLAYER_VERSION = $savedVersion
+        $env:CNMPLAYER_INSTALL_DIR = $savedDir
+        $env:LOCALAPPDATA = $savedLocalAppData
         $script:NativeMode = $false
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -426,6 +432,42 @@ Test-Case 'reinstall upgrades in place through the same command' {
     Assert-Equal 1 @($env:PATH.Split([IO.Path]::PathSeparator) | Where-Object { $_ -ieq $dir }).Count 'process PATH not duplicated'
     Assert-Equal 'v1.3.0' (Get-Marker $dir).version 'marker upgraded'
     Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $dir 'cnmplayer.exe'))) 'binary v1.3.0 amd64' 'upgraded binary'
+}
+
+Test-Case 'backup cleanup failure warns but still registers the upgrade under Stop' {
+    param($root)
+    Init $root
+    Add-Release 'v1.2.3' 'amd64' | Out-Null
+    Add-Release 'v1.3.0' 'amd64' | Out-Null
+    $dir = Join-Path $root 'install'
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    Invoke-CNMPlayerInstaller | Out-Null
+
+    # A late file keeps the validated backup nonempty on both Windows and Unix.
+    $originalState = ${function:Get-InstallState}
+    function Get-InstallState($Directory) {
+        & $originalState $Directory
+        if ((Split-Path -Leaf $Directory) -like '.cnmplayer-backup-*') {
+            [IO.File]::WriteAllText((Join-Path $Directory 'note.txt'), 'keep')
+        }
+    }
+    $env:PATH = $savedPath
+    $script:UserPath = ''
+    $env:CNMPLAYER_VERSION = 'v1.3.0'
+    $WarningPreference = 'Stop'
+    # Inspect the original warning, not a file formatted to the host's output width.
+    $records = @(Invoke-CNMPlayerInstaller 3>&1)
+    $warnings = @($records | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+    $result = $records | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] }
+    $backup = Get-ChildItem -LiteralPath $root -Force -Directory -Filter '.cnmplayer-backup-*'
+    Assert-Equal 'keep' ([IO.File]::ReadAllText((Join-Path $backup.FullName 'note.txt'))) 'foreign file preserved'
+    Assert-Equal 1 $warnings.Count 'one backup cleanup warning'
+    Assert-Contains $warnings[0].Message $backup.FullName 'warning identifies backup'
+    Assert-Equal 'v1.3.0' (Get-Marker $dir).version 'new version active'
+    Assert-Equal 'cnmplayer' $result.StartCommand 'launch command returned'
+    Assert-Contains $env:PATH $dir 'session PATH registered'
+    Assert-Equal $dir $script:UserPath 'user PATH registered'
 }
 
 Test-Case 'checksum mismatch preserves the previous install' {

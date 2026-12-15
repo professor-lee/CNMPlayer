@@ -25,7 +25,7 @@ pub enum Action {
     OpenAlbumPage,
     /// 全屏进入歌手键：多作者时在各段间轮询选中，停按后由 tick 提交进入。
     CycleOpenArtist,
-    /// 弹窗条目行被点击（序号）；单击聚焦，双击等同 Enter。
+    /// 弹窗条目行被点击（序号）；只读按键列表只聚焦，不触发确认。
     ModalSelect(usize),
     TogglePlaylist,
     Confirm,

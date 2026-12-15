@@ -581,7 +581,7 @@ impl App {
         let record = private_roam::PrivateRoamRecord {
             tracks: self.browse.private_roam.tracks[window]
                 .iter()
-                .map(|track| private_roam::PrivateRoamTrack {
+                .map(|track| playback_session::PlaybackSessionTrack {
                     song_id: track.id.clone().unwrap_or_default(),
                     title: track.title.clone(),
                     artist: track.artist.clone(),
@@ -599,7 +599,7 @@ impl App {
         let _ = self
             .persistence
             .enqueue_latest(PersistenceKey::PrivateRoam, move || {
-                private_roam::save(&record)
+                private_roam::save(record)
             });
     }
 

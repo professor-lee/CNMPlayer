@@ -7,7 +7,7 @@ use super::modals::help::render_help_modal;
 use super::modals::lyrics::render_lyrics_settings_modal;
 use super::modals::settings::{render_general_settings_modal, render_settings_modal};
 use super::text::lang_text;
-use crate::render::cover_pipeline::{CoverKey, CoverPipeline, ImagePhase};
+use crate::render::cover_pipeline::{CoverKey, CoverPipeline, CoverSource};
 use crate::render::drawer::{self, translated_clip};
 use crate::tmplayer::app::state::{AppState, Overlay};
 use crate::tmplayer::ui::panels::{info_panel, playlist_panel, visual_panel};
@@ -111,28 +111,29 @@ pub(super) fn draw_page_reveal_with_snapshot<B: ratatui::backend::Backend>(
         let content = info_panel::cover_content_rect(info_panel::layout(left, size.width).cover);
         if let Some(anim) = &app.cover_anim {
             for snapshot in [&anim.from, &anim.to] {
-                if let (Some(bytes), Some(hash)) = (snapshot.cover.as_deref(), snapshot.cover_hash)
-                {
-                    covers.request_bytes(
+                if let (Some(bytes), Some(hash)) = (&snapshot.cover, snapshot.cover_hash) {
+                    covers.request(
                         cover_key(content, hash, format),
                         bytes,
-                        ImagePhase::Moving,
+                        CoverSource::Playback,
                     );
                 }
             }
-        } else if let (Some(bytes), Some(hash)) = (
-            app.player.track.cover.as_deref(),
-            app.player.track.cover_hash,
-        ) {
-            covers.request_bytes(cover_key(content, hash, format), bytes, ImagePhase::Stable);
+        } else if let (Some(bytes), Some(hash)) =
+            (app.player.track.cover.as_ref(), app.player.track.cover_hash)
+        {
+            covers.request(
+                cover_key(content, hash, format),
+                bytes,
+                CoverSource::Playback,
+            );
         }
         let sidebar_cover = playlist_panel::compute_layout(left, app).cover_rect;
-        if let (Some(bytes), Some(hash)) = (app.playlist_cover.as_deref(), app.playlist_cover_hash)
-        {
-            covers.request_bytes(
+        if let (Some(bytes), Some(hash)) = (&app.playlist_cover, app.playlist_cover_hash) {
+            covers.request(
                 cover_key(sidebar_cover, hash, format),
                 bytes,
-                ImagePhase::Stable,
+                CoverSource::Playback,
             );
         }
     }

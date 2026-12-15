@@ -261,6 +261,7 @@ async fn headers_then_stall_fails_waiting_reader_without_publishing_cache() {
     let reader = StreamingReader {
         state: state.clone(),
         file: File::open(&tmp_path).unwrap(),
+        position: 0,
     };
     let reader_task = compio::runtime::spawn_blocking(move || {
         let mut reader = reader;
@@ -514,6 +515,7 @@ fn reads_only_published_bytes_and_propagates_failure() {
     let mut reader = StreamingReader {
         state: state.clone(),
         file: File::open(&path).unwrap(),
+        position: 0,
     };
     let mut buf = [0; 6];
     assert_eq!(reader.read(&mut buf).unwrap(), 3);
@@ -528,6 +530,36 @@ fn reads_only_published_bytes_and_propagates_failure() {
     );
     drop(reader);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn read_cursor_tracks_short_reads_and_failed_and_relative_seeks() {
+    use std::io::{Seek, SeekFrom};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audio");
+    std::fs::write(&path, b"abcdef").unwrap();
+    let state = Arc::new(StreamingState::default());
+    state.total.store(6, Ordering::SeqCst);
+    state.downloaded.store(6, Ordering::SeqCst);
+    state.finish(&Ok(()));
+    let mut reader = StreamingReader {
+        state,
+        file: File::open(path).unwrap(),
+        position: 0,
+    };
+    let mut buf = [0; 4];
+    reader.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"abcd");
+    assert!(reader.seek(SeekFrom::Current(-5)).is_err());
+    assert_eq!(reader.stream_position().unwrap(), 4);
+    assert_eq!(reader.seek(SeekFrom::Current(-1)).unwrap(), 3);
+    assert_eq!(reader.read(&mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"def");
+    assert_eq!(reader.read(&mut buf).unwrap(), 0);
+    assert_eq!(reader.stream_position().unwrap(), 6);
+    reader.seek(SeekFrom::End(-2)).unwrap();
+    reader.read_exact(&mut buf[..2]).unwrap();
+    assert_eq!(&buf[..2], b"ef");
 }
 
 #[test]

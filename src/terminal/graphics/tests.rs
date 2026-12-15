@@ -42,6 +42,20 @@ fn stale_emulator_markers_never_override_a_console() {
 }
 
 #[test]
+fn da1_device_class_is_not_a_sixel_feature() {
+    for (reply, supported) in [
+        ("\x1b[?4c", false),
+        ("\x1b[?4;1;14c", false),
+        ("\x1b[?4;4c", true),
+        ("\x1b[?62;1;4c", true),
+    ] {
+        let (caps, events) = resolve(&[("TERM_FEATURES", "Sx")], reply.as_bytes());
+        assert_eq!(caps.sixel, supported, "{reply:?}");
+        assert!(events.is_empty());
+    }
+}
+
+#[test]
 fn remote_and_multiplexed_sessions_require_live_evidence() {
     for context in [
         ("TMUX", "session"),

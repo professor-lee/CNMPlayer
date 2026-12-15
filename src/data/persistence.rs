@@ -120,13 +120,6 @@ impl PersistenceWorker {
         Some(entry.message.clone())
     }
 
-    pub fn enqueue<F>(&self, job: F) -> Result<()>
-    where
-        F: FnOnce() -> Result<()> + Send + 'static,
-    {
-        submit_ordinary(&self.shared, Box::new(job))
-    }
-
     pub fn enqueue_latest<F>(&self, key: PersistenceKey, job: F) -> Result<()>
     where
         F: FnOnce() -> Result<()> + Send + 'static,

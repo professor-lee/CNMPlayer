@@ -1,20 +1,20 @@
 use super::ShuffleOrder;
-use crate::app::playback_controller::PlaybackTrack;
+use crate::app::playback_controller::{PlaybackQueue, PlaybackTrack};
 use std::collections::HashSet;
 
-fn queue(ids: impl IntoIterator<Item = u32>) -> Vec<PlaybackTrack> {
-    ids.into_iter()
-        .map(|id| PlaybackTrack {
-            song_id: id.to_string(),
-            title: String::new(),
-            artist: String::new(),
-            album: String::new(),
-            duration_ms: 0,
-            cover_url: None,
-            cover: None,
-            lyrics: None,
-        })
-        .collect()
+fn queue(ids: impl IntoIterator<Item = u32>) -> PlaybackQueue {
+    let mut queue = PlaybackQueue::default();
+    queue.extend(ids.into_iter().map(|id| PlaybackTrack {
+        song_id: id.to_string(),
+        title: String::new(),
+        artist: String::new(),
+        album: String::new(),
+        duration_ms: 0,
+        cover_url: None,
+        cover: None,
+        lyrics: None,
+    }));
+    queue
 }
 
 fn id(queue: &[PlaybackTrack], index: Option<usize>) -> &str {
@@ -73,7 +73,7 @@ fn appended_page_plays_after_the_loaded_songs_finish() {
         current = order.next(&queue, current);
         seen.insert(id(&queue, current).to_string());
     }
-    queue.extend(self::queue(5..12));
+    queue.extend(self::queue(5..12).iter().cloned());
     assert!(!order.round_exhausted(&queue, current));
     assert_eq!(order.remaining(), 9);
     // 已加载的 5 首先播完，新一页再按自己的洗牌顺序播。
@@ -103,7 +103,9 @@ fn trimmed_prefix_keeps_history_by_song_not_by_index() {
     }
     // 漫游窗口裁掉前缀：下标整体前移，但歌曲身份不变。
     let current_id = played.last().unwrap().clone();
-    queue.retain(|track| track.song_id.parse::<u32>().unwrap() >= 2 || track.song_id == current_id);
+    queue
+        .edit()
+        .retain(|track| track.song_id.parse::<u32>().unwrap() >= 2 || track.song_id == current_id);
     let current = queue.iter().position(|track| track.song_id == current_id);
     let back = order.previous(&queue, current);
     let survivors: Vec<_> = played[..played.len() - 1]
@@ -134,6 +136,17 @@ fn directly_picked_song_is_not_scheduled_again_in_the_round() {
         current = order.next(&queue, current);
         assert!(seen.insert(id(&queue, current).to_string()));
     }
+}
+
+#[test]
+fn duplicate_ids_keep_first_position_across_same_length_reorders() {
+    let mut tracks = queue([1, 2, 2]);
+    let mut order = ShuffleOrder::with_seed(19);
+    assert_eq!(order.next(&tracks, Some(0)), Some(1));
+    tracks.edit().swap(0, 2);
+    assert_eq!(order.previous(&tracks, Some(1)), Some(2));
+    assert_eq!(order.next(&tracks, Some(2)), Some(0));
+    assert_eq!(order.next(&tracks, Some(0)), Some(2));
 }
 
 #[test]

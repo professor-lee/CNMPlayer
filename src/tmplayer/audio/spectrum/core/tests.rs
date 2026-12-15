@@ -26,6 +26,39 @@ fn upstream_two_tones_match_rounded_blueprint() {
 }
 
 #[test]
+fn horizontal_decay_matches_all_pairs_for_single_and_wide_stereo_spectra() {
+    for count in [1, 20, MAX_BARS] {
+        let mut core = Core::new(count, 48_000, 50, 8000).unwrap();
+        core.output[0] = 0.75;
+        core.output[count - 1] = 1.0;
+        core.output[count + count / 3] = 0.6;
+        let original = core.output;
+        super::super::apply_monstercat(&mut core);
+        for (i, &actual) in core.output[..count * 2].iter().enumerate() {
+            let start = i / count * count;
+            let expected = (start..start + count)
+                .map(|j| original[j] / 1.5_f64.powi(i.abs_diff(j) as i32))
+                .fold(0.0, f64::max);
+            assert!((actual - expected).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn mono_tail_does_not_discard_previous_stereo_history() {
+    let mut cached = Core::new(8, 1000, 50, 400).unwrap();
+    let mut reference = Core::new(8, 1000, 50, 400).unwrap();
+    let left = [0.125; 128];
+    let right = [0.5; 128];
+    for step in 0..12 {
+        let samples = Some((&left[..], if step == 0 { &right[..] } else { &left[..] }));
+        cached.execute(samples, left.len()).unwrap();
+        execute_uncached(&mut reference, samples, left.len()).unwrap();
+        assert_core_state_eq(&cached, &reference);
+    }
+}
+
+#[test]
 fn incremental_window_and_empty_execution_preserve_history() {
     let mut core = Core::new(20, 44100, 50, 8000).unwrap();
     core.execute(Some((&[0.25, 0.5], &[-0.25, -0.5])), 2)

@@ -1,19 +1,9 @@
-use crate::data::{assets, atomic_file};
+use crate::data::playback_session::PlaybackSessionTrack;
+use crate::data::{assets, atomic_file, session};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct PrivateRoamTrack {
-    pub song_id: String,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub duration_ms: i64,
-    pub cover_url: Option<String>,
-}
 
 /// 私人漫游（私人 FM）推荐模式；序列化值即接口的 `mode` 参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -48,7 +38,7 @@ impl PrivateRoamMode {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PrivateRoamRecord {
     #[serde(default)]
-    pub tracks: Vec<PrivateRoamTrack>,
+    pub tracks: Vec<PlaybackSessionTrack>,
     pub last_played_index: Option<usize>,
     pub last_played_cover_url: Option<String>,
     pub last_refresh_day: Option<i64>,
@@ -73,11 +63,10 @@ pub fn load() -> Result<Option<PrivateRoamRecord>> {
     Ok(Some(record))
 }
 
-pub fn save(record: &PrivateRoamRecord) -> Result<()> {
+pub fn save(mut record: PrivateRoamRecord) -> Result<()> {
     let path = session_path();
-    let mut payload = record.clone();
-    payload.updated_at = now_unix();
-    let raw = toml::to_string_pretty(&payload).context("serialize private roam session")?;
+    record.updated_at = session::now_unix();
+    let raw = toml::to_string_pretty(&record).context("serialize private roam session")?;
     atomic_file::write_atomic(&path, raw.as_bytes())
 }
 
@@ -91,11 +80,4 @@ pub fn clear() -> Result<()> {
 
 fn session_path() -> PathBuf {
     assets::resolve_asset_path(Path::new("private_roam/session.toml"))
-}
-
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_secs() as i64)
-        .unwrap_or(0)
 }

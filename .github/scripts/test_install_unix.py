@@ -155,6 +155,34 @@ class Install(unittest.TestCase):
                 self.assertEqual(self.installed(original), old)
                 self.assertEqual(list(old.parent.glob('version.*')), [old])
 
+    def test_first_install_does_not_link_inside_a_late_directory(self):
+        self.fake_host()
+        self.fixture()
+        self.stub('curl', CURL + '''
+case "$1" in
+  *.tar.xz)
+    if [ "$linked" = yes ]; then
+      ln -s "$HOME/foreign" "$HOME/.local/bin/cnmplayer"
+    else
+      mkdir "$HOME/.local/bin/cnmplayer"
+    fi
+    ;;
+esac
+''')
+        launcher = self.bin / 'cnmplayer'
+        foreign = self.home / 'foreign'
+        foreign.mkdir()
+        for linked in ('no', 'yes'):
+            with self.subTest(linked=linked):
+                result = self.install(False, linked=linked)
+                self.assertNotIn('Installed CNMPlayer', result.stdout)
+                self.assertEqual(list(launcher.iterdir()), [])
+                self.assertEqual(list((self.bin / '.cnmplayer').iterdir()), [])
+                if linked == 'yes':
+                    self.assertEqual(launcher.readlink(), foreign)
+                else:
+                    launcher.rmdir()
+
     def test_changes_during_download_preserve_original_launcher_and_user_edits(self):
         self.fake_host()
         original = self.fixture()
@@ -270,10 +298,18 @@ esac
                 self.installed(archive)
 
     def test_incomplete_pipeline_does_not_install(self):
-        source = INSTALLER.read_text().rsplit('\nmain "$@"', 1)[0]
-        self.install(source=source)
+        self.fake_host()
+        self.fixture()
+        source = INSTALLER.read_text().rstrip()
+        self.install(source=source[:source.rindex('\n{')])
         self.assertFalse((self.home / 'requests').exists())
         self.assertFalse(self.bin.exists())
+        # Include EOF immediately after the bare command name and after its arguments.
+        for end in range(source.rindex('main "$@"') + len('main'), len(source)):
+            with self.subTest(missing=len(source) - end):
+                self.install(False, source=source[:end])
+                self.assertFalse((self.home / 'requests').exists())
+                self.assertFalse(self.bin.exists())
 
     def test_real_runner_package(self):
         archive_env, binary_env = (os.getenv('CNMPLAYER_TEST_' + key) for key in ('ARCHIVE', 'BINARY'))

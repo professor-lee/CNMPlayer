@@ -76,9 +76,9 @@ impl Surface {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImagePhase {
-    Stable,
-    Moving,
+pub(crate) enum CoverSource {
+    Tile,
+    Playback,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,16 +91,11 @@ pub(crate) enum CoverStatus {
 }
 
 #[derive(Debug)]
-enum Source {
-    Bytes(Vec<u8>),
-    Image(Arc<DynamicImage>),
-}
-
-#[derive(Debug)]
 struct Request {
     key: CoverKey,
     generation: u64,
-    source: Source,
+    source: CoverSource,
+    bytes: Arc<[u8]>,
 }
 
 #[derive(Debug)]
@@ -171,47 +166,28 @@ impl CoverPipeline {
     }
 
     /// Layout may declare an already prepared surface without submitting work.
-    pub fn observe(&mut self, key: CoverKey) {
-        self.needed.insert(key);
-        if self.frames.contains_key(&key) {
+    pub fn observe(&mut self, key: CoverKey) -> CoverStatus {
+        let status = self.status(key);
+        if status != CoverStatus::Hidden && self.needed.insert(key) && status == CoverStatus::Ready
+        {
             self.order.retain(|entry| *entry != key);
             self.order.push_back(key);
         }
+        status
     }
 
-    pub fn request_bytes(&mut self, key: CoverKey, bytes: &[u8], phase: ImagePhase) -> CoverStatus {
-        self.request(key, phase, || Source::Bytes(bytes.to_vec()))
-    }
-
-    pub fn request_image(
+    pub fn request(
         &mut self,
         key: CoverKey,
-        image: &Arc<DynamicImage>,
-        phase: ImagePhase,
+        bytes: &Arc<[u8]>,
+        source: CoverSource,
     ) -> CoverStatus {
-        self.request(key, phase, || Source::Image(image.clone()))
-    }
-
-    fn request(
-        &mut self,
-        key: CoverKey,
-        _phase: ImagePhase,
-        source: impl FnOnce() -> Source,
-    ) -> CoverStatus {
-        if key.width == 0 || key.height == 0 {
-            return CoverStatus::Hidden;
-        }
-        self.needed.insert(key);
-        if self.frames.contains_key(&key) {
-            self.order.retain(|entry| *entry != key);
-            self.order.push_back(key);
-            return CoverStatus::Ready;
-        }
-        if self.failures.contains(&key) || self.pending.contains_key(&key) {
-            return self.status(key);
-        }
-        if self.jobs.len() >= MAX_JOBS {
-            return CoverStatus::Loading;
+        let status = self.observe(key);
+        if status != CoverStatus::Loading
+            || self.jobs.len() >= MAX_JOBS
+            || self.pending.contains_key(&key)
+        {
+            return status;
         }
         self.start_worker();
         self.generation = self.generation.wrapping_add(1);
@@ -219,7 +195,8 @@ impl CoverPipeline {
         let request = Request {
             key,
             generation,
-            source: source(),
+            bytes: bytes.clone(),
+            source,
         };
         match self.worker.as_ref().unwrap().tx.try_send(request) {
             Ok(()) => {
@@ -267,8 +244,16 @@ impl CoverPipeline {
                 };
                 let frame = || {
                     let image = match request.source {
-                        Source::Bytes(bytes) => Arc::new(image::load_from_memory(&bytes).ok()?),
-                        Source::Image(image) => image,
+                        CoverSource::Playback => image::load_from_memory(&request.bytes).ok()?,
+                        CoverSource::Tile => {
+                            crate::render::cover_renderer::decode_tile(&request.bytes)?
+                        }
+                    };
+                    let (x, y, w, h) = cover_viewport(image.width(), image.height(), key);
+                    let image = if (w, h) == (image.width(), image.height()) {
+                        image
+                    } else {
+                        image.crop_imm(x, y, w, h)
                     };
                     let preview = prepare_preview(&image, key);
                     if !send(Prepared::Preview(preview)) {
@@ -322,15 +307,22 @@ impl CoverPipeline {
     }
 
     pub fn end_frame(&mut self) {
-        let sizes: HashSet<_> = self
-            .needed
-            .iter()
-            .map(|key| (key.format, key.width, key.height))
-            .collect();
-        self.frames
-            .retain(|key, _| sizes.contains(&(key.format, key.width, key.height)));
-        self.failures
-            .retain(|key| sizes.contains(&(key.format, key.width, key.height)));
+        // In steady state all cached entries are visible. No transient hash set
+        // or LRU maintenance is needed unless a resource became inactive.
+        if self.pending.is_empty()
+            && self.failures.is_empty()
+            && self.frames.len() == self.needed.len()
+            && self.frames.keys().all(|key| self.needed.contains(key))
+        {
+            return;
+        }
+        let same_size = |key: &CoverKey| {
+            self.needed.iter().any(|other| {
+                other.width == key.width && other.height == key.height && other.format == key.format
+            })
+        };
+        self.frames.retain(|key, _| same_size(key));
+        self.failures.retain(same_size);
         self.pending.retain(|key, _| self.needed.contains(key));
         self.order.retain(|key| self.frames.contains_key(key));
         let mut bytes: usize = self.frames.values().map(Surface::bytes).sum();
@@ -402,24 +394,23 @@ impl CoverPipeline {
             .bottom()
             .min(area.bottom())
             .min(area.y.saturating_add(key.height.saturating_sub(source_row)));
+        if right <= left {
+            return;
+        }
+        let width = (right - left) as usize;
         for y in clip.top().max(area.y)..bottom {
-            let sy = source_row + y - area.y;
-            for x in left..right {
-                target[(x as u16, y)].clone_from(&frame[((x - origin_x) as u16, sy)]);
-            }
+            let src = frame.index_of((left - origin_x) as u16, source_row + (y - area.y));
+            let dest = target.index_of(left as u16, y);
+            target.content[dest..dest + width].clone_from_slice(&frame.content[src..src + width]);
         }
     }
 }
 
 fn prepare_preview(image: &DynamicImage, key: CoverKey) -> Buffer {
     let (width, height) = (key.width, key.height);
-    let (x, y, w, h) = cover_viewport(image.width(), image.height(), key);
     let pw = u32::from(width.min(16));
     let ph = u32::from(height.min(8)) * 2;
-    let pixels = image
-        .crop_imm(x, y, w, h)
-        .resize_exact(pw, ph, FilterType::Triangle)
-        .to_rgb8();
+    let pixels = image.resize_exact(pw, ph, FilterType::Triangle).into_rgb8();
     let mut buffer = Buffer::empty(Rect::new(0, 0, width, height));
     for row in 0..height {
         let upper = u32::from(row) * 2 * ph / (u32::from(height) * 2);
@@ -438,15 +429,12 @@ fn prepare_preview(image: &DynamicImage, key: CoverKey) -> Buffer {
 }
 
 fn prepare_surface(image: &DynamicImage, key: CoverKey) -> Option<Surface> {
-    let (x, y, w, h) = cover_viewport(image.width(), image.height(), key);
     let (pw, ph) = key.pixels();
     // Never let a corrupt cell-size reply or extreme layout allocate a screen-sized bitmap.
     if u64::from(pw) * u64::from(ph) > 8 * 1024 * 1024 {
         return None;
     }
-    let pixels = image
-        .crop_imm(x, y, w, h)
-        .resize_exact(pw, ph, FilterType::Triangle);
+    let pixels = image.resize_exact(pw, ph, FilterType::Triangle);
     let area = Rect::new(0, 0, key.width, key.height);
     let mut cells = Buffer::empty(area);
     let photo = match key.format.protocol {

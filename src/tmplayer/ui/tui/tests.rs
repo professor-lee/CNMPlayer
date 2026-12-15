@@ -3,7 +3,7 @@ use super::input::{
 };
 use super::layout::ModalRows;
 use super::modals::download::render_download_settings_modal;
-use super::modals::help::{help_row_text, help_rows, render_help_modal};
+use super::modals::help::{help_rows, render_help_modal};
 use super::modals::lyrics::render_lyrics_settings_modal;
 use super::modals::settings::{render_general_settings_modal, render_settings_modal};
 use super::page::{cover_key, slide_page_from_bottom};
@@ -335,6 +335,24 @@ fn download_quality_row_distinguishes_follow_from_the_effective_fixed_level() {
         let line = line_text(&buf, rows.get(0).unwrap().y);
         assert!(compact(&line).contains(expected), "{line}");
     }
+}
+#[test]
+fn fullscreen_download_editor_keeps_a_combining_mark_with_its_base() {
+    use crate::app::settings_controller::SettingsTextEdit;
+    use ratatui::style::Modifier;
+
+    let mut app = state(Overlay::DownloadPathEditModal);
+    let mut edit = SettingsTextEdit::new("/tmp/e\u{301}X".into());
+    edit.move_cursor(-2);
+    app.download_path_edit = Some(edit);
+    let (rows, buf) = render_to_buffer_sized(50, 22, &mut app, |f, app, rows| {
+        render_download_settings_modal(f, f.area(), app, rows)
+    });
+    let row = rows.get(1).unwrap();
+    let glyph = row.x + crate::ui::settings::display_width("  下载路径: /tmp/") as u16;
+    assert_eq!(buf[(glyph, row.y)].symbol(), "e\u{301}");
+    assert!(buf[(glyph, row.y)].modifier.contains(Modifier::REVERSED));
+    assert_eq!(buf[(glyph + 1, row.y)].symbol(), "X");
 }
 /// 编辑态只有路径值段落换底色（标签保持 modal 底色）。
 #[test]
@@ -698,7 +716,7 @@ fn drawer_prewarms_cover_and_translates_fixed_content_in_both_directions() {
     app.playlist_cover_hash = Some(91);
     app.playlist_view.items = (0..12)
         .map(|i| PlaylistItem {
-            song_id: Some(i.to_string()),
+            song_id: i.to_string(),
             title: format!("Track {i}"),
         })
         .collect();
@@ -841,7 +859,9 @@ fn drawer_failed_cover_is_blank_without_ascii_or_retry_loop() {
 
 #[test]
 fn rendered_controls_match_nerd_and_ascii_glyph_widths() {
-    use crate::tmplayer::app::state::{PlaybackState, RepeatMode};
+    use crate::app::playback_controller::{
+        PlaybackRepeatMode as RepeatMode, PlaybackRuntimeState as PlaybackState,
+    };
     use unicode_width::UnicodeWidthStr;
 
     for playing in [false, true] {
@@ -1326,6 +1346,11 @@ fn progress_drag_ignores_missing_or_degenerate_tracks() {
     }
 }
 
+fn help_row_text(app: &AppState, row: crate::data::keymap::KeyRow) -> String {
+    use crate::data::keymap::{self, KeyView};
+    keymap::row_text(row, &app.config, app.language, KeyView::Fullscreen)
+}
+
 /// 按键提示弹窗只列全屏页可用的键：宿主专用的键（例如小窗口切换）不出现。
 #[test]
 fn help_rows_list_only_fullscreen_keys() {
@@ -1378,9 +1403,9 @@ fn render_to_buffer_sized(
 /// （否则就是"看得见点不动"或"点到的不是看到的"）。
 #[test]
 fn fullscreen_lyrics_use_word_colors_and_translation() {
+    use crate::app::playback_controller::PlaybackRuntimeState as PlaybackState;
     use crate::data::config::VisualizeMode;
     use crate::lyrics::{LyricLine, LyricWord};
-    use crate::tmplayer::app::state::PlaybackState;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -1394,7 +1419,7 @@ fn fullscreen_lyrics_use_word_colors_and_translation() {
     app.player.playback = PlaybackState::Playing;
     app.player.position = Duration::from_millis(1_700);
     app.position_anchor_at = Instant::now();
-    app.player.track.lyrics = Some(vec![
+    app.player.track.lyrics = Some(std::sync::Arc::from([
         LyricLine {
             start_ms: 1_000,
             end_ms: Some(2_000),
@@ -1420,7 +1445,7 @@ fn fullscreen_lyrics_use_word_colors_and_translation() {
             words: Vec::new(),
             translation: None,
         },
-    ]);
+    ]));
 
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     let mut covers = CoverPipeline::new(WakeSignal::default());

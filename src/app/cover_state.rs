@@ -1,13 +1,12 @@
-use super::api::ApiState;
+use super::api::{ApiState, CoverGatePermit};
 use super::cover_presentation::CoverPresentation;
 use super::next_list_generation;
 use super::owned_task::SharedTask;
 use super::owned_task::peek_shared_future;
 use super::owned_task::spawn_shared;
 use crate::render::cover_pipeline::CoverKey;
-use crate::render::cover_renderer::render_cover_ascii;
+use crate::render::cover_renderer::{decode_tile, render_cover_ascii};
 use crate::render::wake::WakeSignal;
-use image::DynamicImage;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::layout::Size;
@@ -17,7 +16,7 @@ use ratatui::widgets::Paragraph;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub(super) type CoverFuture = SharedTask<Arc<DynamicImage>>;
+pub(super) type CoverFuture = SharedTask<Arc<[u8]>>;
 
 pub(crate) type AsciiFuture = SharedTask<String>;
 
@@ -36,7 +35,7 @@ impl CoverFetchState {
         self.wake = api.wake_signal();
         self.identity = next_list_generation();
         let cover_url = url.clone();
-        let fut = Box::pin(async move { api.fetch_cover_image(&cover_url).await.ok() });
+        let fut = Box::pin(async move { api.fetch_tile_cover(&cover_url).await.ok() });
         self.image = Some(spawn_shared(fut, self.wake.clone()));
         self.url = Some(url);
         self.size = Size::ZERO;
@@ -103,17 +102,23 @@ impl CoverFetchState {
             if (self.ascii.is_none() || self.size != size)
                 && let Some(bytes) = peek_shared_future(&self.image)
             {
-                self.ascii = Some(make_ascii_future(
-                    bytes.clone(),
-                    area.width,
-                    full_rows,
-                    self.wake.clone(),
-                ));
+                // Retry only when this tile is drawn again. Offscreen tiles never
+                // compete with the next viewport for newly released slots.
+                self.ascii = covers
+                    .ascii_gate
+                    .try_acquire(Some(&self.wake))
+                    .map(|permit| {
+                        make_ascii_future(bytes.clone(), size, self.wake.clone(), permit)
+                    });
                 self.size = size;
             }
+            let placeholder;
             let ascii = match peek_shared_future(&self.ascii) {
-                Some(x) => x.clone(),
-                None => placeholder_cover_ascii(area.width, full_rows, '░'),
+                Some(x) => x.as_str(),
+                None => {
+                    placeholder = placeholder_cover_ascii(area.width, full_rows, '░');
+                    &placeholder
+                }
             };
             frame.render_widget(
                 Paragraph::new(ascii)
@@ -142,16 +147,19 @@ impl CoverFetchState {
 }
 
 fn make_ascii_future(
-    image: Arc<DynamicImage>,
-    width: u16,
-    height: u16,
+    bytes: Arc<[u8]>,
+    size: Size,
     wake: WakeSignal,
+    permit: CoverGatePermit<'static>,
 ) -> AsciiFuture {
     let fut = Box::pin(async move {
-        compio::runtime::spawn_blocking(move || render_cover_ascii(image, width, height))
-            .await
-            .ok()
-            .flatten()
+        compio::runtime::spawn_blocking(move || {
+            let _permit = permit;
+            decode_tile(&bytes).map(|img| render_cover_ascii(&img, size.width, size.height))
+        })
+        .await
+        .ok()
+        .flatten()
     });
     spawn_shared(fut, wake)
 }

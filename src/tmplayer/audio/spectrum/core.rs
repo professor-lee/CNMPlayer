@@ -270,10 +270,24 @@ impl Core {
         } else {
             self.frame_skip = self.frame_skip.saturating_add(1);
         }
+        if !self.raw_valid && self.nonzero_samples == 0 {
+            self.raw[..self.bars * 2].fill(0.0);
+            self.raw_valid = true;
+        }
         if !self.raw_valid {
             for channel in 0..2 {
-                self.bass.transform(&self.history[channel])?;
-                self.treble.transform(&self.history[channel])?;
+                // Compare complete windows, not just the newest batch: a mono
+                // tail can still contain older stereo samples after a switch.
+                if channel == 1 && self.history[0] == self.history[1] {
+                    self.raw.copy_within(..self.bars, self.bars);
+                    break;
+                }
+                if self.bass_bars != 0 {
+                    self.bass.transform(&self.history[channel])?;
+                }
+                if self.bass_bars < self.bars {
+                    self.treble.transform(&self.history[channel])?;
+                }
                 for n in 0..self.bars {
                     let fft = if n < self.bass_bars {
                         &self.bass.output
