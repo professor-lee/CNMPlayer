@@ -415,7 +415,7 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。半
 
 ## 开发
 
-Cargo 会自动拉取支持歌单快照与业务码解析的 CRIA 固定 Git 提交，无须另行克隆 CRIA。
+Cargo 会自动从 crates.io 下载 `cria-api`，无须另行克隆 CRIA。
 
 ```bash
 cargo run                              # 开发构建

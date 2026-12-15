@@ -415,7 +415,7 @@ Fullscreen page:
 
 ## Development
 
-Cargo fetches the pinned CRIA Git revision with playlist snapshot and business-code support. No separate CRIA checkout is needed.
+Cargo downloads `cria-api` from crates.io. No separate CRIA checkout is needed.
 
 ```bash
 cargo run                              # development build

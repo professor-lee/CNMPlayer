@@ -632,7 +632,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cnmplayer"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "base64-simd",
@@ -1099,8 +1099,9 @@ dependencies = [
 
 [[package]]
 name = "cria-api"
-version = "0.1.1"
-source = "git+https://github.com/alpaca-herd/cria.git?rev=fdc800223411f535ec32f31d0914a74a504ec7c1#fdc800223411f535ec32f31d0914a74a504ec7c1"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb6696cbc6c2c05061f5bd6ef60dce7b5c9a51236a8390e0866a548e83948936"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1112,11 +1113,13 @@ dependencies = [
  "compio",
  "cyper",
  "ecb",
+ "encoding_rs",
  "flate2",
  "hex",
  "hmac",
  "http",
  "md-5",
+ "mime",
  "rand 0.10.3",
  "regex-lite",
  "roxmltree",
@@ -1126,6 +1129,7 @@ dependencies = [
  "serde_urlencoded",
  "sha2",
  "thiserror 2.0.21",
+ "url",
  "urlencoding",
  "x25519-dalek",
 ]
