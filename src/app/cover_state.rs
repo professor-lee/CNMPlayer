@@ -1,4 +1,4 @@
-use super::api::ApiState;
+use super::api::{ApiState, CoverGatePermit};
 use super::cover_presentation::CoverPresentation;
 use super::next_list_generation;
 use super::owned_task::SharedTask;
@@ -102,12 +102,14 @@ impl CoverFetchState {
             if (self.ascii.is_none() || self.size != size)
                 && let Some(bytes) = peek_shared_future(&self.image)
             {
-                self.ascii = Some(make_ascii_future(
-                    bytes.clone(),
-                    area.width,
-                    full_rows,
-                    self.wake.clone(),
-                ));
+                // Retry only when this tile is drawn again. Offscreen tiles never
+                // compete with the next viewport for newly released slots.
+                self.ascii = covers
+                    .ascii_gate
+                    .try_acquire(Some(&self.wake))
+                    .map(|permit| {
+                        make_ascii_future(bytes.clone(), size, self.wake.clone(), permit)
+                    });
                 self.size = size;
             }
             let placeholder;
@@ -144,12 +146,16 @@ impl CoverFetchState {
     }
 }
 
-fn make_ascii_future(bytes: Arc<[u8]>, width: u16, height: u16, wake: WakeSignal) -> AsciiFuture {
+fn make_ascii_future(
+    bytes: Arc<[u8]>,
+    size: Size,
+    wake: WakeSignal,
+    permit: CoverGatePermit<'static>,
+) -> AsciiFuture {
     let fut = Box::pin(async move {
-        let permit = super::api::cover_decode_permit().await;
         compio::runtime::spawn_blocking(move || {
             let _permit = permit;
-            decode_tile(&bytes).map(|img| render_cover_ascii(&img, width, height))
+            decode_tile(&bytes).map(|img| render_cover_ascii(&img, size.width, size.height))
         })
         .await
         .ok()

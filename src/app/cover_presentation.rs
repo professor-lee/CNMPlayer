@@ -1,3 +1,4 @@
+use super::api::{COVER_VALIDATION_GATE, CoverGate};
 use crate::render::cover_pipeline::CoverKey;
 use crate::render::cover_pipeline::CoverPipeline;
 use crate::render::cover_pipeline::CoverSource;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 pub(crate) struct CoverPresentation {
     pub(crate) pipeline: CoverPipeline,
     pub(super) format: crate::render::cover_pipeline::Format,
+    pub(super) ascii_gate: &'static CoverGate,
     demands: Vec<(CoverKey, Arc<[u8]>)>,
 }
 
@@ -20,6 +22,7 @@ impl CoverPresentation {
         Self {
             pipeline: CoverPipeline::new(wake),
             format: Default::default(),
+            ascii_gate: &COVER_VALIDATION_GATE,
             demands: Vec::new(),
         }
     }

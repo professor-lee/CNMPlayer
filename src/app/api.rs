@@ -1,3 +1,4 @@
+use crate::render::wake::WakeSignal;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
@@ -9,8 +10,7 @@ use cyper::Client;
 use cyper::Response;
 use futures::StreamExt;
 use image::load_from_memory;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use parking_lot::Mutex;
 use std::time::Duration;
 
 const MAX_COVER_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -20,7 +20,7 @@ const MAX_COVER_VALIDATIONS: usize = 2;
 const MAX_COVER_DOWNLOADS: usize = 4;
 const COVER_SIZE_QUERY_KEY: &str = "param";
 const DISPLAY_COVER_EDGE: u32 = 500;
-static COVER_VALIDATION_GATE: CoverGate = CoverGate::new(MAX_COVER_VALIDATIONS);
+pub(super) static COVER_VALIDATION_GATE: CoverGate = CoverGate::new(MAX_COVER_VALIDATIONS);
 static COVER_DOWNLOAD_GATE: CoverGate = CoverGate::new(MAX_COVER_DOWNLOADS);
 
 /// Playback/UI covers are small on screen. Ask the CDN for that size instead of
@@ -105,70 +105,65 @@ pub(super) fn validate_cover_bytes(bytes: &[u8]) -> Result<()> {
 }
 
 #[derive(Debug)]
-struct CoverGate {
-    in_flight: AtomicUsize,
-    max: usize,
+pub(super) struct CoverGate(Mutex<CoverSlots>);
+
+#[derive(Debug)]
+struct CoverSlots {
+    available: usize,
+    redraw: Option<WakeSignal>,
 }
 
 impl CoverGate {
     const fn new(max: usize) -> Self {
-        Self {
-            in_flight: AtomicUsize::new(0),
-            max,
-        }
+        Self(Mutex::new(CoverSlots {
+            available: max,
+            redraw: None,
+        }))
     }
 
-    fn try_acquire(&self) -> Result<CoverGatePermit<'_>> {
-        let mut count = self.in_flight.load(Ordering::Acquire);
-        loop {
-            if count >= self.max {
-                bail!(
-                    "cover admission is busy ({} slots already running)",
-                    self.max
-                );
+    // A busy frame leaves only a coalesced wake for the single host UI, never
+    // a tile or its bytes. Register under the same lock as release to avoid a lost wake.
+    pub(super) fn try_acquire(&self, redraw: Option<&WakeSignal>) -> Option<CoverGatePermit<'_>> {
+        let mut slots = self.0.lock();
+        if slots.available == 0 {
+            if slots.redraw.is_none() {
+                slots.redraw = redraw.cloned();
             }
-            match self.in_flight.compare_exchange_weak(
-                count,
-                count + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(CoverGatePermit { gate: self }),
-                Err(actual) => count = actual,
-            }
+            return None;
         }
-    }
-
-    async fn wait_for_slot(&self) -> CoverGatePermit<'_> {
-        loop {
-            if let Ok(permit) = self.try_acquire() {
-                return permit;
-            }
-            compio::time::sleep(Duration::from_millis(10)).await;
-        }
+        slots.available -= 1;
+        Some(CoverGatePermit { gate: self })
     }
 
     async fn acquire(&self, timeout: Duration) -> Result<CoverGatePermit<'_>> {
-        compio::time::timeout(timeout, self.wait_for_slot())
-            .await
-            .map_err(|_| anyhow!("cover admission timed out"))
+        compio::time::timeout(timeout, async {
+            loop {
+                if let Some(permit) = self.try_acquire(None) {
+                    break permit;
+                }
+                compio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("cover admission timed out"))
     }
 }
 
 #[derive(Debug)]
-struct CoverGatePermit<'a> {
+pub(super) struct CoverGatePermit<'a> {
     gate: &'a CoverGate,
-}
-
-/// Once the tile is local, contention is not an image failure. The UI owner
-/// cancels the pending task if this size or tile is no longer needed.
-pub(super) async fn cover_decode_permit() -> impl Send {
-    COVER_VALIDATION_GATE.wait_for_slot().await
 }
 
 impl Drop for CoverGatePermit<'_> {
     fn drop(&mut self) {
-        self.gate.in_flight.fetch_sub(1, Ordering::Release);
+        let redraw = {
+            let mut slots = self.gate.0.lock();
+            slots.available += 1;
+            slots.redraw.take()
+        };
+        if let Some(wake) = redraw {
+            wake.notify();
+        }
     }
 }
 

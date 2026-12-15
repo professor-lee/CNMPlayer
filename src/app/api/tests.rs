@@ -15,15 +15,15 @@ use std::time::Duration;
 #[compio::test]
 async fn busy_cover_decoder_waits_for_capacity_instead_of_losing_image() {
     static GATE: super::CoverGate = super::CoverGate::new(2);
-    let first = GATE.try_acquire().unwrap();
-    let second = GATE.try_acquire().unwrap();
+    let first = GATE.try_acquire(None).unwrap();
+    let second = GATE.try_acquire(None).unwrap();
     let release = compio::runtime::spawn(async move {
         compio::time::sleep(Duration::from_millis(30)).await;
         drop(first);
     });
     let third = GATE.acquire(Duration::from_secs(1)).await.unwrap();
     assert!(
-        GATE.try_acquire().is_err(),
+        GATE.try_acquire(None).is_none(),
         "waiting did not increase decoder concurrency"
     );
     drop(third);
@@ -32,18 +32,53 @@ async fn busy_cover_decoder_waits_for_capacity_instead_of_losing_image() {
 }
 
 #[compio::test]
-async fn local_cover_waiter_survives_a_network_deadline() {
-    let gate = super::CoverGate::new(1);
-    let held = gate.try_acquire().unwrap();
-    let local = gate.wait_for_slot();
-    futures::pin_mut!(local);
-    assert!(futures::poll!(&mut local).is_pending());
-    assert!(gate.acquire(Duration::from_millis(1)).await.is_err());
+async fn only_visible_ascii_tiles_retry_when_a_decoder_becomes_available() {
+    use crate::app::cover_presentation::CoverPresentation;
+    use crate::app::cover_state::CoverFetchState;
+    use crate::app::owned_task::spawn_shared;
+    use crate::data::config::Config;
+    use crate::render::wake::WakeSignal;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Style;
+
+    static GATE: super::CoverGate = super::CoverGate::new(1);
+    let held = GATE.try_acquire(None).unwrap();
+    let wake = WakeSignal::default();
+    let mut covers = CoverPresentation::new(wake.clone());
+    covers.ascii_gate = &GATE;
+    let mut first = CoverFetchState::default();
+    first.wake = wake.clone();
+    first.image = Some(spawn_shared(
+        Box::pin(async { Some(tiny_png().into()) }),
+        wake.clone(),
+    ));
+    wake.wait().await;
+    let mut second = first.clone();
+    let config = Config::default();
+    let mut terminal = Terminal::new(TestBackend::new(8, 4)).unwrap();
+    let mut draw = |tile: &mut CoverFetchState| {
+        covers.begin_frame(&config);
+        terminal
+            .draw(|f| tile.render(f, &mut covers, f.area(), Style::default(), None, true))
+            .unwrap();
+        covers.prepare();
+        terminal.backend().buffer()[(0, 0)].symbol().to_owned()
+    };
+    assert_eq!(draw(&mut first), "░");
+    assert_eq!(draw(&mut second), "░");
+    assert!(GATE.acquire(Duration::from_millis(1)).await.is_err());
+    assert!(!wake.take());
     drop(held);
-    let _decoded = compio::time::timeout(Duration::from_secs(1), local)
-        .await
-        .expect("waiting for a local decode slot must outlive a network timeout");
-    assert!(gate.try_acquire().is_err());
+    assert!(wake.take(), "releasing a slot must wake an idle viewport");
+    for tile in [&mut second, &mut first] {
+        assert_eq!(draw(tile), "░");
+        compio::time::timeout(Duration::from_secs(3), wake.wait())
+            .await
+            .expect("visible tile should finish without a resize");
+        assert_eq!(draw(tile), "⠀");
+    }
+    assert_eq!(draw(&mut second), "⠀", "reuse completed artwork");
 }
 
 #[compio::test]
@@ -93,9 +128,9 @@ async fn cover_network_deadline_is_not_reset_after_headers() {
 #[compio::test]
 async fn cover_validation_admission_lives_until_blocking_work_finishes() {
     static GATE: super::CoverGate = super::CoverGate::new(2);
-    let first = GATE.try_acquire().unwrap();
-    let second = GATE.try_acquire().unwrap();
-    assert!(GATE.try_acquire().unwrap_err().to_string().contains("busy"));
+    let first = GATE.try_acquire(None).unwrap();
+    let second = GATE.try_acquire(None).unwrap();
+    assert!(GATE.try_acquire(None).is_none());
     let (release, wait_for_release) = mpsc::channel();
     let worker = compio::runtime::spawn_blocking(move || {
         let _permit = first;
@@ -103,11 +138,11 @@ async fn cover_validation_admission_lives_until_blocking_work_finishes() {
     });
     drop(worker);
     // Dropping the caller does not free the running decoder's slot.
-    assert!(GATE.try_acquire().is_err());
+    assert!(GATE.try_acquire(None).is_none());
     let _ = release.send(());
     compio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if let Ok(permit) = GATE.try_acquire() {
+            if let Some(permit) = GATE.try_acquire(None) {
                 drop(permit);
                 break;
             }
@@ -117,8 +152,8 @@ async fn cover_validation_admission_lives_until_blocking_work_finishes() {
     .await
     .expect("finishing blocking work must release its admission slot");
     drop(second);
-    let _first = GATE.try_acquire().unwrap();
-    let _second = GATE.try_acquire().unwrap();
+    let _first = GATE.try_acquire(None).unwrap();
+    let _second = GATE.try_acquire(None).unwrap();
 }
 
 fn tiny_png() -> Vec<u8> {
