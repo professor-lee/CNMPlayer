@@ -2,6 +2,7 @@
 # CNMPlayer installer: GNU/Linux (glibc) and macOS. No sudo, no profile edits.
 # Usage: curl -fsSL https://cnmplayer.professorlee.work/install.sh | sh
 # Env:   CNMPLAYER_VERSION (vX.Y.Z, default latest), CNMPLAYER_INSTALL_DIR.
+#         CNMPLAYER_FONT (auto: ask [y/N], always: opt in, never: skip).
 # Each install keeps a private version directory under the bin directory and
 # switches the cnmplayer symlink once, after checksum, archive and notices are
 # verified. Everything runs from main(), so a truncated pipe installs nothing.
@@ -222,6 +223,100 @@ commit() {
     fi
 }
 
+# Match the playback/navigation glyphs, not just an installed family name.
+font_status() {
+    if [ "$OS" = linux ]; then
+        _families=$(fc-list -f '%{family}\n' ':charset=f004 f00c f019 f01e f048 f04b f04c f051 f074 f08a f08f f0b6') || return 1
+        if printf '%s\n' "$_families" | grep -Eiq 'Nerd ?Font|NF[MP]?([, -]|$)'; then
+            printf 'present\n'
+        else
+            printf 'missing\n'
+        fi
+    else
+        osascript -l JavaScript <<'JXA'
+function run() {
+    ObjC.import('AppKit')
+    const faces = ObjC.deepUnwrap($.NSFontManager.sharedFontManager.availableFonts)
+    if (!faces.length) return 'unknown'
+    const icons = [0xf004, 0xf00c, 0xf019, 0xf01e, 0xf048, 0xf04b, 0xf04c, 0xf051, 0xf074, 0xf08a, 0xf08f, 0xf0b6]
+    return faces.some(name => {
+        if (!/NerdFont|NF[MP]?(-|$)/i.test(name)) return false
+        const chars = $.NSFont.fontWithNameSize(name, 12).coveredCharacterSet
+        return icons.every(code => chars.characterIsMember(code))
+    }) ? 'present' : 'missing'
+}
+JXA
+    fi
+}
+
+# The player is already active. Keep font staging and cleanup independent of it.
+install_font() (
+    _mode=${CNMPLAYER_FONT:-auto}
+    case "$_mode" in
+        never) say 'Nerd Font: skipped (CNMPLAYER_FONT=never).' ; return 0 ;;
+        auto|always) ;;
+        *) say 'Warning: expected CNMPLAYER_FONT=auto, always or never. Skipping font.'; return 0 ;;
+    esac
+    if [ -n "${SSH_TTY:-}${SSH_CONNECTION:-}${SSH_CLIENT:-}${WSL_INTEROP:-}${WSL_DISTRO_NAME:-}" ]; then
+        say 'Nerd Font: remote session or WSL. Install and select a Nerd Font on the machine running your terminal.'
+        return 0
+    fi
+    _status=$(font_status 2>/dev/null) || _status=unknown
+    case "$_status" in
+        present) say 'Nerd Font: compatible font already installed. Skipping download.'; return 0 ;;
+        missing) ;;
+        *) say 'Warning: could not check installed fonts. Select a Nerd Font in your terminal if icons are missing.'; return 0 ;;
+    esac
+
+    _name='JetBrainsMono Nerd Font Mono'
+    _file=JetBrainsMonoNerdFontMono-Regular.ttf
+    _url='https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/JetBrainsMono/Ligatures/JetBrainsMonoNerdFontMono-Regular.ttf'
+    _sha=f2a5ea6cfab397445ffab00c0370927b66d61e560a05db5db271b42006381c1a
+    if [ "$OS" = linux ] && [ -n "${XDG_DATA_HOME:-}" ]; then
+        _dir=$XDG_DATA_HOME/fonts
+    elif [ -z "${HOME:-}" ]; then
+        return 1
+    elif [ "$OS" = macos ]; then
+        _dir=$HOME/Library/Fonts
+    else
+        _dir=$HOME/.local/share/fonts
+    fi
+    case "$_dir" in /*) ;; *) return 1 ;; esac
+    if [ -e "$_dir/$_file" ] || [ -L "$_dir/$_file" ]; then
+        say "Nerd Font: leaving existing $_dir/$_file untouched. Check your terminal font settings."
+        return 0
+    fi
+    if [ "$_mode" = auto ]; then
+        # stdin carries the installer itself under curl | sh. Never read an answer from it.
+        if ! [ -t 2 ] || ! ( : </dev/tty ) 2>/dev/null; then
+            say 'Nerd Font: no interactive terminal. Skipping font (set CNMPLAYER_FONT=always to opt in).'
+            return 0
+        fi
+        printf 'No compatible Nerd Font found. Install %s Regular for this user (2.6 MB)? [y/N] ' "$_name" >&2
+        IFS= read -r _answer </dev/tty || _answer=''
+        case "$_answer" in [yY]|[yY][eE][sS]) ;; *) say 'Nerd Font: skipped.'; return 0 ;; esac
+    fi
+
+    mkdir -p "$_dir" || return 1
+    _tmp=$(mktemp -d "$_dir/.cnmplayer-font.XXXXXX") || return 1
+    trap 'rm -f "$_tmp/$_file"; rmdir "$_tmp"' EXIT
+    fetch --max-time 60 --retry 1 -o "$_tmp/$_file" "$_url" || return 1
+    _actual=$(sha_of "$_tmp/$_file") || return 1
+    if [ "$_actual" != "$_sha" ]; then
+        say 'Warning: Nerd Font checksum mismatch.'
+        return 1
+    fi
+    # A new file, directory or symlink with this basename must win the race.
+    chmod 644 "$_tmp/$_file" || return 1
+    ln "$_tmp/$_file" "$_dir/" || return 1
+    if [ "$OS" = linux ] && command -v fc-cache >/dev/null 2>&1; then
+        # A same-second install can leave a previously empty cache marked valid.
+        fc-cache -f "$_dir" || say 'Warning: could not refresh the font cache. Try fc-cache -f before reopening your terminal.'
+    fi
+    say "Installed $_name Regular. Reopen your terminal and select '$_name' in its font settings."
+    say 'This shared user font is kept when you uninstall CNMPlayer.'
+)
+
 summary() {
     say "Installed CNMPlayer $TAG ($OS/$ARCH)"
     say "  launcher: $LAUNCHER -> .cnmplayer/${ACTIVE_DIR##*/}/cnmplayer"
@@ -272,6 +367,7 @@ main() {
     STAGE=$(mktemp -d "$PRIV/version.XXXXXX") || die "cannot create version directory in $PRIV"
     install_release
     commit
+    install_font >&2 || say 'Warning: optional font installation failed. Select a Nerd Font manually in your terminal.' >&2
     summary
 }
 

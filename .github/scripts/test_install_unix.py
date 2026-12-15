@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 """Offline installer tests; release jobs also pass their archive and executable."""
+import fcntl
 import hashlib
 import io
 import os
 from pathlib import Path
+import pty
 import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import termios
 import unittest
 
 INSTALLER = Path(__file__).resolve().parents[2] / 'packaging' / 'install.sh'
 RELEASES = 'https://github.com/professor-lee/CNMPlayer/releases'
 FILES = ('cnmplayer', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
+FONT = 'JetBrainsMonoNerdFontMono-Regular.ttf'
 CURL = '''
 while [ "$#" -gt 1 ]; do
   case "$1" in -o) out=$2; shift 2;; *) shift;; esac
 done
 printf '%s\\n' "$1" >> "$HOME/requests"
 case "$1" in
+  'https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/JetBrainsMono/Ligatures/JetBrainsMonoNerdFontMono-Regular.ttf') cp "$HOME/font" "$out";;
   "$RELEASES/latest") printf '%s/tag/%s' "$RELEASES" "$latest";;
   "$RELEASES/download/"*) cp "$HOME/releases/${1#"$RELEASES/download/"}" "$out";;
   *) exit 22;;
@@ -46,6 +51,7 @@ class Install(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items() if not key.startswith('CNMPLAYER_')}
         self.env.update(HOME=str(self.home), LC_ALL='C', PATH=f'{self.tools}:{os.environ["PATH"]}',
                         RELEASES=RELEASES, latest='v1.2.3', kernel='Linux', cpu='x86_64', libc='glibc 2.39')
+        self.env['CNMPLAYER_FONT'] = 'never'
         self.stub('curl', CURL)
 
     def stub(self, name, body):
@@ -336,6 +342,106 @@ esac
         self.stub('cnmplayer', 'exit 1')
         self.assertIn(str(self.tools / 'cnmplayer'), self.install().stdout)
         self.assertEqual((self.bin / 'LICENSE').read_text(), 'unrelated')
+
+    def font_host(self):
+        self.fake_host()
+        for name in ('SSH_TTY', 'SSH_CLIENT', 'SSH_CONNECTION', 'WSL_INTEROP', 'WSL_DISTRO_NAME', 'CNMPLAYER_FONT'):
+            self.env.pop(name, None)
+        self.env['XDG_DATA_HOME'] = str(self.home / 'user data')
+        self.stub('fc-list', 'echo "${families:-}"; exit "${probe_status:-0}"')
+        self.stub('fc-cache', 'if [ "$1" = -f ]; then echo "$2" > "$HOME/cache-dir"; fi')
+        self.stub('osascript', 'cat >/dev/null; echo "${mac_fonts:-missing}"')
+        # Only the synthetic font payload is trusted in these offline fixtures.
+        real_sha = shutil.which('sha256sum') or shutil.which('shasum')
+        flags = '' if real_sha.endswith('sha256sum') else '-a 256'
+        self.stub('sha256sum', f'''
+result=$("{real_sha}" {flags})
+case "$result" in
+  {hashlib.sha256(b'fixture font').hexdigest()}*) echo f2a5ea6cfab397445ffab00c0370927b66d61e560a05db5db271b42006381c1a;;
+  *) echo "$result";;
+esac
+''')
+        (self.home / 'font').write_bytes(b'fixture font')
+        return Path(self.env['XDG_DATA_HOME']) / 'fonts' / FONT
+
+    def test_optional_font_skip_conditions(self):
+        dest = self.font_host()
+        archive = self.fixture()
+        for env, message in [({}, 'no interactive terminal'),
+                             (dict(CNMPLAYER_FONT='never'), 'never'),
+                             (dict(CNMPLAYER_FONT='invalid'), 'Warning'),
+                             (dict(CNMPLAYER_FONT='always', families='FiraCode Nerd Font Mono'), 'already installed'),
+                             (dict(CNMPLAYER_FONT='always', probe_status='1'), 'could not check'),
+                             (dict(CNMPLAYER_FONT='always', SSH_CONNECTION='remote'), 'remote session'),
+                             (dict(CNMPLAYER_FONT='always', WSL_DISTRO_NAME='Ubuntu'), 'WSL')]:
+            with self.subTest(env=env):
+                result = self.install(**env)
+                self.installed(archive)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('[y/N]', result.stderr)
+                self.assertNotIn(FONT, (self.home / 'requests').read_text())
+                self.assertFalse(dest.exists())
+
+    def test_piped_installer_reads_consent_from_terminal_only(self):
+        dest = self.font_host()
+        archive = self.fixture()
+        for answer, accepted in [(b'\n', False), (b'n\n', False), (b'y\n', True)]:
+            with self.subTest(answer=answer):
+                master, slave = pty.openpty()
+                try:
+                    def attach_tty():
+                        os.setsid()
+                        fcntl.ioctl(2, termios.TIOCSCTTY, 0)
+
+                    os.write(master, answer)
+                    result = subprocess.run(['sh'], input=INSTALLER.read_bytes(), stdout=subprocess.PIPE,
+                                            stderr=slave, env=self.env, cwd=self.home, timeout=15, preexec_fn=attach_tty)
+                    output = os.read(master, 16384)
+                finally:
+                    os.close(slave)
+                    os.close(master)
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn(b'[y/N]', output)
+                self.assertEqual(dest.exists(), accepted)
+                self.assertEqual(FONT in (self.home / 'requests').read_text(), accepted)
+                self.installed(archive)
+        self.assertEqual(dest.read_bytes(), b'fixture font')
+        self.assertIn(b"select 'JetBrainsMono Nerd Font Mono'", output)
+        self.assertEqual((self.home / 'cache-dir').read_text().strip(), str(dest.parent))
+
+    def test_font_checksum_download_and_collision_are_nonfatal(self):
+        dest = self.font_host()
+        archive = self.fixture()
+        payload = self.home / 'font'
+        payload.write_bytes(b'untrusted')
+        self.assertIn('checksum mismatch', self.install(CNMPLAYER_FONT='always').stderr)
+        self.assertEqual(list(dest.parent.iterdir()), [])
+        payload.unlink()
+        self.assertIn('installation failed', self.install(CNMPLAYER_FONT='always').stderr)
+        self.assertEqual(list(dest.parent.iterdir()), [])
+        payload.write_bytes(b'fixture font')
+        self.stub('curl', CURL + '''
+case "$1" in *.ttf) printf foreign > "$target";; esac
+''')
+        self.install(CNMPLAYER_FONT='always', target=str(dest))
+        self.assertEqual(dest.read_bytes(), b'foreign')
+        (self.home / 'requests').unlink()
+        self.install(CNMPLAYER_FONT='always')
+        self.assertNotIn(FONT, (self.home / 'requests').read_text())
+        self.assertEqual(dest.read_bytes(), b'foreign')
+        self.installed(archive)
+
+    def test_macos_font_is_shared_across_reinstalls(self):
+        self.font_host()
+        archive = self.fixture(platform='macos')
+        opts = dict(kernel='Darwin', CNMPLAYER_FONT='always')
+        for status in ('present', 'unknown', 'missing', 'missing'):
+            self.install(mac_fonts=status, **opts)
+        dest = self.home / 'Library/Fonts' / FONT
+        self.assertEqual(dest.read_bytes(), b'fixture font')
+        self.assertEqual((self.home / 'requests').read_text().count(FONT), 1)
+        self.assertFalse((self.home / 'cache-dir').exists())
+        self.assertFalse(dest.is_relative_to(self.installed(archive)))
 
     def test_hosted_pipeline_installs_the_matching_release(self):
         self.fake_host()

@@ -17,6 +17,7 @@
   Default install directory: $env:LOCALAPPDATA\Programs\CNMPlayer
   Override:                  $env:CNMPLAYER_INSTALL_DIR
   Pin a published tag:       $env:CNMPLAYER_VERSION (vMAJOR.MINOR.PATCH)
+  Optional Nerd Font:        $env:CNMPLAYER_FONT (auto: ask [y/N], always: opt in, never: skip)
 
   The directory is only created or replaced when it is new, empty, or an
   exact CNMPlayer install (marker present and every file hash matches).
@@ -42,6 +43,8 @@
     $cnmRepo = 'professor-lee/CNMPlayer'
     $cnmFiles = @('cnmplayer.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
     $cnmMarker = '.cnmplayer-install.json'
+    $cnmFontName = 'JetBrainsMono Nerd Font Mono'
+    $cnmFontHash = 'f2a5ea6cfab397445ffab00c0370927b66d61e560a05db5db271b42006381c1a'
 
     if (-not ('System.IO.Compression.ZipFile' -as [type])) {
         try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop }
@@ -340,6 +343,100 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
         return $registered
     }
 
+    function Test-RemoteTerminal {
+        return ($env:SSH_TTY -or $env:SSH_CLIENT -or $env:SSH_CONNECTION -or
+            $env:SESSIONNAME -like 'RDP-*' -or (Get-Variable PSSenderInfo -ValueOnly -ErrorAction SilentlyContinue))
+    }
+
+    function Test-CompatibleFont {
+        Add-Type -AssemblyName PresentationCore
+        $faces = [System.Windows.Media.Fonts]::SystemTypefaces
+        if (-not $faces.Count) { throw 'Could not enumerate installed fonts.' }
+        $icons = 0xf004, 0xf00c, 0xf019, 0xf01e, 0xf048, 0xf04b, 0xf04c, 0xf051, 0xf074, 0xf08a, 0xf08f, 0xf0b6
+        foreach ($face in $faces) {
+            if ($face.FontFamily.Source -notmatch 'Nerd ?Font|NF[MP]?([, -]|$)') { continue }
+            $glyphs = $null
+            if (-not $face.TryGetGlyphTypeface([ref]$glyphs)) { continue }
+            $map = $glyphs.CharacterToGlyphMap
+            $complete = $true
+            foreach ($code in $icons) {
+                if (-not $map[$code]) { $complete = $false; break }
+            }
+            if ($complete) { return $true }
+        }
+        return $false
+    }
+
+    function Read-FontAnswer {
+        if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
+            Write-Host 'Nerd Font: no interactive terminal (set CNMPLAYER_FONT=always to opt in).'
+            return ''
+        }
+        Read-Host "No compatible Nerd Font found. Install $cnmFontName Regular for this user (2.6 MB)? [y/N]"
+    }
+
+    function Register-UserFont($Path) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Windows NT\CurrentVersion\Fonts')
+        try {
+            $entry = "$cnmFontName (TrueType)"
+            if ($null -ne $key.GetValue($entry)) { throw "Leaving the existing font registration for $entry untouched." }
+            $key.SetValue($entry, $Path, [Microsoft.Win32.RegistryValueKind]::String)
+        }
+        finally { $key.Dispose() }
+    }
+
+    function Enable-UserFont($Path) {
+        if (-not ('CNMPlayer.FontChange' -as [type])) {
+            Add-Type -Namespace CNMPlayer -Name FontChange -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("gdi32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern int AddFontResource(string path);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint message, System.UIntPtr wParam, System.IntPtr lParam, uint flags, uint timeout, out System.UIntPtr result);
+'@
+        }
+        if ([CNMPlayer.FontChange]::AddFontResource($Path) -eq 0) { throw 'Font activation failed.' }
+        $ignored = [UIntPtr]::Zero
+        [void][CNMPlayer.FontChange]::SendMessageTimeout([IntPtr]0xffff, 0x1d, [UIntPtr]::Zero, [IntPtr]::Zero, 2, 1000, [ref]$ignored)
+    }
+
+    function Install-OptionalFont($Stage) {
+        $mode = $env:CNMPLAYER_FONT
+        if (-not $mode) { $mode = 'auto' }
+        if ($mode -ceq 'never') { Write-Host 'Nerd Font: skipped (CNMPLAYER_FONT=never).'; return }
+        if ($mode -cnotin 'auto', 'always') { throw 'Expected CNMPLAYER_FONT=auto, always or never.' }
+        if (Test-RemoteTerminal) {
+            Write-Host 'Nerd Font: remote session. Install and select a Nerd Font on the machine running your terminal.'
+            return
+        }
+        if (Test-CompatibleFont) {
+            Write-Host 'Nerd Font: compatible font already installed. Skipping download.'
+            return
+        }
+        $dir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
+        $name = 'JetBrainsMonoNerdFontMono-Regular.ttf'
+        $dest = Join-Path $dir $name
+        if (Test-Path -LiteralPath $dest) {
+            Write-Host "Nerd Font: leaving existing $dest untouched. Check your terminal font settings."
+            return
+        }
+        if ($mode -ceq 'auto' -and (Read-FontAnswer) -notmatch '^(y|yes)$') {
+            Write-Host 'Nerd Font: skipped.'
+            return
+        }
+
+        $file = Join-Path $Stage $name
+        Save-ReleaseAsset 'https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/JetBrainsMono/Ligatures/JetBrainsMonoNerdFontMono-Regular.ttf' $file
+        if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $cnmFontHash) { throw 'Nerd Font checksum mismatch.' }
+        [void][IO.Directory]::CreateDirectory($dir)
+        [IO.File]::Copy($file, $dest, $false)
+        try { Register-UserFont $dest }
+        catch { [IO.File]::Delete($dest); throw }
+        try { Enable-UserFont $dest }
+        catch { Write-Warning "Font registered. Sign out and back in to activate it. $($_.Exception.Message)" -WarningAction Continue }
+        Write-Host "Installed $cnmFontName Regular. Reopen Windows Terminal and select '$cnmFontName' under Settings > Profiles > Appearance > Font face."
+        Write-Host 'This shared user font is kept when you uninstall CNMPlayer.'
+    }
+
     function Invoke-CNMPlayerInstaller {
         $architecture = Resolve-TargetArchitecture (Get-PlatformSnapshot)
         $installDir = Get-InstallDirectory
@@ -381,6 +478,8 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
                 $escaped = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($binaryPath)
                 $startCommand = "& '$escaped'"
             }
+            try { Install-OptionalFont $stage }
+            catch { Write-Warning "Optional font setup failed. Select a Nerd Font manually in your terminal. $($_.Exception.Message)" -WarningAction Continue }
             [pscustomobject]@{
                 StartCommand = $startCommand
                 Version = $tag

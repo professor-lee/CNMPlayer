@@ -59,7 +59,11 @@ function Invoke-RestMethod {
 function Get-ReleaseResponse([uri]$Uri) {
     $url = $Uri.AbsoluteUri
     [void]$script:Uris.Add($url)
-    if ($script:NativeMode) {
+    if ($url -ceq 'https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/JetBrainsMono/Ligatures/JetBrainsMonoNerdFontMono-Regular.ttf') {
+        $file = Join-Path $script:Fixtures 'font.ttf'
+        if (-not (Test-Path -LiteralPath $file)) { throw 'stub: HTTP 404 font' }
+    }
+    elseif ($script:NativeMode) {
         $base = 'https://github.com/professor-lee/CNMPlayer/releases/download/' + $script:Native.Tag + '/'
         if ($url -ceq ($base + 'SHA256SUMS')) { $file = $script:Native.Sums }
         elseif ($url -ceq ($base + $script:Native.Name)) { $file = $script:Native.Archive }
@@ -100,8 +104,10 @@ function Test-Case($Name, [scriptblock]$Body) {
     $savedVersion = $env:CNMPLAYER_VERSION
     $savedDir = $env:CNMPLAYER_INSTALL_DIR
     $savedLocalAppData = $env:LOCALAPPDATA
+    $savedFont = $env:CNMPLAYER_FONT
     $script:UserPath = ''
     try {
+        $env:CNMPLAYER_FONT = 'never'
         & $Body $root
         Write-Host "PASS  $Name"
     }
@@ -115,6 +121,7 @@ function Test-Case($Name, [scriptblock]$Body) {
         $env:CNMPLAYER_VERSION = $savedVersion
         $env:CNMPLAYER_INSTALL_DIR = $savedDir
         $env:LOCALAPPDATA = $savedLocalAppData
+        $env:CNMPLAYER_FONT = $savedFont
         $script:NativeMode = $false
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -662,6 +669,83 @@ Test-Case 'missing release archive leaves no install or staging directory' {
     Assert-Throws { Invoke-CNMPlayerInstaller } '404' 'missing archive'
     Assert-True (-not (Test-Path -LiteralPath $dir)) 'no install directory'
     Assert-Equal 0 @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -like '.cnmplayer-stage-*' }).Count 'staging cleaned up'
+}
+
+Test-Case 'auto asks once on missing font and installs only after explicit consent' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_FONT = $null
+    $font = Join-Path $script:Fixtures 'font.ttf'
+    [IO.File]::WriteAllText($font, 'fixture font')
+    $cnmFontHash = Get-Hash $font
+    $dest = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\JetBrainsMonoNerdFontMono-Regular.ttf'
+    $answers = [Collections.Queue]::new()
+    foreach ($answer in '', 'no', 'Y') { $answers.Enqueue($answer) }
+    function Read-FontAnswer { $answers.Dequeue() }
+    function Test-CompatibleFont { return $false }
+    function Register-UserFont($Path) { $script:RegisteredFont = $Path }
+    function Enable-UserFont($Path) { $script:EnabledFont = $Path }
+    foreach ($expected in 2, 1, 0) {
+        $result = Invoke-CNMPlayerInstaller
+        Assert-Equal $expected $answers.Count 'asked once'
+        Assert-Equal 'cnmplayer' $result.StartCommand 'launch command intact'
+        Assert-Equal ($expected -eq 0) (Test-Path -LiteralPath $dest) 'font requires consent'
+    }
+    Assert-Equal $dest $script:RegisteredFont 'registered for current user'
+    Assert-Equal $dest $script:EnabledFont 'activated for the current session'
+    Assert-Equal $cnmFontHash (Get-Hash $dest) 'installed font verified'
+    [IO.File]::WriteAllText($dest, 'other font')
+    $env:CNMPLAYER_FONT = 'always'
+    $result = Invoke-CNMPlayerInstaller
+    Assert-Equal 'other font' ([IO.File]::ReadAllText($dest)) 'existing user font preserved'
+    Assert-Equal 1 @($script:Uris -like '*.ttf').Count 'no duplicate download'
+    Assert-Equal 4 @(Get-ChildItem -LiteralPath $result.InstallDir -Force).Count 'font outside player uninstall list'
+}
+
+Test-Case 'font opt-out, remote, compatible and uncertain hosts never prompt or download' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $calls = New-Object Collections.ArrayList
+    function Test-RemoteTerminal { return $condition -eq 'remote' }
+    function Test-CompatibleFont {
+        [void]$calls.Add($condition)
+        if ($condition -eq 'uncertain') { throw 'no font enumeration' }
+        return $condition -eq 'compatible'
+    }
+    function Read-FontAnswer { [void]$calls.Add('asked'); 'y' }
+    $WarningPreference = 'Stop'
+    foreach ($condition in 'disabled', 'remote', 'compatible', 'uncertain') {
+        $env:CNMPLAYER_FONT = if ($condition -eq 'disabled') { 'never' } else { 'always' }
+        $result = Invoke-CNMPlayerInstaller
+        Assert-Equal 'v9.9.9' (Get-Marker $result.InstallDir).version 'player ready'
+    }
+    Assert-Equal 'compatible,uncertain' ($calls -join ',') 'only probe local fonts when enabled'
+    Assert-Equal 0 @($script:Uris -like '*.ttf').Count 'no font transfers'
+}
+
+Test-Case 'font download, hash and registration failures leave the player and PATH usable' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_FONT = 'always'
+    $WarningPreference = 'Stop'
+    function Test-CompatibleFont { return $false }
+    function Register-UserFont { throw 'registration denied' }
+    $font = Join-Path $script:Fixtures 'font.ttf'
+    foreach ($message in '404', 'checksum mismatch', 'registration denied') {
+        if ($message -eq 'checksum mismatch') { [IO.File]::WriteAllText($font, 'fixture font') }
+        if ($message -eq 'registration denied') { $cnmFontHash = Get-Hash $font }
+        $records = @(Invoke-CNMPlayerInstaller 3>&1)
+        $warnings = @($records | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+        $result = $records | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] }
+        Assert-Contains $warnings[0].Message $message 'specific font warning'
+        Assert-Equal 'cnmplayer' $result.StartCommand 'launch command'
+        Assert-Equal $result.InstallDir $script:UserPath 'PATH still registered'
+        Assert-Equal 'v9.9.9' (Get-Marker $result.InstallDir).version 'installed player usable'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Filter '*.ttf' -Recurse -Force).Count 'no partial font'
+    }
 }
 
 function Test-NativeArchive {

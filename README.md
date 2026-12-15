@@ -169,6 +169,10 @@ These commands run the hosted scripts directly. You can inspect the [Unix](https
 
 On Windows the installer adds its directory to your user `PATH` and the current PowerShell session, without changing the system `PATH`. Run `cnmplayer` immediately. If your environment restricts scripts, use the ZIP below. Linux and macOS leave `PATH` unchanged and print a hint if needed. If the directory contains `:`, use the printed command to launch it directly instead of adding it to `PATH`.
 
+If no compatible Nerd Font is found locally, the installer offers **JetBrainsMono Nerd Font Mono Regular** (2.6 MB, SHA-256 verified). Press Enter to decline `[y/N]`. Set `CNMPLAYER_FONT` to `auto` (default, ask in an interactive terminal), `always` (consent without prompting), or `never` (skip). Even with `always`, existing fonts are not overwritten; remote sessions, WSL and inconclusive checks skip the download. Font problems do not undo the player installation.
+
+Reopen your terminal and select **JetBrainsMono Nerd Font Mono** as the profile font. For SSH or WSL, install the font on the machine displaying the terminal. The installer never edits terminal settings. Uninstalling CNMPlayer leaves this shared user font in place.
+
 ### Arch Linux (AUR)
 
 | Package | Contents |
