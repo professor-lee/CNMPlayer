@@ -276,7 +276,7 @@
                 foreach ($name in ($cnmFiles + $cnmMarker)) { [System.IO.File]::Delete((Join-Path $backup $name)) }
                 [System.IO.Directory]::Delete($backup)
             }
-            catch { Write-Warning "The previous CNMPlayer files could not be removed (they may be in use) and are kept at: $backup" }
+            catch { Write-Warning "Some previous CNMPlayer files could not be removed. Check the backup at: $backup" -WarningAction Continue }
         }
     }
 
