@@ -299,9 +299,7 @@ fn private_roam_playlist_fetch(
         cover_url,
         tracks,
         total_tracks: Some(total),
-        next_offset: total,
-        has_more: false,
-        paginated: false,
+        pagination: None,
         liked: None,
         subscribed: None,
     }

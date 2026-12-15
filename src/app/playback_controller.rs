@@ -1095,7 +1095,7 @@ impl App {
             .filter(|cursor| {
                 Some(cursor.source_id.as_str()) == record.source_playlist_id.as_deref()
             })
-            .map(PlaylistPagination::new);
+            .map(PlaylistPagination::restore);
         self.playback.restoring_memory = true;
         self.playback.replace_queue(
             queue,

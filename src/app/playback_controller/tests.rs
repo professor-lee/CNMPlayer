@@ -88,7 +88,7 @@ fn bounded_roam_append_refreshes_a_full_window_without_length_change() {
 }
 
 fn pager() -> PlaylistPagination {
-    PlaylistPagination::new(PlaylistCursor {
+    PlaylistPagination::restore(PlaylistCursor {
         source_id: "playlist".into(),
         next_offset: 1,
         total_tracks: Some(2),

@@ -348,9 +348,7 @@ fn oversized_initial_roam_fetch_is_bounded_before_reaching_browse() {
     assert_eq!(fetch.tracks[0].id.as_deref(), Some("0"));
     assert_eq!(fetch.tracks[255].id.as_deref(), Some("255"));
     assert_eq!(fetch.total_tracks, Some(256));
-    assert_eq!(fetch.next_offset, 256);
-    assert!(!fetch.has_more);
-    assert!(!fetch.paginated);
+    assert!(fetch.pagination.is_none());
 }
 
 #[test]

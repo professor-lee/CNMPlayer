@@ -7,8 +7,12 @@ use super::super::playlist_pagination::PlaylistPagination;
 use super::super::playlist_pagination::apply_page;
 use super::super::tracks::PlaylistTrack;
 use super::super::tracks::PlaylistTrackKind;
+use super::page_snapshot;
 use crate::data::playback_session::PlaylistCursor;
 use crate::render::wake::WakeSignal;
+use cria::ApiResponse;
+use cria::PlaylistSnapshot;
+use serde_json::json;
 
 fn track(id: &str) -> PlaylistTrack {
     PlaylistTrack {
@@ -24,12 +28,79 @@ fn track(id: &str) -> PlaylistTrack {
 }
 
 fn pagination(id: &str) -> PlaylistPagination {
-    PlaylistPagination::new(PlaylistCursor {
+    PlaylistPagination::restore(PlaylistCursor {
         source_id: id.to_string(),
         next_offset: 100,
         total_tracks: Some(101),
         has_more: true,
     })
+}
+
+fn detail(count: usize) -> ApiResponse {
+    let ids: Vec<_> = (1..=count).map(|id| json!({"id": id})).collect();
+    ApiResponse {
+        status: 200,
+        body: json!({"code": "200", "playlist": {"trackIds": ids}}),
+        cookie: Vec::new(),
+    }
+}
+
+#[compio::test]
+async fn restored_owner_loads_once_across_browse_playback_and_cancellation() {
+    let restored = pagination("p");
+    let playback = restored.clone();
+    let slot = restored.0.borrow().snapshot.clone();
+    let truncated = ApiResponse {
+        status: 200,
+        body: json!({"code": 200, "playlist": {"tracks": [{"id": 1, "name": "A"}]}}),
+        cookie: Vec::new(),
+    };
+    assert!(page_snapshot(&slot, async { Ok(truncated) }).await.is_err());
+    let snapshot = page_snapshot(&slot, async { Ok(detail(101)) })
+        .await
+        .unwrap();
+    restored.cancel();
+    let playback_slot = playback.0.borrow().snapshot.clone();
+    let next = page_snapshot(&playback_slot, async { panic!("reloaded detail") })
+        .await
+        .unwrap();
+    assert!(std::ptr::eq(snapshot, next));
+    assert_eq!(next.len(), 101);
+    assert_eq!(
+        serde_json::to_value(playback.cursor()).unwrap(),
+        json!({"source_id": "p", "next_offset": 100, "total_tracks": 101, "has_more": true})
+    );
+}
+
+#[compio::test]
+async fn reopening_seeds_only_the_matching_empty_slot_and_keeps_the_playing_order() {
+    let playing = pagination("p");
+    let open = |id: &str, count| {
+        PlaylistPagination::opened(
+            id.into(),
+            100,
+            PlaylistSnapshot::from_detail(&detail(count)).unwrap(),
+        )
+    };
+    assert!(playing.reopen(&open("other", 110)).is_none());
+    let original = open("p", 120);
+    let browse = playing.reopen(&original).unwrap();
+    assert!(playing.same_source(&browse));
+    let newer = open("p", 140);
+    let reopened = playing.reopen(&newer).unwrap();
+    assert_eq!(reopened.cursor().total_tracks, Some(120));
+    assert!(!playing.same_source(&newer));
+    let slot = playing.0.borrow().snapshot.clone();
+    let snapshot = page_snapshot(&slot, async { panic!("reloaded detail") })
+        .await
+        .unwrap();
+    assert_eq!(snapshot.len(), 120);
+    assert_eq!(newer.cursor().total_tracks, Some(140));
+    assert_eq!(playing.cursor().next_offset, 100);
+
+    let shorter = pagination("p").reopen(&open("p", 100)).unwrap();
+    assert_eq!(shorter.cursor().total_tracks, Some(100));
+    assert!(!shorter.has_more());
 }
 
 async fn complete(pagination: &PlaylistPagination, id: &str, offset: usize) {
@@ -41,8 +112,9 @@ async fn complete(pagination: &PlaylistPagination, id: &str, offset: usize) {
         has_more: false,
     };
     let future: PlaylistPageTask = Box::pin(async move { Some(Ok(page)) });
-    pagination.0.borrow_mut().pending = Some(spawn_shared(future, WakeSignal::default()));
-    compio::time::sleep(std::time::Duration::from_millis(1)).await;
+    let wake = WakeSignal::default();
+    pagination.0.borrow_mut().pending = Some(spawn_shared(future, wake.clone()));
+    wake.wait().await;
 }
 
 #[compio::test]

@@ -1,3 +1,4 @@
+use super::response::response_code;
 use crate::render::wake::WakeSignal;
 use anyhow::Context;
 use anyhow::Result;
@@ -5,6 +6,7 @@ use anyhow::anyhow;
 use anyhow::bail;
 use cria::ApiClient;
 use cria::ApiResponse;
+use cria::PlaylistSnapshot;
 use cria::Query;
 use cyper::Client;
 use cyper::Response;
@@ -232,14 +234,7 @@ impl ApiState {
 
     /// 用当前会话（启动时载入的存档 cookie）请求登录状态；服务端刷新的 cookie 由客户端合并。
     pub(super) async fn validate_session(&mut self) -> Result<bool> {
-        let response = self.client.login_status(&Query::new()).await?;
-        let code = response
-            .body
-            .get("code")
-            .and_then(|value| value.as_i64())
-            .unwrap_or(response.status);
-
-        Ok(code == 200)
+        Ok(response_code(&self.login_status().await?) == 200)
     }
 
     pub(super) async fn login_status(&mut self) -> Result<ApiResponse> {
@@ -374,17 +369,17 @@ impl ApiState {
         let response = self.client.playlist_detail(&query).await?;
         Ok(response)
     }
-    pub(super) async fn playlist_track_all(
-        &mut self,
-        id: &str,
-        limit: usize,
+
+    pub(super) async fn playlist_tracks_page(
+        &self,
+        snapshot: &PlaylistSnapshot,
         offset: usize,
+        limit: usize,
     ) -> Result<ApiResponse> {
-        let query = Query::new()
-            .param("id", id)
-            .param("limit", &limit.max(1).to_string())
-            .param("offset", &offset.to_string());
-        let response = self.client.playlist_track_all(&query).await?;
+        let response = self
+            .client
+            .playlist_tracks_page(snapshot, offset, limit, &Query::new())
+            .await?;
         Ok(response)
     }
 
