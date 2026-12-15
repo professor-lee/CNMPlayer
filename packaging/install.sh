@@ -202,7 +202,9 @@ commit() {
         TMPLINK=
     else
         KEEP=1
-        ln -s "$_target" "$LAUNCHER" || { KEEP=0; die "refusing to replace a file that appeared at $LAUNCHER"; }
+        # The target basename is cnmplayer. Name its parent as the destination so
+        # a late directory at $LAUNCHER is a collision, not a directory to enter.
+        ln -s "$_target" "$INSTALL_DIR/" || { KEEP=0; die "refusing to replace a file that appeared at $LAUNCHER"; }
     fi
     ACTIVE_DIR=$STAGE
     STAGE=
@@ -259,4 +261,7 @@ main() {
     summary
 }
 
-main "$@"
+# A shell reading a pipe must see the closing brace before it can run main.
+{
+    main "$@"
+}
