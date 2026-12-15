@@ -353,6 +353,59 @@ impl HostPlaybackBridge for TransitionHost {
 }
 
 #[compio::test]
+async fn double_clicking_a_read_only_keybind_only_focuses_it() {
+    use crate::data::config::Language;
+    use crate::tmplayer::ui::tui::modals::help::help_rows;
+    use ratatui::backend::TestBackend;
+
+    let mut app = AppState::new(
+        Config::default(),
+        crate::ui::theme::Theme::default(),
+        Language::Zh,
+    );
+    let mut host = TransitionHost {
+        wake: Default::default(),
+    };
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut tui = Tui::new(&mut terminal, host.wake.clone(), Default::default());
+    app.toggle_help_modal();
+    let target = crate::data::keymap::step_focus(help_rows(), app.help_keybind_selected, true);
+    let layout = tui.draw(&mut app).unwrap();
+    let rect = layout.modal_rows.get(target).unwrap();
+    for col in [rect.x + 2, rect.x + 3] {
+        let click = Action::MouseClick { col, row: rect.y };
+        handle_action(&mut app, &mut host, click, &layout)
+            .await
+            .unwrap();
+        handle_action(&mut app, &mut host, Action::MouseUp, &layout)
+            .await
+            .unwrap();
+        assert_eq!(app.overlay, Overlay::HelpModal);
+        assert_eq!(app.help_keybind_selected, target);
+    }
+    handle_action(&mut app, &mut host, Action::CloseOverlay, &layout)
+        .await
+        .unwrap();
+    assert_eq!(app.overlay, Overlay::SettingsModal);
+    let layout = tui.draw(&mut app).unwrap();
+    let rect = layout.modal_rows.get(4).unwrap();
+    for _ in 0..2 {
+        let click = Action::MouseClick {
+            col: rect.x + 2,
+            row: rect.y,
+        };
+        handle_action(&mut app, &mut host, click, &layout)
+            .await
+            .unwrap();
+    }
+    assert_eq!(app.overlay, Overlay::HelpModal);
+    handle_action(&mut app, &mut host, Action::ToggleHelpModal, &layout)
+        .await
+        .unwrap();
+    assert_eq!(app.overlay, Overlay::None);
+}
+
+#[compio::test]
 async fn force_quit_from_text_input_supersedes_pending_navigation() {
     use crate::data::config::Language;
     use crate::ui::theme::Theme;

@@ -669,9 +669,6 @@ async fn handle_action(
                     }
                 _ => {}
             },
-            Overlay::HelpModal => {
-                app.close_overlay();
-            }
             Overlay::EqModal => {
                 app.close_overlay();
             }
@@ -1068,7 +1065,12 @@ async fn handle_action(
                     activate_download_settings_item(app, host_bridge).await;
                     return Ok(());
                 }
-                Overlay::HelpModal => app.help_keybind_selected = idx,
+                Overlay::HelpModal => {
+                    // 全屏按键绑定只读：点击只聚焦，不参与双击确认。
+                    app.help_keybind_selected = idx;
+                    app.last_mouse_click = None;
+                    return Ok(());
+                }
                 _ => return Ok(()),
             }
 
