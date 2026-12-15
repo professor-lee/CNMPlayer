@@ -8,25 +8,30 @@ fn keybind_row_count() -> usize {
 #[test]
 fn path_window_only_scrolls_at_the_edges() {
     // 窗口内：不动（文本不跟着每一次光标移动一起滑）。
-    assert_eq!(adjust_path_window(10, 15, 20), 10);
-    assert_eq!(adjust_path_window(0, 19, 20), 0);
+    assert_eq!(adjust_path_window(10, 15..16, 20), 10);
+    assert_eq!(adjust_path_window(0, 19..20, 20), 0);
 
-    // 撞右边界：只挪一格，光标贴回右端。
-    assert_eq!(adjust_path_window(0, 20, 20), 1);
-    assert_eq!(adjust_path_window(5, 25, 20), 6);
-    assert!(agent_in_window(20, adjust_path_window(0, 20, 20), 20));
+    // 撞右边界：露出完整反显区域，不把宽字素裁掉。
+    assert_eq!(adjust_path_window(0, 19..21, 20), 1);
+    assert_eq!(adjust_path_window(0, 20..21, 20), 1);
+    assert_eq!(adjust_path_window(5, 25..26, 20), 6);
+    assert!(agent_in_window(20, adjust_path_window(0, 20..21, 20), 20));
 
     // 撞左边界：只挪一格。
-    assert_eq!(adjust_path_window(10, 9, 20), 9);
-    assert!(agent_in_window(9, adjust_path_window(10, 9, 20), 20));
+    assert_eq!(adjust_path_window(10, 9..10, 20), 9);
+    assert!(agent_in_window(9, adjust_path_window(10, 9..10, 20), 20));
 
     // 一次性跳很远（Home / End / 点击）：对齐到光标那一端。
-    assert_eq!(adjust_path_window(100, 5, 20), 5);
-    assert_eq!(adjust_path_window(0, 200, 20), 181);
-    assert!(agent_in_window(200, adjust_path_window(0, 200, 20), 20));
+    assert_eq!(adjust_path_window(100, 5..6, 20), 5);
+    assert_eq!(adjust_path_window(0, 200..201, 20), 181);
+    assert!(agent_in_window(
+        200,
+        adjust_path_window(0, 200..201, 20),
+        20
+    ));
 
     // 宽度 0 时不滚动。
-    assert_eq!(adjust_path_window(7, 0, 0), 0);
+    assert_eq!(adjust_path_window(7, 0..1, 0), 0);
 }
 
 fn agent_in_window(caret_col: usize, window: usize, width: usize) -> bool {
@@ -36,10 +41,10 @@ fn agent_in_window(caret_col: usize, window: usize, width: usize) -> bool {
 #[test]
 fn caret_column_counts_wide_chars() {
     // "/tmp/" 5 列；再接 "音乐" 各占两列。
-    assert_eq!(caret_display_col("/tmp/音乐", 5), 5);
-    assert_eq!(caret_display_col("/tmp/音乐", 6), 7);
-    assert_eq!(caret_display_col("/tmp/音乐", 7), 9);
-    assert_eq!(caret_display_col("/tmp/音乐", 0), 0);
+    assert_eq!(caret_cells("/tmp/音乐", 5), 5..7);
+    assert_eq!(caret_cells("/tmp/音乐", 6), 7..9);
+    assert_eq!(caret_cells("/tmp/音乐", 7), 9..10);
+    assert_eq!(caret_cells("/tmp/音乐", 0), 0..1);
 }
 
 #[test]
@@ -100,9 +105,13 @@ fn download_path_clips_whole_graphemes_at_both_edges() {
     let mut terminal = Terminal::new(TestBackend::new(38, 22)).unwrap();
     let mut edit = SettingsTextEdit::new(path.into());
     edit.home();
-    for (editing, at_end) in [(false, false), (true, false), (true, true)] {
-        if at_end {
-            edit.end();
+    // Static, Home, each Right up to and inside the final grapheme, then End.
+    for step in 0..=17 {
+        let editing = step != 0;
+        match step {
+            0 | 1 => {}
+            17 => edit.end(),
+            _ => edit.move_cursor(1),
         }
         let mut row = Rect::default();
         terminal
@@ -122,9 +131,13 @@ fn download_path_clips_whole_graphemes_at_both_edges() {
             .unwrap();
         let buf = terminal.backend().buffer();
         let right = row.right();
-        if !at_end {
+        if edit.cursor < 14 {
             assert_eq!(buf[(right - 2, row.y)].symbol(), "3");
             assert_eq!(buf[(right - 1, row.y)].symbol(), " ");
+        } else if edit.cursor < 16 {
+            let cell = &buf[(right - 2, row.y)];
+            assert_eq!(cell.symbol(), "ｶﾞ");
+            assert!(cell.modifier.contains(Modifier::REVERSED));
         } else {
             assert_eq!(buf[(right - 3, row.y)].symbol(), "ｶﾞ");
             assert!(

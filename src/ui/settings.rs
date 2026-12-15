@@ -13,6 +13,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::borrow::Cow;
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
@@ -137,35 +138,25 @@ fn edit_width(glyph: &str) -> usize {
 }
 
 /// 编辑器使用字符下标；落在组合字素内的光标反显整个字素。
-pub(crate) fn caret_display_col(text: &str, mut cursor: usize) -> usize {
+pub(crate) fn caret_cells(text: &str, mut cursor: usize) -> Range<usize> {
     let mut col = 0;
     for glyph in text.graphemes(true) {
+        let width = edit_width(glyph);
         let Some(remaining) = cursor.checked_sub(glyph.chars().count()) else {
-            break;
+            return col..col + width.max(1);
         };
-        col += edit_width(glyph);
+        col += width;
         cursor = remaining;
     }
-    col
+    col..col + 1
 }
 
-/// 编辑态窗口的左边界：**只在光标撞到边界时**挪动，且**一次只挪一个字符**。
-///
-/// 光标在窗口内 → 不动（文本不跟着每一次光标移动一起滑）；
-/// 撞右边界 → 窗口右移一格、光标贴回右端；撞左边界 → 窗口左移一格；
-/// 一次性跳很远（Home / End / 点击）时直接对齐，保证光标落在窗口内。
-pub(crate) fn adjust_path_window(window: usize, caret_col: usize, width: usize) -> usize {
+/// 只在光标字素越界时滚动，完整容纳反显区域；行尾留一格。
+pub(crate) fn adjust_path_window(window: usize, caret: Range<usize>, width: usize) -> usize {
     if width == 0 {
         return 0;
     }
-
-    if caret_col < window {
-        caret_col
-    } else if caret_col >= window + width {
-        (caret_col + 1).saturating_sub(width)
-    } else {
-        window
-    }
+    window.max(caret.end.saturating_sub(width)).min(caret.start)
 }
 
 /// 返回窗口串与光标在窗口内的字素下标。`start_col` 是窗口左边界的显示列。

@@ -98,9 +98,9 @@ fn general_viewport_keeps_offset_until_focus_crosses_a_boundary() {
 
 #[test]
 fn chinese_text_window_keeps_end_caret_inside_the_visible_width() {
-    use crate::ui::settings::{adjust_path_window, caret_display_col, display_width, path_window};
+    use crate::ui::settings::{adjust_path_window, caret_cells, display_width, path_window};
     let text = "中文歌曲";
-    let start = adjust_path_window(0, caret_display_col(text, 4), 4);
+    let start = adjust_path_window(0, caret_cells(text, 4), 4);
     let (visible, caret) = path_window(text, 4, 4, start);
     assert_eq!(visible, " 曲");
     assert_eq!(caret, 2);

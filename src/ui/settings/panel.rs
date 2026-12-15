@@ -1,8 +1,8 @@
 //! Shared settings rows. The callers keep their own modal geometry and hit storage.
 
 use super::{
-    MEDIA_NAME_LABEL, adjust_path_window, audio_quality_label, caret_display_col,
-    download_quality_label, draw_theme_preview, modal_block, path_window, scroll_for_focus,
+    MEDIA_NAME_LABEL, adjust_path_window, audio_quality_label, caret_cells, download_quality_label,
+    draw_theme_preview, modal_block, path_window, scroll_for_focus,
 };
 use crate::app::settings_controller::{
     SETTINGS_DOWNLOAD_ITEMS, SETTINGS_GENERAL_ROWS, SettingsTextEdit, lyrics_settings_row_enabled,
@@ -416,8 +416,8 @@ impl SettingsPanel<'_> {
         edit: &mut SettingsTextEdit,
         width: usize,
     ) {
-        let col = caret_display_col(&edit.buffer, edit.cursor);
-        edit.window_col = adjust_path_window(edit.window_col, col, width);
+        let caret = caret_cells(&edit.buffer, edit.cursor);
+        edit.window_col = adjust_path_window(edit.window_col, caret, width);
         let (window, caret) = path_window(&edit.buffer, edit.cursor, width, edit.window_col);
         let style = Style::default()
             .fg(self.theme.color_text())
