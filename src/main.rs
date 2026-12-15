@@ -17,8 +17,6 @@ use crate::render::frame_clock::FrameClock;
 use crate::render::mark_animation_end_frame;
 use anyhow::Result;
 use app::App;
-use app::playback_controller::PlaybackRepeatMode;
-use app::playback_controller::PlaybackRuntimeState;
 use compio::fs::{create_dir_all, remove_file};
 use compio::runtime::spawn;
 use compio::time::sleep;
@@ -40,169 +38,6 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::LazyLock;
 use std::time::Instant;
-
-impl From<PlaybackRuntimeState> for tmplayer::HostPlaybackState {
-    fn from(state: PlaybackRuntimeState) -> Self {
-        match state {
-            PlaybackRuntimeState::Playing => Self::Playing,
-            PlaybackRuntimeState::Paused => Self::Paused,
-            PlaybackRuntimeState::Stopped => Self::Stopped,
-        }
-    }
-}
-
-impl From<PlaybackRepeatMode> for tmplayer::HostRepeatMode {
-    fn from(mode: PlaybackRepeatMode) -> Self {
-        match mode {
-            PlaybackRepeatMode::Sequence => Self::Sequence,
-            PlaybackRepeatMode::Shuffle => Self::Shuffle,
-            PlaybackRepeatMode::LoopAll => Self::LoopAll,
-            PlaybackRepeatMode::LoopOne => Self::LoopOne,
-        }
-    }
-}
-
-struct AppFullscreenBridge<'a> {
-    app: &'a mut App,
-}
-
-impl tmplayer::HostPlaybackBridge for AppFullscreenBridge<'_> {
-    async fn tick(&mut self) {
-        self.app.fullscreen_tick_playback().await;
-    }
-
-    fn host_snapshot<B: Backend>(
-        &mut self,
-        terminal: &mut Terminal<B>,
-    ) -> std::result::Result<Buffer, B::Error> {
-        capture_host_snapshot(terminal, self.app)
-    }
-
-    fn image_layer(&self) -> crate::render::native::Layer {
-        self.app.covers.pipeline.layer.clone()
-    }
-
-    fn wake_signal(&self) -> crate::render::wake::WakeSignal {
-        self.app.wake.clone()
-    }
-
-    fn metadata_signature(&self) -> u64 {
-        self.app.fullscreen_metadata_signature()
-    }
-
-    fn runtime_snapshot(&self) -> tmplayer::HostPlaybackRuntimeSnapshot {
-        let runtime = self.app.fullscreen_runtime_snapshot();
-        tmplayer::HostPlaybackRuntimeSnapshot {
-            current_index: runtime.current_index,
-            current_liked: runtime.now_playing_liked,
-            state: runtime.state.into(),
-            repeat_mode: runtime.repeat_mode.into(),
-            position: runtime.position,
-            volume: runtime.volume,
-            seeking: runtime.seeking,
-            retrying: runtime.retrying,
-            buffered: runtime.buffered,
-            download: match runtime.download {
-                None => tmplayer::DownloadIconState::Hidden,
-                Some(app::download::DownloadState::NotDownloaded) => {
-                    tmplayer::DownloadIconState::NotDownloaded
-                }
-                Some(app::download::DownloadState::Downloading) => {
-                    tmplayer::DownloadIconState::Downloading
-                }
-                Some(app::download::DownloadState::Done) => tmplayer::DownloadIconState::Done,
-            },
-        }
-    }
-
-    fn pcm_ring(&self) -> std::sync::Arc<tmplayer::audio::pcm_tap::PcmRing> {
-        self.app.pcm_ring()
-    }
-
-    fn snapshot(&mut self) -> tmplayer::HostPlaybackSnapshot {
-        let snapshot = self.app.fullscreen_playback_snapshot();
-        let Some(now) = snapshot.now_playing else {
-            return tmplayer::HostPlaybackSnapshot {
-                playlist_cover: snapshot.playlist_cover,
-                current_liked: snapshot.now_playing_liked,
-                repeat_mode: snapshot.repeat_mode.into(),
-                ..Default::default()
-            };
-        };
-        tmplayer::HostPlaybackSnapshot {
-            playlist: snapshot
-                .queue
-                .iter()
-                .map(tmplayer::FullscreenPlaylistItemSeed::from)
-                .collect(),
-            current_index: snapshot.current_index,
-            playlist_cover: snapshot.playlist_cover,
-            current_track: Some(
-                now.fullscreen_track_seed(snapshot.current_index, snapshot.now_playing_liked),
-            ),
-            current_liked: snapshot.now_playing_liked,
-            state: snapshot.state.into(),
-            repeat_mode: snapshot.repeat_mode.into(),
-            position: snapshot.position,
-        }
-    }
-
-    fn config_signature(&self) -> u64 {
-        self.app.fullscreen_config_signature()
-    }
-
-    fn vip_audio_unlocked(&self) -> bool {
-        self.app.vip_audio_unlocked
-    }
-
-    fn config_snapshot(&self) -> Config {
-        self.app.fullscreen_config_snapshot()
-    }
-
-    async fn apply_config_sync(&mut self, config: Config) {
-        self.app.fullscreen_apply_config_sync(config).await;
-    }
-
-    async fn toggle_play_pause(&mut self) {
-        self.app.fullscreen_toggle_play_pause().await;
-    }
-
-    async fn play_previous(&mut self) {
-        self.app.fullscreen_play_previous().await;
-    }
-
-    async fn play_next(&mut self) {
-        self.app.fullscreen_play_next().await;
-    }
-
-    async fn play_queue_index(&mut self, index: usize) {
-        self.app.fullscreen_play_queue_index(index).await;
-    }
-
-    fn request_queue_page(&mut self) {
-        self.app.fullscreen_request_queue_page();
-    }
-
-    fn seek_to_ratio(&mut self, ratio: f32) {
-        self.app.fullscreen_seek_to_ratio(ratio);
-    }
-
-    fn set_volume(&mut self, volume: f32) {
-        self.app.fullscreen_set_volume(volume);
-    }
-
-    fn toggle_repeat_mode(&mut self) {
-        self.app.fullscreen_toggle_repeat_mode();
-    }
-
-    async fn toggle_like_current(&mut self) {
-        self.app.fullscreen_toggle_like().await;
-    }
-
-    fn download_current(&mut self) {
-        self.app.download_current_song();
-    }
-}
 
 pub struct Storage {
     cache: PathBuf,
@@ -452,8 +287,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
         was_continuous = continuous;
 
         if app.consume_fullscreen_launch_request() {
-            let bootstrap = app.build_fullscreen_bootstrap();
-            launch_tmplayer_fullscreen(terminal, app, bootstrap).await?;
+            launch_tmplayer_fullscreen(terminal, app).await?;
             clock.mark_dirty();
             continue;
         }
@@ -498,28 +332,22 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut Ap
 async fn launch_tmplayer_fullscreen(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
-    bootstrap: tmplayer::FullscreenBootstrap,
 ) -> Result<()> {
     app.cancel_page_transition();
     let host_snapshot = capture_host_snapshot(terminal, app)?;
     app.reset_main_spectrum();
 
-    let config = app.config.clone();
     app.set_fullscreen_context(true);
-    let mut bridge = AppFullscreenBridge { app };
-    let exit =
-        match tmplayer::run_fullscreen(terminal, &config, bootstrap, host_snapshot, &mut bridge)
-            .await
-        {
-            Ok(exit) => Some(exit),
-            Err(err) => {
-                status::error(format!(
-                    "{}: {err}",
-                    status::localized("全屏页运行失败", "Fullscreen page failed")
-                ));
-                None
-            }
-        };
+    let exit = match tmplayer::run_fullscreen(terminal, host_snapshot, app).await {
+        Ok(exit) => Some(exit),
+        Err(err) => {
+            status::error(format!(
+                "{}: {err}",
+                status::localized("全屏页运行失败", "Fullscreen page failed")
+            ));
+            None
+        }
+    };
     app.set_fullscreen_context(false);
     app.config.terminal.refresh_size();
     app.reset_main_spectrum();

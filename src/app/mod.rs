@@ -97,7 +97,6 @@ use cyper::Client;
 use futures::channel::mpsc as async_mpsc;
 use http::header;
 use see::unsync as watch;
-use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -213,8 +212,6 @@ pub(crate) struct App {
     last_global_hotkey_at: Option<Instant>,
     last_content_click: Option<(Instant, Page, usize)>,
     mini_spectrum: Spectrum,
-    cover_cache_dir: PathBuf,
-    cache_maintenance: CacheMaintenance,
     cover_fetch_tx: watch::Sender<Option<CoverFetchRequest>>,
     cover_fetch_rx: async_mpsc::Receiver<CoverFetchResult>,
     cover_fetch_inflight_url: Option<String>,
@@ -297,9 +294,9 @@ impl App {
             cover_fetch_req_rx,
             cover_fetch_res_tx,
             http_client.clone(),
-            cover_cache_dir.clone(),
+            cover_cache_dir,
             persistence.handle(),
-            cache_maintenance.clone(),
+            cache_maintenance,
             wake.clone(),
         );
         launch(worker);
@@ -371,8 +368,6 @@ impl App {
             last_global_hotkey_at: None,
             last_content_click: None,
             mini_spectrum: Spectrum::new(MINI_BARS),
-            cover_cache_dir,
-            cache_maintenance,
             cover_fetch_tx,
             cover_fetch_rx,
             cover_fetch_inflight_url: None,

@@ -1,17 +1,15 @@
+use crate::app::playback_controller::PlaybackRuntimeState as PlaybackState;
 use crate::app::settings_controller::{SETTINGS_GENERAL_MPRIS_ROW, SETTINGS_GENERAL_ROWS};
 use crate::data::config::{BarChannels, BarNumber, Config, VisualizeMode};
 use crate::data::theme_loader::ThemeLoader;
 use crate::render::frame_clock::FrameClock;
 use crate::render::mark_animation_end_frame;
 use crate::status;
-use crate::tmplayer::app::state::{AppState, Overlay, PlaybackState, RepeatMode};
+use crate::tmplayer::app::state::{AppState, Overlay, TrackMetadata};
 use crate::tmplayer::ui::tui::Tui;
 use crate::tmplayer::ui::tui::layout::UiLayout;
 use crate::tmplayer::utils::input::{Action, map_key, map_mouse};
-use crate::tmplayer::{
-    FullscreenExit, HostPlaybackBridge, HostPlaybackRuntimeSnapshot, HostPlaybackSnapshot,
-    HostPlaybackState, HostRepeatMode,
-};
+use crate::tmplayer::{FullscreenExit, HostPlaybackBridge, HostPlaybackSnapshot};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{Terminal, backend::Backend};
@@ -77,23 +75,6 @@ fn update_spectrum(app: &mut AppState, layout: &UiLayout, now: Instant) -> Resul
     Ok(())
 }
 
-fn map_host_state(state: HostPlaybackState) -> PlaybackState {
-    match state {
-        HostPlaybackState::Playing => PlaybackState::Playing,
-        HostPlaybackState::Paused => PlaybackState::Paused,
-        HostPlaybackState::Stopped => PlaybackState::Stopped,
-    }
-}
-
-fn map_host_repeat(mode: HostRepeatMode) -> RepeatMode {
-    match mode {
-        HostRepeatMode::Sequence => RepeatMode::Sequence,
-        HostRepeatMode::Shuffle => RepeatMode::Shuffle,
-        HostRepeatMode::LoopAll => RepeatMode::LoopAll,
-        HostRepeatMode::LoopOne => RepeatMode::LoopOne,
-    }
-}
-
 async fn apply_host_config_sync(app: &mut AppState, config: Config, vip_audio_unlocked: bool) {
     let theme_changed = app.config.theme != config.theme;
     app.config = config;
@@ -122,141 +103,87 @@ async fn sync_eq_config(app: &mut AppState, host_bridge: &mut impl HostPlaybackB
     save_and_sync_host_config(app, host_bridge).await;
 }
 
-fn empty_track_metadata() -> crate::tmplayer::app::state::TrackMetadata {
-    crate::tmplayer::app::state::TrackMetadata {
-        title: String::new(),
-        artist: String::new(),
-        album: String::new(),
-        duration: Duration::from_secs(0),
-        cover: None,
-        cover_hash: None,
-        lyrics: None,
-    }
-}
 fn hash_cover_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
 }
 
-fn sync_from_host_snapshot(app: &mut AppState, snapshot: HostPlaybackSnapshot) {
-    let previous_index = app.playlist.current;
-    let queue_len = snapshot.playlist.len();
-
-    if queue_len == 0 {
+fn sync_from_host_snapshot(app: &mut AppState, snapshot: HostPlaybackSnapshot<'_>) -> bool {
+    let player = &mut app.player;
+    let volume = snapshot.volume.clamp(0.0, 1.0);
+    let changed = player.playback != snapshot.state
+        || player.repeat_mode != snapshot.repeat_mode
+        || player.liked != snapshot.current_liked
+        || player.position != snapshot.position
+        || player.seeking != snapshot.seeking
+        || player.retrying != snapshot.retrying
+        || player.buffered != snapshot.buffered
+        || app.download_state != snapshot.download
+        || (player.volume - volume).abs() > f32::EPSILON;
+    player.playback = snapshot.state;
+    player.repeat_mode = snapshot.repeat_mode;
+    player.liked = snapshot.current_liked;
+    player.position = snapshot.position;
+    player.seeking = snapshot.seeking;
+    player.retrying = snapshot.retrying;
+    player.buffered = snapshot.buffered;
+    player.volume = volume;
+    app.download_state = snapshot.download;
+    // Reset even when buffering stalls at the same position: lyrics must not drift.
+    app.position_anchor_at = Instant::now();
+    if app.metadata_revision == Some(snapshot.revision) {
+        return changed;
+    }
+    app.metadata_revision = Some(snapshot.revision);
+    if snapshot.playlist.is_empty() {
         app.playlist_cover = None;
         app.playlist_cover_hash = None;
         clear_spectrum(app);
         app.cover_anim = None;
         app.pending_system_cover_anim = None;
-        app.playlist = crate::tmplayer::data::playlist::Playlist::default();
-        app.playlist_view = crate::tmplayer::data::playlist::Playlist::default();
-        app.player.playback = map_host_state(snapshot.state);
-        app.player.repeat_mode = map_host_repeat(snapshot.repeat_mode);
+        app.playlist_view = Default::default();
         app.player.liked = false;
-        app.player.position = snapshot.position;
-        app.position_anchor_at = Instant::now();
-        app.player.track = empty_track_metadata();
-        return;
-    }
-
-    let mut playlist = crate::tmplayer::data::playlist::Playlist::default();
-    let mut tracks = Vec::with_capacity(queue_len);
-
-    for (idx, item) in snapshot.playlist.iter().enumerate() {
-        let title = if item.title.trim().is_empty() {
-            format!("Track {}", idx + 1)
-        } else {
-            item.title.clone()
-        };
-
-        playlist
-            .items
-            .push(crate::tmplayer::data::playlist::PlaylistItem {
-                song_id: item.id.clone(),
-                title,
-            });
-
-        tracks.push(crate::tmplayer::app::state::TrackMetadata {
-            title: item.title.clone(),
-            artist: item.artist.clone(),
-            album: item.album.clone(),
-            duration: item.duration,
+        app.player.track = TrackMetadata {
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            duration: Duration::ZERO,
             cover: None,
             cover_hash: None,
             lyrics: None,
-        });
+        };
+        return true;
     }
 
-    let mut current = snapshot
+    let current = snapshot
         .current_index
         .unwrap_or(0)
-        .min(queue_len.saturating_sub(1));
-    let current_track = if let Some(track) = snapshot.current_track.as_ref() {
-        let idx = track
-            .playlist_index
-            .unwrap_or(current)
-            .min(queue_len.saturating_sub(1));
-        current = idx;
-        let cover_hash = track.cover.as_deref().map(hash_cover_bytes);
-        let mapped = crate::tmplayer::app::state::TrackMetadata {
-            title: track.title.clone(),
-            artist: track.artist.clone(),
-            album: track.album.clone(),
-            duration: track.duration,
-            cover: track.cover.clone(),
-            cover_hash,
-            lyrics: track.lyrics.clone(),
-        };
-        tracks[idx] = mapped.clone();
-        mapped
-    } else {
-        tracks
-            .get(current)
-            .cloned()
-            .unwrap_or_else(empty_track_metadata)
-    };
-
-    playlist.current = Some(current);
-    playlist.selected = current;
-    playlist.clamp_selected();
-
-    let keep_selected = app.playlist_is_open()
-        && app.playlist_view.len() <= queue_len
-        && app
-            .playlist_view
-            .items
-            .iter()
-            .zip(&playlist.items)
-            .all(|(old, new)| old.song_id == new.song_id);
-    let view_selected = if keep_selected {
-        app.playlist_view.selected.min(queue_len.saturating_sub(1))
-    } else {
-        current
-    };
-
-    let mut view = playlist.clone();
-    view.selected = view_selected;
-    view.clamp_selected();
+        .min(snapshot.playlist.len() - 1);
+    let previous_index = app.playlist_view.current;
     let identity_changed = previous_index
-        .and_then(|index| app.playlist.items.get(index))
-        .and_then(|item| item.song_id.as_deref())
-        != playlist
-            .items
-            .get(current)
-            .and_then(|item| item.song_id.as_deref());
-
-    app.playlist_cover = snapshot.playlist_cover.clone();
+        .and_then(|i| app.playlist_view.items.get(i))
+        .is_none_or(|old| old.song_id != snapshot.playlist[current].song_id);
+    app.playlist_view.sync(
+        snapshot.playlist,
+        snapshot.rows_revision,
+        current,
+        app.playlist_is_open(),
+    );
+    let track = snapshot
+        .current_track
+        .unwrap_or(&snapshot.playlist[current]);
+    let current_track = TrackMetadata {
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        duration: Duration::from_millis(track.duration_ms.max(0) as u64),
+        cover: track.cover.clone(),
+        cover_hash: track.cover.as_deref().map(hash_cover_bytes),
+        lyrics: track.lyrics.clone(),
+    };
+    app.playlist_cover = snapshot.playlist_cover.cloned();
     app.playlist_cover_hash = app.playlist_cover.as_deref().map(hash_cover_bytes);
-    app.api_tracks = tracks;
-    app.playlist = playlist;
-    app.playlist_view = view;
-
-    app.player.playback = map_host_state(snapshot.state);
-    app.player.repeat_mode = map_host_repeat(snapshot.repeat_mode);
-    app.player.liked = snapshot.current_liked;
-    app.player.position = snapshot.position;
-    app.position_anchor_at = Instant::now();
     let track_changed = identity_changed
         || previous_index != Some(current)
         || app.player.track.title != current_track.title
@@ -287,81 +214,12 @@ fn sync_from_host_snapshot(app: &mut AppState, snapshot: HostPlaybackSnapshot) {
         anim.to.cover_hash = current_track.cover_hash;
     }
     app.player.track = current_track;
-}
-
-fn apply_host_runtime_snapshot(app: &mut AppState, runtime: HostPlaybackRuntimeSnapshot) -> bool {
-    let mut changed = false;
-
-    let playback = map_host_state(runtime.state);
-    if app.player.playback != playback {
-        app.player.playback = playback;
-        changed = true;
-    }
-
-    let repeat = map_host_repeat(runtime.repeat_mode);
-    if app.player.repeat_mode != repeat {
-        app.player.repeat_mode = repeat;
-        changed = true;
-    }
-
-    if app.player.liked != runtime.current_liked {
-        app.player.liked = runtime.current_liked;
-        changed = true;
-    }
-
-    if app.player.seeking != runtime.seeking {
-        app.player.seeking = runtime.seeking;
-        changed = true;
-    }
-
-    if app.player.retrying != runtime.retrying {
-        app.player.retrying = runtime.retrying;
-        changed = true;
-    }
-
-    if app.player.buffered != runtime.buffered {
-        app.player.buffered = runtime.buffered;
-        changed = true;
-    }
-
-    if app.download_state != runtime.download {
-        app.download_state = runtime.download;
-        changed = true;
-    }
-
-    if app.player.position != runtime.position {
-        app.player.position = runtime.position;
-        changed = true;
-    }
-
-    let runtime_volume = runtime.volume.clamp(0.0, 1.0);
-    if (app.player.volume - runtime_volume).abs() > f32::EPSILON {
-        app.player.volume = runtime_volume;
-        changed = true;
-    }
-
-    if let Some(index) = runtime.current_index
-        && !app.playlist.items.is_empty()
-    {
-        let idx = index.min(app.playlist.len().saturating_sub(1));
-        if app.playlist.current != Some(idx) {
-            app.playlist.current = Some(idx);
-            app.playlist.selected = idx;
-            app.playlist.clamp_selected();
-            changed = true;
-        }
-    }
-
-    // Refresh the extrapolation origin on every snapshot, even when the host
-    // position is unchanged (buffering/stall), so lyrics cannot drift ahead.
-    app.position_anchor_at = Instant::now();
-    changed
+    true
 }
 
 async fn sync_from_host_bridge(
     app: &mut AppState,
     host_bridge: &mut impl HostPlaybackBridge,
-    last_metadata_signature: &mut Option<u64>,
     last_config_signature: &mut Option<u64>,
 ) -> bool {
     let mut changed = false;
@@ -375,18 +233,7 @@ async fn sync_from_host_bridge(
         changed = true;
     }
 
-    let runtime = host_bridge.runtime_snapshot();
-    changed |= apply_host_runtime_snapshot(app, runtime);
-
-    let metadata_signature = host_bridge.metadata_signature();
-    if last_metadata_signature.is_none_or(|sig| sig != metadata_signature) {
-        let snapshot = host_bridge.snapshot();
-        sync_from_host_snapshot(app, snapshot);
-        *last_metadata_signature = Some(metadata_signature);
-        changed = true;
-    }
-
-    changed
+    sync_from_host_snapshot(app, host_bridge.snapshot()) || changed
 }
 
 fn tick_visual_state(app: &mut AppState, now: Instant) -> bool {
@@ -416,33 +263,21 @@ where
     let mut last_layout =
         play_page_transition(&mut tui, app, host_bridge, true, host_snapshot).await?;
 
-    let mut last_host_metadata_signature: Option<u64> = None;
     let mut last_host_config_signature: Option<u64> = None;
     let mut last_host_sync = Instant::now() - Duration::from_millis(50);
     let wake = host_bridge.wake_signal();
     let mut clock = FrameClock::new(app.render_fps(), Instant::now());
     let mut was_continuous = false;
 
-    let _ = sync_from_host_bridge(
-        app,
-        host_bridge,
-        &mut last_host_metadata_signature,
-        &mut last_host_config_signature,
-    )
-    .await;
+    let _ = sync_from_host_bridge(app, host_bridge, &mut last_host_config_signature).await;
 
     let loop_result: Result<()> = async {
         loop {
             let frame_start = Instant::now();
             let mut state_changed = false;
             if wake.take() || last_host_sync.elapsed() >= Duration::from_millis(50) {
-                state_changed |= sync_from_host_bridge(
-                    app,
-                    host_bridge,
-                    &mut last_host_metadata_signature,
-                    &mut last_host_config_signature,
-                )
-                .await;
+                state_changed |=
+                    sync_from_host_bridge(app, host_bridge, &mut last_host_config_signature).await;
                 last_host_sync = frame_start;
             }
             while event::poll(Duration::ZERO)? {
@@ -546,16 +381,10 @@ where
     // so the local clock must stay in continuous mode or `next_deadline()` falls
     // back to the one-second idle heartbeat.
     clock.set_continuous(true);
-    let mut metadata = None;
     let mut previous_layout = UiLayout::default();
     let layout = loop {
         host.tick().await;
-        apply_host_runtime_snapshot(app, host.runtime_snapshot());
-        let signature = host.metadata_signature();
-        if metadata != Some(signature) {
-            sync_from_host_snapshot(app, host.snapshot());
-            metadata = Some(signature);
-        }
+        sync_from_host_snapshot(app, host.snapshot());
         if host_snapshot.area != tui.area()? {
             host_snapshot = host.host_snapshot(tui.terminal_mut())?;
         }
@@ -704,11 +533,7 @@ async fn handle_action(
                 app.overlay = Overlay::None;
             } else {
                 // 需求：打开 playlist 时聚焦当前播放的歌曲。
-                app.playlist_view = app.playlist.clone();
-                if let Some(cur) = app.playlist.current {
-                    app.playlist_view.selected = cur;
-                    app.playlist_view.clamp_selected();
-                }
+                app.playlist_view.selected = app.playlist_view.current.unwrap_or_default();
 
                 app.overlay = Overlay::Playlist;
                 if app.playlist_slide_x == app.playlist_slide_target_x {
@@ -844,9 +669,6 @@ async fn handle_action(
                     }
                 _ => {}
             },
-            Overlay::HelpModal => {
-                app.close_overlay();
-            }
             Overlay::EqModal => {
                 app.close_overlay();
             }
@@ -1111,7 +933,7 @@ async fn handle_action(
         }
         Action::ToggleDownload => {
             host_bridge.download_current();
-            apply_host_runtime_snapshot(app, host_bridge.runtime_snapshot());
+            sync_from_host_snapshot(app, host_bridge.snapshot());
         }
         Action::OpenAuthorPage(index) => {
             app.exit_request = Some(crate::tmplayer::FullscreenExit::BackToHostOpenAuthor(index));
@@ -1153,7 +975,7 @@ async fn handle_action(
         }
         Action::SeekToFraction(r) => {
             host_bridge.seek_to_ratio(r);
-            apply_host_runtime_snapshot(app, host_bridge.runtime_snapshot());
+            sync_from_host_snapshot(app, host_bridge.snapshot());
         }
         Action::MouseClick { col, row } => {
             app.volume_drag = false;
@@ -1193,7 +1015,7 @@ async fn handle_action(
                 if let Some(ratio) = crate::tmplayer::ui::tui::input::progress_for_drag(layout, col)
                 {
                     host_bridge.seek_to_ratio(ratio);
-                    apply_host_runtime_snapshot(app, host_bridge.runtime_snapshot());
+                    sync_from_host_snapshot(app, host_bridge.snapshot());
                 } else {
                     app.progress_drag = false;
                 }
@@ -1243,7 +1065,12 @@ async fn handle_action(
                     activate_download_settings_item(app, host_bridge).await;
                     return Ok(());
                 }
-                Overlay::HelpModal => app.help_keybind_selected = idx,
+                Overlay::HelpModal => {
+                    // 全屏按键绑定只读：点击只聚焦，不参与双击确认。
+                    app.help_keybind_selected = idx;
+                    app.last_mouse_click = None;
+                    return Ok(());
+                }
                 _ => return Ok(()),
             }
 

@@ -183,7 +183,8 @@ impl Probe {
                 rest = &tail[1..];
                 match final_byte {
                     b'c' if params.starts_with('?') => {
-                        self.da1 = Some(params[1..].split(';').any(|p| p == "4"));
+                        // DA1 的首项是设备类型，后续参数才是功能码。
+                        self.da1 = Some(params[1..].split(';').skip(1).any(|p| p == "4"));
                     }
                     b't' => {
                         if let Some((h, w)) =

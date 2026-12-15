@@ -148,6 +148,25 @@ fn cache_maintenance_reclaims_orphans_but_keeps_active_and_unrelated_parts() {
     assert_eq!(std::fs::read(unrelated).unwrap(), b"partial");
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+// finish() 唤醒读者时，写任务可能还在异步删除文件。等本用例目录中的登记释放，
+// 避免运行时关闭时丢弃写任务，又从 StreamingTempCleanup::drop 派发新任务。
+async fn wait_for_stream_writer(directory: &std::path::Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while super::active_streaming_temps()
+        .lock()
+        .iter()
+        .any(|path| path.parent() == Some(directory))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stream writer still registered in {}",
+            directory.display()
+        );
+        compio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[compio::test]
 async fn complete_stream_is_published_but_truncated_stream_is_not() {
     for (index, body) in [b"abcdef".as_slice(), b"abc".as_slice()]
@@ -199,6 +218,7 @@ async fn complete_stream_is_published_but_truncated_stream_is_not() {
         .await
         .unwrap();
         server.await.unwrap();
+        wait_for_stream_writer(&directory).await;
         if index == 0 {
             assert_eq!(result.unwrap(), b"abcdef");
             assert_eq!(compio::fs::read(&final_path).await.unwrap(), b"abcdef");
@@ -261,6 +281,7 @@ async fn headers_then_stall_fails_waiting_reader_without_publishing_cache() {
     let reader = StreamingReader {
         state: state.clone(),
         file: File::open(&tmp_path).unwrap(),
+        position: 0,
     };
     let reader_task = compio::runtime::spawn_blocking(move || {
         let mut reader = reader;
@@ -514,6 +535,7 @@ fn reads_only_published_bytes_and_propagates_failure() {
     let mut reader = StreamingReader {
         state: state.clone(),
         file: File::open(&path).unwrap(),
+        position: 0,
     };
     let mut buf = [0; 6];
     assert_eq!(reader.read(&mut buf).unwrap(), 3);
@@ -528,6 +550,36 @@ fn reads_only_published_bytes_and_propagates_failure() {
     );
     drop(reader);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn read_cursor_tracks_short_reads_and_failed_and_relative_seeks() {
+    use std::io::{Seek, SeekFrom};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audio");
+    std::fs::write(&path, b"abcdef").unwrap();
+    let state = Arc::new(StreamingState::default());
+    state.total.store(6, Ordering::SeqCst);
+    state.downloaded.store(6, Ordering::SeqCst);
+    state.finish(&Ok(()));
+    let mut reader = StreamingReader {
+        state,
+        file: File::open(path).unwrap(),
+        position: 0,
+    };
+    let mut buf = [0; 4];
+    reader.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"abcd");
+    assert!(reader.seek(SeekFrom::Current(-5)).is_err());
+    assert_eq!(reader.stream_position().unwrap(), 4);
+    assert_eq!(reader.seek(SeekFrom::Current(-1)).unwrap(), 3);
+    assert_eq!(reader.read(&mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"def");
+    assert_eq!(reader.read(&mut buf).unwrap(), 0);
+    assert_eq!(reader.stream_position().unwrap(), 6);
+    reader.seek(SeekFrom::End(-2)).unwrap();
+    reader.read_exact(&mut buf[..2]).unwrap();
+    assert_eq!(&buf[..2], b"ef");
 }
 
 #[test]
@@ -607,27 +659,8 @@ async fn download_with(
         Err(err) => Err(std::io::Error::other(err.to_string())),
     };
     let ranges = server.join().unwrap();
-    // 落盘发生在读者看到完整正文之后，给改名一点时间。
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while read.is_ok() && !final_path.exists() && std::time::Instant::now() < deadline {
-        compio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_stream_writer(&directory).await;
     let cached = std::fs::read(&final_path).ok();
-    // 失败路径的临时文件由分离任务删除；等它跑完再收尾，避免运行时带着未完成任务退出。
-    let has_part = |dir: &std::path::Path| {
-        std::fs::read_dir(dir).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "part")
-        })
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while has_part(&directory) && std::time::Instant::now() < deadline {
-        compio::time::sleep(Duration::from_millis(10)).await;
-    }
-    compio::time::sleep(Duration::from_millis(20)).await;
     std::fs::remove_dir_all(directory).unwrap();
     (read, cached, ranges)
 }
@@ -789,11 +822,8 @@ async fn retrying_flag_follows_backoff_and_clears_when_bytes_flow() {
     server.join().unwrap();
     assert_eq!(bytes, b"abc");
     assert!(!retrying.load(Ordering::SeqCst), "字节重新流动后应清除");
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !final_path.exists() && std::time::Instant::now() < deadline {
-        compio::time::sleep(Duration::from_millis(10)).await;
-    }
-    compio::time::sleep(Duration::from_millis(20)).await;
+    wait_for_stream_writer(&directory).await;
+    assert!(final_path.is_file());
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -854,10 +884,7 @@ async fn audio_request_opts_out_of_content_encoding() {
     .unwrap();
     server.join().unwrap();
     assert_eq!(bytes, RAW);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !final_path.exists() && std::time::Instant::now() < deadline {
-        compio::time::sleep(Duration::from_millis(10)).await;
-    }
-    compio::time::sleep(Duration::from_millis(20)).await;
+    wait_for_stream_writer(&directory).await;
+    assert!(final_path.is_file());
     std::fs::remove_dir_all(directory).unwrap();
 }

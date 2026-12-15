@@ -5,9 +5,6 @@ use super::author::AuthorState;
 use super::author::fetch_author_page;
 use super::download::DownloadState;
 use super::owned_task::spawn_shared;
-use super::playback_controller::PlaybackRepeatMode;
-use super::playback_controller::PlaybackRuntimeState;
-use super::playback_controller::PlaybackTrack;
 use super::playlist::PlaylistFetchSlot;
 use super::playlist::PlaylistFetchTask;
 use super::playlist::PlaylistPageKind;
@@ -17,162 +14,14 @@ use super::tracks::artist_name_segments;
 use crate::data::config::Config;
 use crate::data::theme_loader::ThemeLoader;
 use crate::status;
-use crate::tmplayer::FullscreenPlaylistItemSeed;
-use crate::tmplayer::FullscreenTrackSeed;
+use crate::tmplayer::{DownloadIconState, HostPlaybackBridge, HostPlaybackSnapshot};
+use ratatui::{Terminal, backend::Backend, buffer::Buffer};
 use std::sync::Arc;
-use std::time::Duration;
-
-#[derive(Debug)]
-pub(crate) struct FullscreenPlaybackSnapshot<'a> {
-    pub(crate) queue: &'a [PlaybackTrack],
-    pub(crate) playlist_cover: Option<Arc<[u8]>>,
-    pub(crate) current_index: Option<usize>,
-    pub(crate) now_playing: Option<&'a PlaybackTrack>,
-    pub(crate) now_playing_liked: bool,
-    pub(crate) state: PlaybackRuntimeState,
-    pub(crate) repeat_mode: PlaybackRepeatMode,
-    pub(crate) position: Duration,
-}
-
-impl From<&PlaybackTrack> for FullscreenPlaylistItemSeed {
-    fn from(track: &PlaybackTrack) -> Self {
-        Self {
-            id: Some(track.song_id.clone()),
-            title: track.title.clone(),
-            artist: track.artist.clone(),
-            album: track.album.clone(),
-            duration: Duration::from_millis(track.duration_ms.max(0) as u64),
-        }
-    }
-}
-
-impl PlaybackTrack {
-    pub(crate) fn fullscreen_track_seed(
-        &self,
-        playlist_index: Option<usize>,
-        liked: bool,
-    ) -> FullscreenTrackSeed {
-        FullscreenTrackSeed {
-            playlist_index,
-            title: self.title.clone(),
-            artist: self.artist.clone(),
-            album: self.album.clone(),
-            duration: Duration::from_millis(self.duration_ms.max(0) as u64),
-            liked,
-            cover: self.cover.clone(),
-            lyrics: self.lyrics.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct FullscreenRuntimeSnapshot {
-    pub(crate) current_index: Option<usize>,
-    pub(crate) now_playing_liked: bool,
-    pub(crate) state: PlaybackRuntimeState,
-    pub(crate) repeat_mode: PlaybackRepeatMode,
-    pub(crate) position: Duration,
-    pub(crate) volume: f32,
-    pub(crate) seeking: bool,
-    /// 后台重试下载中（首连或中途续传）：全屏进度条显示加载态。
-    pub(crate) retrying: bool,
-    /// 已缓冲比例（0..=1）；非流式（缓存命中）或总长未知时为 None。
-    pub(crate) buffered: Option<f32>,
-    /// 当前播放歌曲的下载图标状态；`None` = 下载不可用或没有播放中的歌曲。
-    pub(crate) download: Option<DownloadState>,
-}
 
 impl App {
     pub(crate) fn set_fullscreen_context(&mut self, fullscreen: bool) {
         self.fullscreen_context = fullscreen;
         self.sync_on_change();
-    }
-
-    pub(crate) async fn fullscreen_tick_playback(&mut self) {
-        self.tick_audio().await;
-        self.tick_cover_fetch();
-        self.tick_lyric_fetch();
-        self.apply_mpris_control_events().await;
-        self.sync_mpris_exposure();
-        // 全屏页不跑宿主主循环，收藏的派发/收敛要在这里推进。
-        self.tick_like_sync();
-        self.tick_home_recommendations();
-        // 下载结果与图标状态同理（全屏页也能发起下载）。
-        self.tick_download();
-        self.sync_analysis_demand();
-        super::trim_allocator_periodically();
-    }
-
-    pub(crate) fn fullscreen_playback_snapshot(&self) -> FullscreenPlaybackSnapshot<'_> {
-        FullscreenPlaybackSnapshot {
-            queue: &self.playback.playback_queue,
-            current_index: self.playback.playback_index,
-            now_playing: self.playback.now_playing.as_ref(),
-            now_playing_liked: self.playback.now_playing_liked,
-            playlist_cover: self.playback.fullscreen_playlist_cover(),
-            state: self.playback.playback_state,
-            repeat_mode: self.playback.playback_repeat_mode,
-            position: self.playback_position(),
-        }
-    }
-
-    pub(crate) fn fullscreen_runtime_snapshot(&self) -> FullscreenRuntimeSnapshot {
-        FullscreenRuntimeSnapshot {
-            current_index: self.playback.playback_index,
-            now_playing_liked: self.playback.now_playing_liked,
-            state: self.playback.playback_state,
-            repeat_mode: self.playback.playback_repeat_mode,
-            position: self.playback_position(),
-            volume: self.playback.audio_player.volume(),
-            seeking: self.playback.audio_player.is_seeking(),
-            retrying: self.is_retrying(),
-            buffered: self.playback.audio_player.buffer_ratio(),
-            download: self.current_download_state(),
-        }
-    }
-
-    pub(crate) fn fullscreen_metadata_signature(&self) -> u64 {
-        self.playback.playback_queue.revision()
-    }
-
-    pub(crate) async fn fullscreen_toggle_play_pause(&mut self) {
-        self.toggle_play_pause_hotkey().await;
-    }
-
-    pub(crate) async fn fullscreen_play_previous(&mut self) {
-        self.play_previous_hotkey().await;
-    }
-
-    pub(crate) async fn fullscreen_play_next(&mut self) {
-        self.play_next_hotkey().await;
-    }
-
-    pub(crate) async fn fullscreen_play_queue_index(&mut self, index: usize) {
-        if index < self.playback.playback_queue.len() {
-            self.play_queue_index(index).await;
-        }
-    }
-
-    pub(crate) fn fullscreen_seek_to_ratio(&mut self, ratio: f32) {
-        self.seek_to_ratio(ratio);
-    }
-
-    pub(crate) fn fullscreen_set_volume(&mut self, volume: f32) {
-        self.playback.audio_player.set_volume(volume);
-    }
-
-    pub(crate) fn fullscreen_toggle_repeat_mode(&mut self) {
-        self.cycle_repeat_mode_hotkey();
-    }
-
-    pub(crate) async fn fullscreen_toggle_like(&mut self) {
-        self.toggle_like_hotkey();
-    }
-
-    pub(crate) fn fullscreen_request_queue_page(&self) {
-        if let Some(pagination) = &self.playback.pagination {
-            pagination.request(self.api.clone());
-        }
     }
 
     pub(crate) fn consume_fullscreen_launch_request(&mut self) -> bool {
@@ -285,16 +134,125 @@ impl App {
         });
         self.open_browse_page(Page::Playlist);
     }
+}
 
-    pub(crate) fn fullscreen_config_signature(&self) -> u64 {
+impl HostPlaybackBridge for App {
+    async fn tick(&mut self) {
+        self.tick_audio().await;
+        self.tick_cover_fetch();
+        self.tick_lyric_fetch();
+        self.apply_mpris_control_events().await;
+        self.sync_mpris_exposure();
+        // 全屏页不跑宿主主循环，收藏的派发/收敛要在这里推进。
+        self.tick_like_sync();
+        self.tick_home_recommendations();
+        // 下载结果与图标状态同理（全屏页也能发起下载）。
+        self.tick_download();
+        self.sync_analysis_demand();
+        super::trim_allocator_periodically();
+    }
+
+    fn wake_signal(&self) -> crate::render::wake::WakeSignal {
+        self.wake.clone()
+    }
+
+    fn image_layer(&self) -> crate::render::native::Layer {
+        self.covers.pipeline.layer.clone()
+    }
+
+    fn host_snapshot<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+    ) -> Result<Buffer, B::Error> {
+        crate::capture_host_snapshot(terminal, self)
+    }
+
+    fn pcm_ring(&self) -> Arc<crate::tmplayer::audio::pcm_tap::PcmRing> {
+        App::pcm_ring(self)
+    }
+
+    fn snapshot(&self) -> HostPlaybackSnapshot<'_> {
+        let queue = &self.playback.playback_queue;
+        let now = self.playback.now_playing.as_ref();
+        HostPlaybackSnapshot {
+            revision: queue.revision(),
+            rows_revision: queue.rows_revision(),
+            playlist: if now.is_some() { queue } else { &[] },
+            current_index: self.playback.playback_index,
+            playlist_cover: queue.cover().or_else(|| now?.cover.as_ref()),
+            current_track: now,
+            current_liked: self.playback.now_playing_liked,
+            state: self.playback.playback_state,
+            repeat_mode: self.playback.playback_repeat_mode,
+            position: self.playback_position(),
+            volume: self.playback.audio_player.volume(),
+            seeking: self.playback.audio_player.is_seeking(),
+            retrying: self.is_retrying(),
+            buffered: self.playback.audio_player.buffer_ratio(),
+            download: match self.current_download_state() {
+                None => DownloadIconState::Hidden,
+                Some(DownloadState::NotDownloaded) => DownloadIconState::NotDownloaded,
+                Some(DownloadState::Downloading) => DownloadIconState::Downloading,
+                Some(DownloadState::Done) => DownloadIconState::Done,
+            },
+        }
+    }
+
+    fn vip_audio_unlocked(&self) -> bool {
+        self.vip_audio_unlocked
+    }
+
+    fn download_current(&mut self) {
+        self.download_current_song();
+    }
+
+    async fn toggle_play_pause(&mut self) {
+        self.toggle_play_pause_hotkey().await;
+    }
+
+    async fn play_previous(&mut self) {
+        self.play_previous_hotkey().await;
+    }
+
+    async fn play_next(&mut self) {
+        self.play_next_hotkey().await;
+    }
+
+    async fn play_queue_index(&mut self, index: usize) {
+        App::play_queue_index(self, index).await;
+    }
+
+    fn seek_to_ratio(&mut self, ratio: f32) {
+        App::seek_to_ratio(self, ratio);
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        self.playback.audio_player.set_volume(volume);
+    }
+
+    fn toggle_repeat_mode(&mut self) {
+        self.cycle_repeat_mode_hotkey();
+    }
+
+    async fn toggle_like_current(&mut self) {
+        self.toggle_like_hotkey();
+    }
+
+    fn request_queue_page(&mut self) {
+        if let Some(pagination) = &self.playback.pagination {
+            pagination.request(self.api.clone());
+        }
+    }
+
+    fn config_signature(&self) -> u64 {
         self.config_revision
     }
 
-    pub(crate) fn fullscreen_config_snapshot(&self) -> Config {
+    fn config_snapshot(&self) -> Config {
         self.config.clone()
     }
 
-    pub(crate) async fn fullscreen_apply_config_sync(&mut self, mut config: Config) {
+    async fn apply_config_sync(&mut self, mut config: Config) {
         config.page_lyrics_pos_x = config.page_lyrics_pos_x.clamp(0.0, 1.0);
         config.page_lyrics_pos_y = config.page_lyrics_pos_y.clamp(0.0, 1.0);
         config.lyric_frame_divisor = config.lyric_frame_divisor.clamp(1, 8);
@@ -341,35 +299,5 @@ impl App {
         if recommendations_changed && !matches!(self.page, Page::Login | Page::Loading) {
             self.refresh_home_recommendations();
         }
-    }
-
-    pub(crate) fn build_fullscreen_bootstrap(&self) -> crate::tmplayer::FullscreenBootstrap {
-        let mut bootstrap = crate::tmplayer::FullscreenBootstrap::default();
-        let Some(now) = self.playback.now_playing.as_ref() else {
-            return bootstrap;
-        };
-
-        bootstrap.playlist = self
-            .playback
-            .playback_queue
-            .iter()
-            .map(FullscreenPlaylistItemSeed::from)
-            .collect();
-        if bootstrap.playlist.is_empty() {
-            bootstrap
-                .playlist
-                .push(FullscreenPlaylistItemSeed::from(now));
-        }
-
-        let active_idx = self
-            .playback
-            .playback_index
-            .unwrap_or(0)
-            .min(bootstrap.playlist.len().saturating_sub(1));
-        bootstrap.current_index = Some(active_idx);
-        bootstrap.playlist_cover = self.playback.fullscreen_playlist_cover();
-        bootstrap.current_track =
-            Some(now.fullscreen_track_seed(Some(active_idx), self.playback.now_playing_liked));
-        bootstrap
     }
 }

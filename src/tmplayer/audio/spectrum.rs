@@ -260,21 +260,15 @@ impl Spectrum {
 }
 
 fn apply_monstercat(core: &mut Core) {
-    let decay = MONSTERCAT_FACTOR * 1.5;
-    for channel in 0..2 {
-        let start = channel * core.bars;
-        for source_bar in 0..core.bars {
-            let source = core.output[start + source_bar];
-            for bar in (0..source_bar).rev() {
-                let distance = (source_bar - bar) as i32;
-                let candidate = source / decay.powi(distance);
-                core.output[start + bar] = core.output[start + bar].max(candidate);
-            }
-            for bar in source_bar + 1..core.bars {
-                let distance = (bar - source_bar) as i32;
-                let candidate = source / decay.powi(distance);
-                core.output[start + bar] = core.output[start + bar].max(candidate);
-            }
+    // max(source[j] / decay^|i-j|) is the envelope of two one-sided sweeps.
+    // Propagate only within a channel; this is post-processing, not DSP history.
+    const ATTENUATION: f64 = 1.0 / (MONSTERCAT_FACTOR * 1.5);
+    for bars in core.output[..core.bars * 2].chunks_exact_mut(core.bars) {
+        for i in 1..bars.len() {
+            bars[i] = bars[i].max(bars[i - 1] * ATTENUATION);
+        }
+        for i in (1..bars.len()).rev() {
+            bars[i - 1] = bars[i - 1].max(bars[i] * ATTENUATION);
         }
     }
 }

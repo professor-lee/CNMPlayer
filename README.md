@@ -69,7 +69,7 @@ Playback belongs to the host: streaming with a local cache, queue memory, privat
 
 - Home: a recommendation tile grid whose first three slots are always `每日推荐` (Daily Recommendations), `私人雷达` (Private Radar) and `私人漫游` (Private Roam); `home_more_recommend` expands the remaining recommendations
 - Home sidebar (toggle keybind, default `P`): your created and collected playlists, 100 per fetch and appended when scrolling to the end; `Ctrl+Up/Down` switches section, Enter opens, Esc collapses
-- Playlist page — also used for albums, there is no separate album page; a header (cover, title, author, description, track count) above a virtualized track list, 100 tracks per fetch. Browsing and playback share one source-bound cursor, so a page fetched by either is appended to both
+- Playlist page — also used for albums, with a header and a virtualized track list. Browsing and playback share a cursor and an ordered snapshot of song IDs. Each page fetches up to 100 tracks without reloading playlist details.
 - Artist page: avatar, name, hot-song / album / EP / single counts and a tile grid per section
 - Search page: a keyword searches artists, playlists and songs at once, with a trailing suffix to narrow the type (see [Search syntax](#search-syntax))
 - Private roam: refreshed on the first startup of each UTC day, keeping the last played track at the head; skipped when the restored playback queue comes from private roam and caught up on the next non-roam startup; reaching the end of the list fetches more (three API calls merged and de-duplicated); the tile cover follows the currently playing roam song. On the private roam page `M` cycles the recommendation mode (Default → Familiar → Explore, shown in the title as `Private Roam · Default`) and refetches the whole list; while roam is playing the current song stays at the head and the rest of the queue switches to the new mode. The mode is saved with the roam data
@@ -167,7 +167,13 @@ irm https://cnmplayer.professorlee.work/install.ps1 | iex
 
 These commands run the hosted scripts directly. You can inspect the [Unix](https://cnmplayer.professorlee.work/install.sh) and [PowerShell](https://cnmplayer.professorlee.work/install.ps1) scripts first. Both install for the current user and verify the downloaded archive against `SHA256SUMS` from the same GitHub Release. To upgrade, run the command again. Set `CNMPLAYER_VERSION` to pin a release tag or `CNMPLAYER_INSTALL_DIR` to choose an installation directory.
 
-On Windows the installer adds its directory to your user `PATH` and the current PowerShell session, without changing the system `PATH`. Run `cnmplayer` immediately. If your environment restricts scripts, use the ZIP below. Linux and macOS leave `PATH` unchanged and print a hint if needed.
+On Windows the installer adds its directory to your user `PATH` and the current PowerShell session, without changing the system `PATH`. Run `cnmplayer` immediately. If your environment restricts scripts, use the ZIP below. Linux and macOS leave `PATH` unchanged and print a hint if needed. If the directory contains `:`, use the printed command to launch it directly instead of adding it to `PATH`.
+
+The installer shows six steps. Downloads show byte progress when the size is known; checks and installation advance as each operation finishes. Redirected output uses plain log lines instead of animated bars.
+
+If no compatible Nerd Font is found locally, the installer offers **JetBrainsMono Nerd Font Mono Regular** (2.6 MB, SHA-256 verified). Press Enter to decline `[y/N]`. Set `CNMPLAYER_FONT` to `auto` (default, ask in an interactive terminal), `always` (consent without prompting), or `never` (skip). Even with `always`, existing fonts are not overwritten; remote sessions, WSL and inconclusive checks skip the download. Font problems do not undo the player installation.
+
+Reopen your terminal and select **JetBrainsMono Nerd Font Mono** as the profile font. For SSH or WSL, install the font on the machine displaying the terminal. The installer never edits terminal settings. Uninstalling CNMPlayer leaves this shared user font in place.
 
 ### Arch Linux (AUR)
 
@@ -387,6 +393,7 @@ Fullscreen page:
 - `E` opens the EQ modal; arrows move and adjust a band, `Alt+R` resets it, `Esc` / `E` closes it
 - `Up` / `Down` adjust the volume, `Left` / `Right` change track, `Space` plays or pauses, `M` cycles the repeat mode, `L` likes the song
 - `Ctrl+F` or `Esc` returns to the host; the mouse clicks the control buttons, the progress bar, the volume bar (click, or press and drag), the like glyph and the playlist rows; clicking an artist name (each name of a multi-artist line is its own target) or the album name leaves the fullscreen page for that artist's or album's page in the host; an open overlay takes the wheel for row focus, and its rows focus on a single click and activate on a double click (the EQ modal sets a band on click)
+- In the read-only fullscreen keybind list, single and double clicks only focus a row. Use `Esc` to return to Settings or `Ctrl+K` to close.
 - If `small_window_display` is on and the terminal drops below 50 columns or 12 rows, the fullscreen page returns to the host by itself
 - Entering and leaving fullscreen slides the player layout up from the bottom like a drawer (and back down on exit); mouse controls are active as soon as the entry transition finishes
 
@@ -413,6 +420,8 @@ Fullscreen page:
 - Fullscreen playback: embedded `src/tmplayer/` UI using host playback and shared configuration
 
 ## Development
+
+Cargo downloads `cria-api` from crates.io. No separate CRIA checkout is needed.
 
 ```bash
 cargo run                              # development build

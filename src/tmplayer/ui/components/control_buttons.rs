@@ -1,5 +1,8 @@
+use crate::app::playback_controller::{
+    PlaybackRepeatMode as RepeatMode, PlaybackRuntimeState as PlaybackState,
+};
 use crate::data::icons::UiIcons;
-use crate::tmplayer::app::state::{AppState, PlaybackState, RepeatMode};
+use crate::tmplayer::app::state::AppState;
 use crate::tmplayer::utils::input::Action;
 use ratatui::Frame;
 use ratatui::layout::Rect;

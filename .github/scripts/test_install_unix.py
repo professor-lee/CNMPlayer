@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
 """Offline installer tests; release jobs also pass their archive and executable."""
+import errno
 import hashlib
 import io
 import os
 from pathlib import Path
+import pty
 import re
+import select
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 
 INSTALLER = Path(__file__).resolve().parents[2] / 'packaging' / 'install.sh'
 RELEASES = 'https://github.com/professor-lee/CNMPlayer/releases'
 FILES = ('cnmplayer', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
+FONT = 'JetBrainsMonoNerdFontMono-Regular.ttf'
 CURL = '''
 while [ "$#" -gt 1 ]; do
   case "$1" in -o) out=$2; shift 2;; *) shift;; esac
 done
 printf '%s\\n' "$1" >> "$HOME/requests"
 case "$1" in
+  'https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/JetBrainsMono/Ligatures/JetBrainsMonoNerdFontMono-Regular.ttf') cp "$HOME/font" "$out";;
   "$RELEASES/latest") printf '%s/tag/%s' "$RELEASES" "$latest";;
   "$RELEASES/download/"*) cp "$HOME/releases/${1#"$RELEASES/download/"}" "$out";;
   *) exit 22;;
@@ -46,6 +53,7 @@ class Install(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items() if not key.startswith('CNMPLAYER_')}
         self.env.update(HOME=str(self.home), LC_ALL='C', PATH=f'{self.tools}:{os.environ["PATH"]}',
                         RELEASES=RELEASES, latest='v1.2.3', kernel='Linux', cpu='x86_64', libc='glibc 2.39')
+        self.env['CNMPLAYER_FONT'] = 'never'
         self.stub('curl', CURL)
 
     def stub(self, name, body):
@@ -155,6 +163,83 @@ class Install(unittest.TestCase):
                 self.assertEqual(self.installed(original), old)
                 self.assertEqual(list(old.parent.glob('version.*')), [old])
 
+    def test_first_install_does_not_link_inside_a_late_directory(self):
+        self.fake_host()
+        self.fixture()
+        self.stub('curl', CURL + '''
+case "$1" in
+  *.tar.xz)
+    if [ "$linked" = yes ]; then
+      ln -s "$HOME/foreign" "$HOME/.local/bin/cnmplayer"
+    else
+      mkdir "$HOME/.local/bin/cnmplayer"
+    fi
+    ;;
+esac
+''')
+        launcher = self.bin / 'cnmplayer'
+        foreign = self.home / 'foreign'
+        foreign.mkdir()
+        for linked in ('no', 'yes'):
+            with self.subTest(linked=linked):
+                result = self.install(False, linked=linked)
+                self.assertNotIn('Installed CNMPlayer', result.stdout)
+                self.assertEqual(list(launcher.iterdir()), [])
+                self.assertEqual(list((self.bin / '.cnmplayer').iterdir()), [])
+                if linked == 'yes':
+                    self.assertEqual(launcher.readlink(), foreign)
+                else:
+                    launcher.rmdir()
+
+    def test_upgrade_cannot_move_a_link_inside_a_late_directory(self):
+        self.fake_host()
+        original = self.fixture()
+        self.fixture('v2.0.0')
+        self.install()
+        old = self.installed(original)
+        before = {p.name: p.read_bytes() for p in old.iterdir()}
+        launcher = self.bin / 'cnmplayer'
+        self.stub('mv', '''
+rm "$launcher"
+mkdir "$launcher"
+printf 'keep' > "$launcher/note"
+exec "$real_mv" "$@"
+''')
+        result = self.install(False, CNMPLAYER_VERSION='v2.0.0', launcher=str(launcher),
+                              real_mv=shutil.which('mv'))
+        self.assertNotIn('Installed CNMPlayer', result.stdout)
+        self.assertEqual(list(launcher.iterdir()), [launcher / 'note'])
+        self.assertEqual((launcher / 'note').read_text(), 'keep')
+        self.assertEqual({p.name: p.read_bytes() for p in old.iterdir()}, before)
+        self.assertEqual(list(old.parent.iterdir()), [old])
+
+    def test_upgrade_checks_the_switched_link_before_retiring_old_files(self):
+        self.fake_host()
+        original = self.fixture()
+        self.fixture('v2.0.0')
+        self.install()
+        old = self.installed(original)
+        self.stub('mv', 'exit 0')
+        result = self.install(False, CNMPLAYER_VERSION='v2.0.0')
+        self.assertNotIn('Installed CNMPlayer', result.stdout)
+        self.assertEqual(self.installed(original), old)
+        self.assertEqual(list(old.parent.iterdir()), [old])
+
+    def test_colon_directory_prints_a_usable_direct_command_not_a_path_entry(self):
+        self.fake_host()
+        archive = self.fixture()
+        directory = self.home / "one:two player's $bin"
+        for shadowed in (False, True):
+            with self.subTest(shadowed=shadowed):
+                if shadowed:
+                    self.stub('cnmplayer', 'exit 1')
+                result = self.install(CNMPLAYER_INSTALL_DIR=str(directory))
+                self.installed(archive, directory)
+                self.assertNotIn('export PATH=', result.stdout)
+                command = result.stdout.split('Run directly:\n', 1)[1].splitlines()[0]
+                subprocess.run(['sh', '-c', command], env=self.env, cwd=self.home, check=True)
+                (self.home / 'player-ran').unlink()
+
     def test_changes_during_download_preserve_original_launcher_and_user_edits(self):
         self.fake_host()
         original = self.fixture()
@@ -260,6 +345,158 @@ esac
         self.assertIn(str(self.tools / 'cnmplayer'), self.install().stdout)
         self.assertEqual((self.bin / 'LICENSE').read_text(), 'unrelated')
 
+    def font_host(self):
+        self.fake_host()
+        for name in ('SSH_TTY', 'SSH_CLIENT', 'SSH_CONNECTION', 'WSL_INTEROP', 'WSL_DISTRO_NAME', 'CNMPLAYER_FONT'):
+            self.env.pop(name, None)
+        self.env['XDG_DATA_HOME'] = str(self.home / 'user data')
+        self.stub('fc-list', 'echo "${families:-}"; exit "${probe_status:-0}"')
+        self.stub('fc-cache', 'if [ "$1" = -f ]; then echo "$2" > "$HOME/cache-dir"; fi')
+        self.stub('osascript', 'cat >/dev/null; echo "${mac_fonts:-missing}"')
+        # Only the synthetic font payload is trusted in these offline fixtures.
+        real_sha = shutil.which('sha256sum') or shutil.which('shasum')
+        flags = '' if real_sha.endswith('sha256sum') else '-a 256'
+        self.stub('sha256sum', f'''
+result=$("{real_sha}" {flags})
+case "$result" in
+  {hashlib.sha256(b'fixture font').hexdigest()}*) echo f2a5ea6cfab397445ffab00c0370927b66d61e560a05db5db271b42006381c1a;;
+  *) echo "$result";;
+esac
+''')
+        (self.home / 'font').write_bytes(b'fixture font')
+        return Path(self.env['XDG_DATA_HOME']) / 'fonts' / FONT
+
+    def test_optional_font_skip_conditions(self):
+        dest = self.font_host()
+        archive = self.fixture()
+        for env, message in [({}, 'no interactive terminal'),
+                             (dict(CNMPLAYER_FONT='never'), 'never'),
+                             (dict(CNMPLAYER_FONT='invalid'), 'Warning'),
+                             (dict(CNMPLAYER_FONT='always', families='FiraCode Nerd Font Mono'), 'already installed'),
+                             (dict(CNMPLAYER_FONT='always', probe_status='1'), 'could not check'),
+                             (dict(CNMPLAYER_FONT='always', SSH_CONNECTION='remote'), 'remote session'),
+                             (dict(CNMPLAYER_FONT='always', WSL_DISTRO_NAME='Ubuntu'), 'WSL')]:
+            with self.subTest(env=env):
+                result = self.install(**env)
+                self.installed(archive)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('[y/N]', result.stderr)
+                self.assertNotIn(FONT, (self.home / 'requests').read_text())
+                self.assertFalse(dest.exists())
+
+    def run_piped_installer(self, answer):
+        # forkpty gives the child a controlling terminal on both Darwin and Linux.
+        # Only the shell's script goes through stdin; the reply belongs to /dev/tty.
+        deadline = time.monotonic() + 15
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                os.chdir(self.home)
+                os.execve('/bin/sh', ['sh', '-c', 'cat "$1" | sh', 'sh', str(INSTALLER)], self.env)
+            finally:
+                os._exit(127)
+
+        output = bytearray()
+        answered = False
+        exited = False
+        try:
+            os.set_blocking(master, False)
+            while not exited:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.fail(f'installer PTY timeout (answered={answered}): {output!r}')
+                if select.select([master], [], [], min(remaining, 0.1))[0]:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError as error:
+                        if error.errno != errno.EIO:  # Linux returns EIO on PTY hangup, macOS EOF.
+                            raise
+                        chunk = b''
+                    if chunk:
+                        output.extend(chunk)
+                        if not answered and b'[y/N]' in output:
+                            os.write(master, answer)
+                            answered = True
+                        continue
+                exited, status = os.waitpid(pid, os.WNOHANG)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+            return output
+        finally:
+            os.close(master)
+            if not exited:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+
+    def test_piped_installer_reads_consent_from_terminal_only(self):
+        dest = self.font_host()
+        self.env['TERM'] = 'xterm'
+        archive = self.fixture()
+        for answer, accepted in [(b'\n', False), (b'n\n', False), (b'y\n', True)]:
+            with self.subTest(answer=answer):
+                output = self.run_piped_installer(answer)
+                self.assertIn(b'[y/N]', output)
+                self.assertIn(b'[==========----------]  50%', output)
+                self.assertIn(b'[====================] 100%', output)
+                self.assertIn(b'[6/6] Installing Nerd Font', output)
+                self.assertEqual(dest.exists(), accepted)
+                self.assertEqual(FONT in (self.home / 'requests').read_text(), accepted)
+                self.installed(archive)
+        self.assertEqual(dest.read_bytes(), b'fixture font')
+        self.assertIn(b"select 'JetBrainsMono Nerd Font Mono'", output)
+        self.assertEqual((self.home / 'cache-dir').read_text().strip(), str(dest.parent))
+
+    def test_font_checksum_download_and_collision_are_nonfatal(self):
+        dest = self.font_host()
+        archive = self.fixture()
+        payload = self.home / 'font'
+        payload.write_bytes(b'untrusted')
+        self.assertIn('checksum mismatch', self.install(CNMPLAYER_FONT='always').stderr)
+        self.assertEqual(list(dest.parent.iterdir()), [])
+        payload.unlink()
+        self.assertIn('installation failed', self.install(CNMPLAYER_FONT='always').stderr)
+        self.assertEqual(list(dest.parent.iterdir()), [])
+        payload.write_bytes(b'fixture font')
+        self.stub('curl', CURL + '''
+case "$1" in *.ttf) printf foreign > "$target";; esac
+''')
+        self.install(CNMPLAYER_FONT='always', target=str(dest))
+        self.assertEqual(dest.read_bytes(), b'foreign')
+        (self.home / 'requests').unlink()
+        self.install(CNMPLAYER_FONT='always')
+        self.assertNotIn(FONT, (self.home / 'requests').read_text())
+        self.assertEqual(dest.read_bytes(), b'foreign')
+        self.installed(archive)
+
+    def test_macos_font_is_shared_across_reinstalls(self):
+        self.font_host()
+        archive = self.fixture(platform='macos')
+        opts = dict(kernel='Darwin', CNMPLAYER_FONT='always')
+        for status in ('present', 'unknown', 'missing', 'missing'):
+            self.install(mac_fonts=status, **opts)
+        dest = self.home / 'Library/Fonts' / FONT
+        self.assertEqual(dest.read_bytes(), b'fixture font')
+        self.assertEqual((self.home / 'requests').read_text().count(FONT), 1)
+        self.assertFalse((self.home / 'cache-dir').exists())
+        self.assertFalse(dest.is_relative_to(self.installed(archive)))
+
+    def test_redirected_progress_and_early_failure(self):
+        self.fake_host()
+        archive = self.fixture()
+        result = self.install()
+        self.assertEqual(re.findall(r'^\[(\d)/6\]', result.stderr, re.M), list('123456'))
+        self.assertNotIn('/6]', result.stdout)
+        self.assertNotIn('100%', result.stderr)
+        archive.write_bytes(b'corrupt')
+        result = self.install(False)
+        self.assertIn('[4/6]', result.stderr)
+        self.assertNotIn('[5/6]', result.stderr)
+        self.assertNotIn('[6/6]', result.stderr)
+
     def test_hosted_pipeline_installs_the_matching_release(self):
         self.fake_host()
         for kernel, platform, arch, cpu in [('Linux', 'linux', 'amd64', 'x86_64'),
@@ -270,10 +507,18 @@ esac
                 self.installed(archive)
 
     def test_incomplete_pipeline_does_not_install(self):
-        source = INSTALLER.read_text().rsplit('\nmain "$@"', 1)[0]
-        self.install(source=source)
+        self.fake_host()
+        self.fixture()
+        source = INSTALLER.read_text().rstrip()
+        self.install(source=source[:source.rindex('\n{')])
         self.assertFalse((self.home / 'requests').exists())
         self.assertFalse(self.bin.exists())
+        # Include EOF immediately after the bare command name and after its arguments.
+        for end in range(source.rindex('main "$@"') + len('main'), len(source)):
+            with self.subTest(missing=len(source) - end):
+                self.install(False, source=source[:end])
+                self.assertFalse((self.home / 'requests').exists())
+                self.assertFalse(self.bin.exists())
 
     def test_real_runner_package(self):
         archive_env, binary_env = (os.getenv('CNMPLAYER_TEST_' + key) for key in ('ARCHIVE', 'BINARY'))

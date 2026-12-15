@@ -299,9 +299,7 @@ fn private_roam_playlist_fetch(
         cover_url,
         tracks,
         total_tracks: Some(total),
-        next_offset: total,
-        has_more: false,
-        paginated: false,
+        pagination: None,
         liked: None,
         subscribed: None,
     }
@@ -581,7 +579,7 @@ impl App {
         let record = private_roam::PrivateRoamRecord {
             tracks: self.browse.private_roam.tracks[window]
                 .iter()
-                .map(|track| private_roam::PrivateRoamTrack {
+                .map(|track| playback_session::PlaybackSessionTrack {
                     song_id: track.id.clone().unwrap_or_default(),
                     title: track.title.clone(),
                     artist: track.artist.clone(),
@@ -599,7 +597,7 @@ impl App {
         let _ = self
             .persistence
             .enqueue_latest(PersistenceKey::PrivateRoam, move || {
-                private_roam::save(&record)
+                private_roam::save(record)
             });
     }
 

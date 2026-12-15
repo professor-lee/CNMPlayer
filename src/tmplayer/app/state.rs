@@ -1,14 +1,15 @@
+use crate::app::playback_controller::{PlaybackRepeatMode, PlaybackRuntimeState as PlaybackState};
 use crate::app::sidebar::SIDEBAR_ANIM_DURATION;
 use crate::data::config::Language;
 use crate::data::config::{Config, VisualizeMode};
 use crate::lyrics::LyricLine;
+use crate::render::cover_renderer::render_cover_ascii;
 use crate::render::motion::{Curve, Transition};
 use crate::tmplayer::app::scope::ScopeGain;
 use crate::tmplayer::audio::spectrum::Spectrum;
 use crate::tmplayer::data::playlist::Playlist;
 use crate::tmplayer::render::cover_cache::CoverCache;
 use crate::tmplayer::render::cover_cache::CoverKey;
-use crate::tmplayer::render::cover_renderer::render_cover_ascii;
 use crate::ui::theme::Theme;
 use crate::ui::theme::{ThemeTransition, start_theme_transition};
 use std::cell::RefCell;
@@ -22,21 +23,6 @@ use std::time::{Duration, Instant};
 /// 进入歌手键（默认 Ctrl+A）停按多久视为“松手”并提交进入当前选中的歌手。
 /// 须长于终端按键重复的起始延迟（常见 250~660ms），否则按住不放会在首次重复前就提交。
 pub const ARTIST_CYCLE_COMMIT_AFTER: Duration = Duration::from_millis(800);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaybackState {
-    Playing,
-    Paused,
-    Stopped,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RepeatMode {
-    Sequence,
-    Shuffle,
-    LoopAll,
-    LoopOne,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct EqSettings {
@@ -74,7 +60,7 @@ pub struct TrackMetadata {
     pub duration: Duration,
     pub cover: Option<Arc<[u8]>>,
     pub cover_hash: Option<u64>,
-    pub lyrics: Option<Vec<LyricLine>>,
+    pub lyrics: Option<Arc<[LyricLine]>>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +139,7 @@ pub struct PlayerState {
     pub playback: PlaybackState,
     pub position: Duration,
     pub volume: f32,
-    pub repeat_mode: RepeatMode,
+    pub repeat_mode: PlaybackRepeatMode,
     pub liked: bool,
     /// 宿主正在后台加载跳转目标（进度条显示脉冲加载动画）
     pub seeking: bool,
@@ -170,7 +156,7 @@ impl Default for PlayerState {
             playback: PlaybackState::Stopped,
             position: Duration::from_secs(0),
             volume: 0.0,
-            repeat_mode: RepeatMode::Sequence,
+            repeat_mode: PlaybackRepeatMode::Sequence,
             liked: false,
             seeking: false,
             retrying: false,
@@ -206,10 +192,7 @@ pub struct AppState {
     pub language: Language,
 
     pub player: PlayerState,
-    pub api_tracks: Vec<TrackMetadata>,
-    pub playlist: Playlist,
-
-    // Playlist overlay browsing list.
+    pub(super) metadata_revision: Option<u64>,
     pub playlist_view: Playlist,
     pub spectrum: SpectrumData,
     pub spectrum_engine: Spectrum,
@@ -329,7 +312,9 @@ impl AppState {
 
         std::thread::spawn(move || {
             while let Ok(req) = cover_render_req_rx.recv() {
-                let ascii = render_cover_ascii(&req.bytes, req.key.width, req.key.height)
+                let ascii = image::load_from_memory(&req.bytes)
+                    .ok()
+                    .map(|img| render_cover_ascii(&img, req.key.width, req.key.height))
                     .unwrap_or_else(|| fill_ascii(req.key.width, req.key.height, req.placeholder));
 
                 let _ = cover_render_res_tx.send(CoverRenderResult {
@@ -345,8 +330,7 @@ impl AppState {
             theme_transition: None,
             language,
             player: PlayerState::default(),
-            api_tracks: Vec::new(),
-            playlist: Playlist::default(),
+            metadata_revision: None,
             playlist_view: Playlist::default(),
             spectrum: SpectrumData::default(),
             spectrum_engine: Spectrum::new(64),

@@ -70,8 +70,9 @@ impl Drop for PendingPlayback {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum PlaybackRepeatMode {
+    #[default]
     Sequence,
     Shuffle,
     LoopAll,
@@ -89,10 +90,11 @@ impl PlaybackRepeatMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum PlaybackRuntimeState {
     Playing,
     Paused,
+    #[default]
     Stopped,
 }
 
@@ -105,7 +107,7 @@ pub(crate) struct PlaybackTrack {
     pub(crate) duration_ms: i64,
     pub(crate) cover_url: Option<String>,
     pub(crate) cover: Option<Arc<[u8]>>,
-    pub(crate) lyrics: Option<Vec<LyricLine>>,
+    pub(crate) lyrics: Option<Arc<[LyricLine]>>,
 }
 
 impl PlaybackTrack {
@@ -602,7 +604,11 @@ impl App {
     }
 
     pub(crate) async fn play_queue_index(&mut self, index: usize) {
-        let Some(track) = self.playback.playback_queue.get(index).cloned() else {
+        let Some(track) = self
+            .playback
+            .playback_queue
+            .select(self.playback.playback_index, index)
+        else {
             return;
         };
         self.playback.page_advance = false;
@@ -613,7 +619,6 @@ impl App {
         self.track_private_roam_playback(&track);
 
         self.playback.now_playing = Some(track.clone());
-        self.trim_non_current_cover_memory(index);
         self.refresh_now_playing_like_state();
         if self.playback.playback_repeat_mode == PlaybackRepeatMode::Shuffle {
             // 点播等不经洗牌序列的切歌也要先对账，播放记忆才记下正确的历史。
@@ -1008,7 +1013,7 @@ impl App {
         let _ = self
             .persistence
             .enqueue_latest(PersistenceKey::Playback, move || {
-                playback_session::save(&record)
+                playback_session::save(record)
             });
     }
 
@@ -1090,7 +1095,7 @@ impl App {
             .filter(|cursor| {
                 Some(cursor.source_id.as_str()) == record.source_playlist_id.as_deref()
             })
-            .map(PlaylistPagination::new);
+            .map(PlaylistPagination::restore);
         self.playback.restoring_memory = true;
         self.playback.replace_queue(
             queue,
@@ -1120,6 +1125,7 @@ impl App {
 pub(super) struct PlaybackQueue {
     tracks: Vec<PlaybackTrack>,
     revision: u64,
+    rows_revision: u64,
     cover: Option<Arc<[u8]>>,
 }
 
@@ -1136,20 +1142,72 @@ impl PlaybackQueue {
         self.revision
     }
 
+    pub(super) fn rows_revision(&self) -> u64 {
+        self.rows_revision
+    }
+
     fn advance_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn rows_changed(&mut self) {
+        self.advance_revision();
+        self.rows_revision = self.revision;
     }
 
     pub(super) fn replace(&mut self, tracks: Vec<PlaybackTrack>) {
         self.tracks = tracks;
         self.cover = None;
-        self.advance_revision();
+        self.rows_changed();
     }
 
-    /// 仅在已确认写入时调用，包括当前歌曲切换和异步元数据回填。
     pub(super) fn edit(&mut self) -> &mut Vec<PlaybackTrack> {
-        self.advance_revision();
+        self.rows_changed();
         &mut self.tracks
+    }
+
+    // now_playing changes even if its queue slot has already been replaced.
+    // Never expose the slot itself: changing IDs or titles must invalidate rows.
+    fn metadata_slot(&mut self, index: Option<usize>, song_id: &str) -> Option<&mut PlaybackTrack> {
+        self.advance_revision();
+        self.tracks
+            .get_mut(index?)
+            .filter(|slot| slot.song_id == song_id)
+    }
+
+    pub(super) fn set_track_lyrics(
+        &mut self,
+        index: Option<usize>,
+        song_id: &str,
+        lyrics: Arc<[LyricLine]>,
+    ) {
+        if let Some(slot) = self.metadata_slot(index, song_id) {
+            slot.lyrics = Some(lyrics);
+        }
+    }
+
+    pub(super) fn set_track_cover(
+        &mut self,
+        index: Option<usize>,
+        song_id: &str,
+        bytes: Arc<[u8]>,
+    ) {
+        if let Some(slot) = self.metadata_slot(index, song_id) {
+            slot.cover = Some(bytes);
+        }
+    }
+
+    fn select(&mut self, previous: Option<usize>, index: usize) -> Option<PlaybackTrack> {
+        let track = self.tracks.get(index)?.clone();
+        self.advance_revision();
+        // Only the active slot receives artwork. loop_cover_fetch already handles persistence.
+        if let Some(old) = previous
+            .filter(|&i| i != index)
+            .and_then(|i| self.tracks.get_mut(i))
+        {
+            old.cover = None;
+        }
+        Some(track)
     }
 
     pub(super) fn cover(&self) -> Option<&Arc<[u8]>> {
@@ -1172,7 +1230,7 @@ impl Extend<PlaybackTrack> for PlaybackQueue {
         let previous_len = self.tracks.len();
         self.tracks.extend(tracks);
         if self.tracks.len() != previous_len {
-            self.advance_revision();
+            self.rows_changed();
         }
     }
 }
@@ -1224,23 +1282,6 @@ impl PlaybackController {
             listen: None,
             roam_append: None,
         }
-    }
-
-    /// 全屏入口与后续快照共用：来源封面未就绪时使用歌曲封面，不保留旧队列的图。
-    pub(super) fn fullscreen_playlist_cover(&self) -> Option<Arc<[u8]>> {
-        self.playback_queue
-            .cover()
-            .cloned()
-            .or_else(|| {
-                self.playback_queue
-                    .first()
-                    .and_then(|track| track.cover.clone())
-            })
-            .or_else(|| {
-                self.now_playing
-                    .as_ref()
-                    .and_then(|track| track.cover.clone())
-            })
     }
 
     fn cycle_repeat_mode(&mut self) {

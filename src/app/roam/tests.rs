@@ -7,7 +7,8 @@ use crate::app::home::HOME_PRIVATE_ROAM_TILE_ID;
 use crate::app::playback_controller::PlaybackTrack;
 use crate::app::playlist::PlaylistState;
 use crate::app::tracks::{PlaylistTrack, PlaylistTrackKind};
-use crate::data::private_roam::{PrivateRoamRecord, PrivateRoamTrack};
+use crate::data::playback_session::PlaybackSessionTrack;
+use crate::data::private_roam::PrivateRoamRecord;
 
 fn track(id: &str, cover: Option<&str>) -> PlaylistTrack {
     PlaylistTrack {
@@ -241,9 +242,9 @@ fn legacy_roam_load_prioritizes_current_and_nearest_upcoming_songs() {
     ] {
         let record = PrivateRoamRecord {
             tracks: (0..1000)
-                .map(|id| PrivateRoamTrack {
+                .map(|id| PlaybackSessionTrack {
                     song_id: id.to_string(),
-                    ..PrivateRoamTrack::default()
+                    ..PlaybackSessionTrack::default()
                 })
                 .collect(),
             last_played_index: current,
@@ -347,9 +348,7 @@ fn oversized_initial_roam_fetch_is_bounded_before_reaching_browse() {
     assert_eq!(fetch.tracks[0].id.as_deref(), Some("0"));
     assert_eq!(fetch.tracks[255].id.as_deref(), Some("255"));
     assert_eq!(fetch.total_tracks, Some(256));
-    assert_eq!(fetch.next_offset, 256);
-    assert!(!fetch.has_more);
-    assert!(!fetch.paginated);
+    assert!(fetch.pagination.is_none());
 }
 
 #[test]
@@ -440,10 +439,10 @@ fn roam_memory_restore_preserves_duplicate_occurrence_after_empty_id_filtering()
             tracks: ids
                 .into_iter()
                 .enumerate()
-                .map(|(index, id)| PrivateRoamTrack {
+                .map(|(index, id)| PlaybackSessionTrack {
                     song_id: id.to_string(),
                     title: index.to_string(),
-                    ..PrivateRoamTrack::default()
+                    ..PlaybackSessionTrack::default()
                 })
                 .collect(),
             last_played_index: Some(current),
@@ -457,8 +456,6 @@ fn roam_memory_restore_preserves_duplicate_occurrence_after_empty_id_filtering()
 
 #[test]
 fn roam_playback_restore_preserves_duplicate_occurrence_after_empty_id_filtering() {
-    use crate::data::playback_session::PlaybackSessionTrack;
-
     for (ids, current, expected_index) in [
         (vec!["A", "B", "A", "C"], 2, 2),
         (vec!["A", "", "B", "  ", "A", "C"], 4, 2),
@@ -490,7 +487,7 @@ fn roam_playback_restore_preserves_duplicate_occurrence_after_empty_id_filtering
 #[test]
 fn oversized_roam_restore_rebases_occurrence_after_window_and_empty_filtering() {
     let tracks: Vec<_> = (0..600)
-        .map(|index| PrivateRoamTrack {
+        .map(|index| PlaybackSessionTrack {
             song_id: match index {
                 350 | 400 => String::new(),
                 360 | 590 => "A".to_string(),
@@ -498,7 +495,7 @@ fn oversized_roam_restore_rebases_occurrence_after_window_and_empty_filtering() 
                 _ => index.to_string(),
             },
             title: index.to_string(),
-            ..PrivateRoamTrack::default()
+            ..PlaybackSessionTrack::default()
         })
         .collect();
     let (window, _) = private_roam_window(tracks.len(), Some(590));

@@ -9,6 +9,7 @@ fn flush_waits_for_ordered_jobs_and_reports_failures() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let first = seen.clone();
     worker
+        .handle()
         .enqueue(move || {
             first.lock().push(1);
             Ok(())
@@ -16,6 +17,7 @@ fn flush_waits_for_ordered_jobs_and_reports_failures() {
         .unwrap();
     let second = seen.clone();
     worker
+        .handle()
         .enqueue(move || {
             second.lock().push(2);
             Err(anyhow::anyhow!("expected failure"))
@@ -30,11 +32,13 @@ fn background_failure_is_reported_once_across_take_and_flush() {
     let worker = PersistenceWorker::spawn("persistence-report-once-test").unwrap();
     for _ in 0..3 {
         worker
+            .handle()
             .enqueue(|| Err(anyhow::anyhow!("disk full")))
             .unwrap();
     }
     let (done_tx, done_rx) = mpsc::channel();
     worker
+        .handle()
         .enqueue(move || {
             done_tx.send(()).unwrap();
             Ok(())
@@ -57,6 +61,7 @@ fn keyed_updates_keep_latest_value_and_move_to_tail() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let first_events = events.clone();
     worker
+        .handle()
         .enqueue(move || {
             started_tx.send(()).unwrap();
             gate_rx.recv().unwrap();
@@ -101,6 +106,7 @@ fn flush_does_not_merge_keyed_updates_across_barrier() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let first_events = events.clone();
     worker
+        .handle()
         .enqueue(move || {
             started_tx.send(()).unwrap();
             gate_rx.recv().unwrap();
@@ -167,6 +173,7 @@ fn ordinary_queue_is_bounded_and_rejected_job_is_dropped() {
     let (gate_tx, gate_rx) = sync_channel(0);
     let (started_tx, started_rx) = mpsc::channel();
     worker
+        .handle()
         .enqueue(move || {
             started_tx.send(()).unwrap();
             gate_rx.recv().unwrap();
@@ -175,11 +182,12 @@ fn ordinary_queue_is_bounded_and_rejected_job_is_dropped() {
         .unwrap();
     started_rx.recv().unwrap();
     for _ in 0..ORDINARY_CAPACITY {
-        worker.enqueue(|| Ok(())).unwrap();
+        worker.handle().enqueue(|| Ok(())).unwrap();
     }
     let payload = Arc::new(());
     let payload_weak = Arc::downgrade(&payload);
     let error = worker
+        .handle()
         .enqueue(move || {
             drop(payload);
             Ok(())
@@ -193,17 +201,27 @@ fn ordinary_queue_is_bounded_and_rejected_job_is_dropped() {
 #[test]
 fn multiple_save_failures_survive_a_single_flush_and_are_not_repeated() {
     let worker = PersistenceWorker::spawn("persistence-distinct").unwrap();
-    worker.enqueue(|| Err(anyhow::anyhow!("cover"))).unwrap();
-    worker.enqueue(|| Err(anyhow::anyhow!("cover"))).unwrap();
+    worker
+        .handle()
+        .enqueue(|| Err(anyhow::anyhow!("cover")))
+        .unwrap();
+    worker
+        .handle()
+        .enqueue(|| Err(anyhow::anyhow!("cover")))
+        .unwrap();
     worker
         .enqueue_latest(PersistenceKey::Session, || Err(anyhow::anyhow!("denied")))
         .unwrap();
     worker
         .enqueue_latest(PersistenceKey::Config, || Err(anyhow::anyhow!("denied")))
         .unwrap();
-    worker.enqueue(|| Err(anyhow::anyhow!("storage"))).unwrap();
+    worker
+        .handle()
+        .enqueue(|| Err(anyhow::anyhow!("storage")))
+        .unwrap();
     let (tx, rx) = mpsc::channel();
     worker
+        .handle()
         .enqueue(move || {
             tx.send(()).unwrap();
             Ok(())

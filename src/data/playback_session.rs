@@ -1,9 +1,8 @@
-use crate::data::{assets, atomic_file};
+use crate::data::{assets, atomic_file, session};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PlaybackSessionTrack {
@@ -72,11 +71,10 @@ pub fn load() -> Result<Option<PlaybackSessionRecord>> {
     Ok(Some(record))
 }
 
-pub fn save(record: &PlaybackSessionRecord) -> Result<()> {
+pub fn save(mut record: PlaybackSessionRecord) -> Result<()> {
     let path = session_path();
-    let mut payload = record.clone();
-    payload.updated_at = now_unix();
-    let raw = toml::to_string_pretty(&payload).context("serialize playback session")?;
+    record.updated_at = session::now_unix();
+    let raw = toml::to_string_pretty(&record).context("serialize playback session")?;
     atomic_file::write_atomic(&path, raw.as_bytes())
 }
 
@@ -90,13 +88,6 @@ pub fn clear() -> Result<()> {
 
 fn session_path() -> PathBuf {
     assets::resolve_asset_path(Path::new("playback/session.toml"))
-}
-
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

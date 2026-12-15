@@ -2,6 +2,7 @@
 # CNMPlayer installer: GNU/Linux (glibc) and macOS. No sudo, no profile edits.
 # Usage: curl -fsSL https://cnmplayer.professorlee.work/install.sh | sh
 # Env:   CNMPLAYER_VERSION (vX.Y.Z, default latest), CNMPLAYER_INSTALL_DIR.
+#         CNMPLAYER_FONT (auto: ask [y/N], always: opt in, never: skip).
 # Each install keeps a private version directory under the bin directory and
 # switches the cnmplayer symlink once, after checksum, archive and notices are
 # verified. Everything runs from main(), so a truncated pipe installs nothing.
@@ -9,15 +10,49 @@
 set -eu
 REPO=professor-lee/CNMPlayer
 BASE=https://github.com/$REPO/releases
-STAGE='' TMPLINK='' OLD_DIR='' OLD_LINK='' KEEP=0
+STAGE='' LINK_DIR='' OLD_DIR='' OLD_LINK='' KEEP=0
 
-die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+# Keep the summary on stdout and all progress on stderr, including curl's own
+# byte-based meter. A transfer with no known length gets its moving indicator.
+LIVE=0
+if [ -t 2 ] && [ "${TERM:-}" != dumb ]; then LIVE=1; fi
+
+progress() {
+    case $1 in
+        1) _label='Checking environment' ;;
+        2) _label='Resolving release' ;;
+        3) _label='Downloading CNMPlayer' ;;
+        4) _label='Verifying & extracting' ;;
+        5) _label='Installing CNMPlayer' ;;
+        6) _label='Installing Nerd Font' ;;
+    esac
+    if [ "$#" -eq 1 ] || [ "$LIVE" = 0 ]; then
+        if [ "${2:-0}" -eq 0 ]; then printf '[%s/6] %s\n' "$1" "$_label" >&2; fi
+        return 0
+    fi
+    _cells=$(( $2 / 5 ))
+    printf '\r[%s/6] %-23s [%.*s%.*s] %3d%%' "$1" "$_label" \
+        "$_cells" '====================' "$((20 - _cells))" '--------------------' "$2" >&2
+    if [ "$2" = 100 ]; then printf '\n' >&2; fi
+}
+
+transfer() {
+    if [ "$LIVE" = 1 ]; then fetch --progress-bar "$@"
+    else fetch -s "$@"; fi
+}
+
+die() {
+    if [ "$LIVE" = 1 ]; then printf '\n' >&2; fi
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
 say() { printf '%s\n' "$*"; }
 
 cleanup() {
-    if [ -n "${TMPLINK:-}" ]; then
-        rm -f "$TMPLINK" 2>/dev/null || true
-        TMPLINK=
+    if [ -n "${LINK_DIR:-}" ]; then
+        rm -f "$LINK_DIR/cnmplayer" 2>/dev/null || true
+        rmdir "$LINK_DIR" 2>/dev/null || true
+        LINK_DIR=
     fi
     [ -n "${STAGE:-}" ] || return 0
     if [ "${KEEP:-0}" = 1 ]; then STAGE=; return 0; fi
@@ -30,7 +65,7 @@ cleanup() {
 }
 
 fetch() {
-    curl -q -fsSL --proto '=https' --proto-redir '=https' \
+    curl -q -fSL --proto '=https' --proto-redir '=https' \
         --connect-timeout 10 --max-time 300 \
         --retry 3 --retry-delay 1 --retry-connrefused "$@"
 }
@@ -90,7 +125,7 @@ pick_tag() {
         tag_ok "$TAG" || die "invalid CNMPLAYER_VERSION '$TAG': expected a tag such as v0.7.5"
         return
     fi
-    _url=$(fetch -I -o /dev/null -w '%{url_effective}' "$BASE/latest") \
+    _url=$(fetch -sI -o /dev/null -w '%{url_effective}' "$BASE/latest") \
         || die "failed to resolve the latest release"
     case "$_url" in
         "$BASE"/tag/*) TAG=${_url#"$BASE"/tag/} ;;
@@ -151,17 +186,21 @@ install_release() {
     ASSET=CNMPlayer_${TAG}_${OS}_${ARCH}.${EXT}
     _sum=$STAGE/SHA256SUMS
     _arc=$STAGE/$ASSET
-    fetch -o "$_sum" "$BASE/download/$TAG/SHA256SUMS" || die "failed to download SHA256SUMS for $TAG"
+    fetch -s -o "$_sum" "$BASE/download/$TAG/SHA256SUMS" || die "failed to download SHA256SUMS for $TAG"
     _want=$(awk -v n="$ASSET" '$2 == n || $2 == ("*" n) {print (NF == 2 ? $1 : "invalid")}' "$_sum") || die "cannot parse SHA256SUMS"
     [ "$(printf '%s\n' "$_want" | awk 'NF {c++} END {print c+0}')" -eq 1 ] \
         || die "SHA256SUMS must list exactly one $ASSET"
     printf '%s\n' "$_want" | grep -Eq '^[0-9a-fA-F]{64}$' \
         || die "SHA256SUMS has an invalid SHA-256 for $ASSET"
     _want=$(printf '%s\n' "$_want" | tr '[:upper:]' '[:lower:]')
-    fetch -o "$_arc" "$BASE/download/$TAG/$ASSET" || die "failed to download $ASSET"
+    progress 2 100
+    progress 3
+    transfer -o "$_arc" "$BASE/download/$TAG/$ASSET" || die "failed to download $ASSET"
     [ -s "$_arc" ] || die "downloaded archive is empty: $ASSET"
+    progress 4 0
     _got=$(sha_of "$_arc") || die "cannot hash downloaded archive"
     [ "$_got" = "$_want" ] || die "checksum mismatch for $ASSET"
+    progress 4 25
     _members=$(tar -t"$TMODE"f "$_arc") || die "cannot list archive"
     _listing=$(tar -tv"$TMODE"f "$_arc") || die "cannot inspect archive members"
     if printf '%s\n' "$_listing" | grep -qv '^-'; then die "archive contains a non-regular member"; fi
@@ -170,11 +209,13 @@ install_release() {
     for _f in cnmplayer LICENSE THIRD_PARTY_NOTICES.md; do
         printf '%s\n' "$_members" | grep -Fxq "$_f" || die "archive is missing $_f"
     done
+    progress 4 50
     tar -x"$TMODE"f "$_arc" -C "$STAGE" cnmplayer LICENSE THIRD_PARTY_NOTICES.md \
         || die "cannot extract $ASSET"
     for _f in cnmplayer LICENSE THIRD_PARTY_NOTICES.md; do
         [ -f "$STAGE/$_f" ] && [ ! -L "$STAGE/$_f" ] && [ -s "$STAGE/$_f" ] || die "invalid or empty archive member: $_f"
     done
+    progress 4 75
     chmod 755 "$STAGE/cnmplayer" || die "cannot make binary executable"
     _bin=$(sha_of "$STAGE/cnmplayer") || die "cannot hash installed binary"
     rm -f "$_sum" "$_arc"
@@ -188,9 +229,8 @@ install_release() {
 commit() {
     _target=.cnmplayer/${STAGE##*/}/cnmplayer
     if [ -n "$OLD_DIR" ]; then
-        TMPLINK=$(mktemp "$PRIV/.link.XXXXXX") || die "cannot stage launcher"
-        rm -f "$TMPLINK"
-        ln -s "$_target" "$TMPLINK" || die "cannot create launcher"
+        LINK_DIR=$(mktemp -d "$PRIV/.link.XXXXXX") || die "cannot stage launcher"
+        ln -s "$_target" "$LINK_DIR/cnmplayer" || die "cannot create launcher"
         # Recheck the original bytes, not just the new receipt/binary pair.
         existing_hashes
         if [ "$_receipt_hash" != "$OLD_RECEIPT_HASH" ] || [ "$_binary_hash" != "$OLD_BINARY_HASH" ]; then
@@ -198,12 +238,21 @@ commit() {
         fi
         [ "$(readlink "$LAUNCHER" 2>/dev/null || true)" = "$OLD_LINK" ] || die "launcher changed while installing"
         KEEP=1
-        mv -f "$TMPLINK" "$LAUNCHER" || { KEEP=0; die "cannot switch launcher"; }
-        TMPLINK=
+        # Use the parent as the destination. A directory that replaces the
+        # launcher during mv must collide, not receive the staged link.
+        mv -f "$LINK_DIR/cnmplayer" "$INSTALL_DIR/" || { KEEP=0; die "cannot switch launcher"; }
     else
         KEEP=1
-        ln -s "$_target" "$LAUNCHER" || { KEEP=0; die "refusing to replace a file that appeared at $LAUNCHER"; }
+        # The target basename is cnmplayer. Name its parent as the destination so
+        # a late directory at $LAUNCHER is a collision, not a directory to enter.
+        ln -s "$_target" "$INSTALL_DIR/" || { KEEP=0; die "refusing to replace a file that appeared at $LAUNCHER"; }
     fi
+    # Never retire the old version unless the launcher points at this one.
+    if [ "$(readlink "$LAUNCHER" 2>/dev/null || true)" != "$_target" ]; then
+        if [ -n "$LINK_DIR" ] && [ -L "$LINK_DIR/cnmplayer" ]; then KEEP=0; fi
+        die "launcher changed during switch"
+    fi
+    progress 5 50
     ACTIVE_DIR=$STAGE
     STAGE=
     if [ -n "$OLD_DIR" ] && [ "$OLD_DIR" != "$ACTIVE_DIR" ]; then
@@ -213,6 +262,100 @@ commit() {
         rmdir "$OLD_DIR" 2>/dev/null || true
     fi
 }
+
+# Match the playback/navigation glyphs, not just an installed family name.
+font_status() {
+    if [ "$OS" = linux ]; then
+        _families=$(fc-list -f '%{family}\n' ':charset=f004 f00c f019 f01e f048 f04b f04c f051 f074 f08a f08f f0b6') || return 1
+        if printf '%s\n' "$_families" | grep -Eiq 'Nerd ?Font|NF[MP]?([, -]|$)'; then
+            printf 'present\n'
+        else
+            printf 'missing\n'
+        fi
+    else
+        osascript -l JavaScript <<'JXA'
+function run() {
+    ObjC.import('AppKit')
+    const faces = ObjC.deepUnwrap($.NSFontManager.sharedFontManager.availableFonts)
+    if (!faces.length) return 'unknown'
+    const icons = [0xf004, 0xf00c, 0xf019, 0xf01e, 0xf048, 0xf04b, 0xf04c, 0xf051, 0xf074, 0xf08a, 0xf08f, 0xf0b6]
+    return faces.some(name => {
+        if (!/NerdFont|NF[MP]?(-|$)/i.test(name)) return false
+        const chars = $.NSFont.fontWithNameSize(name, 12).coveredCharacterSet
+        return icons.every(code => chars.characterIsMember(code))
+    }) ? 'present' : 'missing'
+}
+JXA
+    fi
+}
+
+# The player is already active. Keep font staging and cleanup independent of it.
+install_font() (
+    _mode=${CNMPLAYER_FONT:-auto}
+    case "$_mode" in
+        never) say 'Nerd Font: skipped (CNMPLAYER_FONT=never).' ; return 0 ;;
+        auto|always) ;;
+        *) say 'Warning: expected CNMPLAYER_FONT=auto, always or never. Skipping font.'; return 0 ;;
+    esac
+    if [ -n "${SSH_TTY:-}${SSH_CONNECTION:-}${SSH_CLIENT:-}${WSL_INTEROP:-}${WSL_DISTRO_NAME:-}" ]; then
+        say 'Nerd Font: remote session or WSL. Install and select a Nerd Font on the machine running your terminal.'
+        return 0
+    fi
+    _status=$(font_status 2>/dev/null) || _status=unknown
+    case "$_status" in
+        present) say 'Nerd Font: compatible font already installed. Skipping download.'; return 0 ;;
+        missing) ;;
+        *) say 'Warning: could not check installed fonts. Select a Nerd Font in your terminal if icons are missing.'; return 0 ;;
+    esac
+
+    _name='JetBrainsMono Nerd Font Mono'
+    _file=JetBrainsMonoNerdFontMono-Regular.ttf
+    _url='https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/JetBrainsMono/Ligatures/JetBrainsMonoNerdFontMono-Regular.ttf'
+    _sha=f2a5ea6cfab397445ffab00c0370927b66d61e560a05db5db271b42006381c1a
+    if [ "$OS" = linux ] && [ -n "${XDG_DATA_HOME:-}" ]; then
+        _dir=$XDG_DATA_HOME/fonts
+    elif [ -z "${HOME:-}" ]; then
+        return 1
+    elif [ "$OS" = macos ]; then
+        _dir=$HOME/Library/Fonts
+    else
+        _dir=$HOME/.local/share/fonts
+    fi
+    case "$_dir" in /*) ;; *) return 1 ;; esac
+    if [ -e "$_dir/$_file" ] || [ -L "$_dir/$_file" ]; then
+        say "Nerd Font: leaving existing $_dir/$_file untouched. Check your terminal font settings."
+        return 0
+    fi
+    if [ "$_mode" = auto ]; then
+        # stdin carries the installer itself under curl | sh. Never read an answer from it.
+        if ! [ -t 2 ] || ! ( : </dev/tty ) 2>/dev/null; then
+            say 'Nerd Font: no interactive terminal. Skipping font (set CNMPLAYER_FONT=always to opt in).'
+            return 0
+        fi
+        printf 'No compatible Nerd Font found. Install %s Regular for this user (2.6 MB)? [y/N] ' "$_name" >&2
+        IFS= read -r _answer </dev/tty || _answer=''
+        case "$_answer" in [yY]|[yY][eE][sS]) ;; *) say 'Nerd Font: skipped.'; return 0 ;; esac
+    fi
+
+    mkdir -p "$_dir" || return 1
+    _tmp=$(mktemp -d "$_dir/.cnmplayer-font.XXXXXX") || return 1
+    trap 'rm -f "$_tmp/$_file"; rmdir "$_tmp"' EXIT
+    transfer --max-time 60 --retry 1 -o "$_tmp/$_file" "$_url" || return 1
+    _actual=$(sha_of "$_tmp/$_file") || return 1
+    if [ "$_actual" != "$_sha" ]; then
+        say 'Warning: Nerd Font checksum mismatch.'
+        return 1
+    fi
+    # A new file, directory or symlink with this basename must win the race.
+    chmod 644 "$_tmp/$_file" || return 1
+    ln "$_tmp/$_file" "$_dir/" || return 1
+    if [ "$OS" = linux ] && command -v fc-cache >/dev/null 2>&1; then
+        # A same-second install can leave a previously empty cache marked valid.
+        fc-cache -f "$_dir" || say 'Warning: could not refresh the font cache. Try fc-cache -f before reopening your terminal.'
+    fi
+    say "Installed $_name Regular. Reopen your terminal and select '$_name' in its font settings."
+    say 'This shared user font is kept when you uninstall CNMPlayer.'
+)
 
 summary() {
     say "Installed CNMPlayer $TAG ($OS/$ARCH)"
@@ -224,11 +367,19 @@ summary() {
     _winner=$(command -v cnmplayer 2>/dev/null || true)
     if [ -n "$_winner" ] && [ "$_winner" != "$LAUNCHER" ]; then
         say "Warning: 'cnmplayer' resolves first to $_winner, not the launcher above."
-    elif [ -z "$_winner" ]; then
-        _q=$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")
-        say "PATH hint: add this directory before other entries in PATH, for example:"
-        say "  export PATH='$_q':\"\$PATH\""
     fi
+    case "$INSTALL_DIR" in
+        *:*)
+            _q=$(printf '%s' "$LAUNCHER" | sed "s/'/'\\\\''/g")
+            say "This directory contains ':' and cannot be a single PATH entry. Run directly:"
+            say "  '$_q'" ;;
+        *)
+            if [ -z "$_winner" ]; then
+                _q=$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")
+                say "PATH hint: add this directory before other entries in PATH, for example:"
+                say "  export PATH='$_q':\"\$PATH\""
+            fi ;;
+    esac
     if [ "$OS" = linux ]; then
         say "Runtime hint: GNU/Linux packages require glibc and the native libraries below."
         say "Typical packages: alsa-lib, chafa, glib2, openssl, pipewire."
@@ -241,22 +392,36 @@ main() {
     [ "$#" -eq 0 ] || die "this installer takes no arguments; use CNMPLAYER_VERSION and CNMPLAYER_INSTALL_DIR"
     trap cleanup EXIT
     trap 'exit 130' HUP INT TERM
+    progress 1 0
     for _c in curl tar mktemp readlink uname sed awk grep tr; do
         command -v "$_c" >/dev/null 2>&1 || die "required command not found: $_c"
     done
     if command -v sha256sum >/dev/null 2>&1; then SHA_KIND=sha256sum
     elif command -v shasum >/dev/null 2>&1; then SHA_KIND=shasum
     else die "need sha256sum or shasum to verify the release"; fi
+    progress 1 33
     platform
+    progress 1 67
     setup
     owner
     [ -d "$PRIV" ] || mkdir -m 700 "$PRIV" || die "cannot create private directory: $PRIV"
     [ -w "$PRIV" ] || die "private directory is not writable: $PRIV"
+    progress 1 100
+    progress 2 0
     pick_tag
+    progress 2 50
     STAGE=$(mktemp -d "$PRIV/version.XXXXXX") || die "cannot create version directory in $PRIV"
     install_release
+    progress 4 100
+    progress 5 0
     commit
+    progress 5 100
+    progress 6
+    install_font >&2 || say 'Warning: optional font installation failed. Select a Nerd Font manually in your terminal.' >&2
     summary
 }
 
-main "$@"
+# A shell reading a pipe must see the closing brace before it can run main.
+{
+    main "$@"
+}

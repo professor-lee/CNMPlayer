@@ -59,7 +59,11 @@ function Invoke-RestMethod {
 function Get-ReleaseResponse([uri]$Uri) {
     $url = $Uri.AbsoluteUri
     [void]$script:Uris.Add($url)
-    if ($script:NativeMode) {
+    if ($url -ceq 'https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/JetBrainsMono/Ligatures/JetBrainsMonoNerdFontMono-Regular.ttf') {
+        $file = Join-Path $script:Fixtures 'font.ttf'
+        if (-not (Test-Path -LiteralPath $file)) { throw 'stub: HTTP 404 font' }
+    }
+    elseif ($script:NativeMode) {
         $base = 'https://github.com/professor-lee/CNMPlayer/releases/download/' + $script:Native.Tag + '/'
         if ($url -ceq ($base + 'SHA256SUMS')) { $file = $script:Native.Sums }
         elseif ($url -ceq ($base + $script:Native.Name)) { $file = $script:Native.Archive }
@@ -97,8 +101,13 @@ function Test-Case($Name, [scriptblock]$Body) {
     $root = Join-Path ([System.IO.Path]::GetTempPath()) ('cnmplayer-powershell-test-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $root | Out-Null
     $savedPath = $env:PATH
+    $savedVersion = $env:CNMPLAYER_VERSION
+    $savedDir = $env:CNMPLAYER_INSTALL_DIR
+    $savedLocalAppData = $env:LOCALAPPDATA
+    $savedFont = $env:CNMPLAYER_FONT
     $script:UserPath = ''
     try {
+        $env:CNMPLAYER_FONT = 'never'
         & $Body $root
         Write-Host "PASS  $Name"
     }
@@ -109,6 +118,10 @@ function Test-Case($Name, [scriptblock]$Body) {
     }
     finally {
         $env:PATH = $savedPath
+        $env:CNMPLAYER_VERSION = $savedVersion
+        $env:CNMPLAYER_INSTALL_DIR = $savedDir
+        $env:LOCALAPPDATA = $savedLocalAppData
+        $env:CNMPLAYER_FONT = $savedFont
         $script:NativeMode = $false
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -428,6 +441,42 @@ Test-Case 'reinstall upgrades in place through the same command' {
     Assert-Contains ([System.IO.File]::ReadAllText((Join-Path $dir 'cnmplayer.exe'))) 'binary v1.3.0 amd64' 'upgraded binary'
 }
 
+Test-Case 'backup cleanup failure warns but still registers the upgrade under Stop' {
+    param($root)
+    Init $root
+    Add-Release 'v1.2.3' 'amd64' | Out-Null
+    Add-Release 'v1.3.0' 'amd64' | Out-Null
+    $dir = Join-Path $root 'install'
+    $env:CNMPLAYER_INSTALL_DIR = $dir
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    Invoke-CNMPlayerInstaller | Out-Null
+
+    # A late file keeps the validated backup nonempty on both Windows and Unix.
+    $originalState = ${function:Get-InstallState}
+    function Get-InstallState($Directory) {
+        & $originalState $Directory
+        if ((Split-Path -Leaf $Directory) -like '.cnmplayer-backup-*') {
+            [IO.File]::WriteAllText((Join-Path $Directory 'note.txt'), 'keep')
+        }
+    }
+    $env:PATH = $savedPath
+    $script:UserPath = ''
+    $env:CNMPLAYER_VERSION = 'v1.3.0'
+    $WarningPreference = 'Stop'
+    # Inspect the original warning, not a file formatted to the host's output width.
+    $records = @(Invoke-CNMPlayerInstaller 3>&1)
+    $warnings = @($records | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+    $result = $records | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] }
+    $backup = Get-ChildItem -LiteralPath $root -Force -Directory -Filter '.cnmplayer-backup-*'
+    Assert-Equal 'keep' ([IO.File]::ReadAllText((Join-Path $backup.FullName 'note.txt'))) 'foreign file preserved'
+    Assert-Equal 1 $warnings.Count 'one backup cleanup warning'
+    Assert-Contains $warnings[0].Message $backup.FullName 'warning identifies backup'
+    Assert-Equal 'v1.3.0' (Get-Marker $dir).version 'new version active'
+    Assert-Equal 'cnmplayer' $result.StartCommand 'launch command returned'
+    Assert-Contains $env:PATH $dir 'session PATH registered'
+    Assert-Equal $dir $script:UserPath 'user PATH registered'
+}
+
 Test-Case 'checksum mismatch preserves the previous install' {
     param($root)
     Init $root
@@ -489,6 +538,33 @@ Test-Case 'SHA256SUMS must have exactly one exact-case entry before downloading 
     $uris = $script:Uris -join "`n"
     Assert-True ($uris -notmatch 'CNMPlayer_v1\.[567]\.0_windows_amd64\.zip') 'archive must not be downloaded without an exact checksum entry'
     Assert-Equal $before (Get-Hash (Join-Path $dir 'cnmplayer.exe')) 'binary preserved'
+}
+
+Test-Case 'malformed checksum rows cannot hide next to a valid row for the same file' {
+    param($root)
+    Init $root
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root 'install'
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    Add-Release 'v1.2.3' 'amd64' | Out-Null
+    $previous = Invoke-CNMPlayerInstaller
+    $before = Get-Hash $previous.BinaryPath
+    $env:CNMPLAYER_VERSION = 'v1.8.0'
+    $zip = Add-Release 'v1.8.0' 'amd64'
+    $name = [IO.Path]::GetFileName($zip)
+    $sums = Join-Path ([IO.Path]::GetDirectoryName($zip)) 'SHA256SUMS'
+    $valid = (Get-Hash $zip).ToUpperInvariant() + "`t*$name"
+    foreach ($bad in @("bad  $name", "short`t*$name", "$valid extra", "  $name", (('g' * 64) + "  $name"))) {
+        foreach ($text in @("$bad`n$valid", "$valid`n$bad", $bad)) {
+            [IO.File]::WriteAllText($sums, $text)
+            $script:Uris.Clear()
+            Assert-Throws { Invoke-CNMPlayerInstaller } 'SHA256SUMS' 'invalid or duplicated checksum'
+            Assert-Equal 1 $script:Uris.Count 'no archive download'
+            Assert-Equal $before (Get-Hash $previous.BinaryPath) 'prior binary preserved'
+            Assert-Equal 'v1.2.3' (Get-Marker $previous.InstallDir).version 'prior marker preserved'
+        }
+    }
+    [IO.File]::WriteAllText($sums, "bad  $name.other`n$valid`n")
+    Assert-Equal 'v1.8.0' (Invoke-CNMPlayerInstaller).Version 'only the exact file name counts'
 }
 
 Test-Case 'unowned files and mixed directories are refused without modification' {
@@ -593,6 +669,133 @@ Test-Case 'missing release archive leaves no install or staging directory' {
     Assert-Throws { Invoke-CNMPlayerInstaller } '404' 'missing archive'
     Assert-True (-not (Test-Path -LiteralPath $dir)) 'no install directory'
     Assert-Equal 0 @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -like '.cnmplayer-stage-*' }).Count 'staging cleaned up'
+}
+
+Test-Case 'auto asks once on missing font and installs only after explicit consent' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_FONT = $null
+    $font = Join-Path $script:Fixtures 'font.ttf'
+    [IO.File]::WriteAllText($font, 'fixture font')
+    $cnmFontHash = Get-Hash $font
+    $dest = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\JetBrainsMonoNerdFontMono-Regular.ttf'
+    $answers = [Collections.Queue]::new()
+    foreach ($answer in '', 'no', 'Y') { $answers.Enqueue($answer) }
+    function Read-FontAnswer { $answers.Dequeue() }
+    function Test-CompatibleFont { return $false }
+    function Register-UserFont($Path) { $script:RegisteredFont = $Path }
+    function Enable-UserFont($Path) { $script:EnabledFont = $Path }
+    foreach ($expected in 2, 1, 0) {
+        $result = Invoke-CNMPlayerInstaller
+        Assert-Equal $expected $answers.Count 'asked once'
+        Assert-Equal 'cnmplayer' $result.StartCommand 'launch command intact'
+        Assert-Equal ($expected -eq 0) (Test-Path -LiteralPath $dest) 'font requires consent'
+    }
+    Assert-Equal $dest $script:RegisteredFont 'registered for current user'
+    Assert-Equal $dest $script:EnabledFont 'activated for the current session'
+    Assert-Equal $cnmFontHash (Get-Hash $dest) 'installed font verified'
+    [IO.File]::WriteAllText($dest, 'other font')
+    $env:CNMPLAYER_FONT = 'always'
+    $result = Invoke-CNMPlayerInstaller
+    Assert-Equal 'other font' ([IO.File]::ReadAllText($dest)) 'existing user font preserved'
+    Assert-Equal 1 @($script:Uris -like '*.ttf').Count 'no duplicate download'
+    Assert-Equal 4 @(Get-ChildItem -LiteralPath $result.InstallDir -Force).Count 'font outside player uninstall list'
+}
+
+Test-Case 'font opt-out, remote, compatible and uncertain hosts never prompt or download' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $calls = New-Object Collections.ArrayList
+    function Test-RemoteTerminal { return $condition -eq 'remote' }
+    function Test-CompatibleFont {
+        [void]$calls.Add($condition)
+        if ($condition -eq 'uncertain') { throw 'no font enumeration' }
+        return $condition -eq 'compatible'
+    }
+    function Read-FontAnswer { [void]$calls.Add('asked'); 'y' }
+    $WarningPreference = 'Stop'
+    foreach ($condition in 'disabled', 'remote', 'compatible', 'uncertain') {
+        $env:CNMPLAYER_FONT = if ($condition -eq 'disabled') { 'never' } else { 'always' }
+        $result = Invoke-CNMPlayerInstaller
+        Assert-Equal 'v9.9.9' (Get-Marker $result.InstallDir).version 'player ready'
+    }
+    Assert-Equal 'compatible,uncertain' ($calls -join ',') 'only probe local fonts when enabled'
+    Assert-Equal 0 @($script:Uris -like '*.ttf').Count 'no font transfers'
+}
+
+Test-Case 'font download, hash and registration failures leave the player and PATH usable' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_FONT = 'always'
+    $WarningPreference = 'Stop'
+    function Test-CompatibleFont { return $false }
+    function Register-UserFont { throw 'registration denied' }
+    $font = Join-Path $script:Fixtures 'font.ttf'
+    foreach ($message in '404', 'checksum mismatch', 'registration denied') {
+        if ($message -eq 'checksum mismatch') { [IO.File]::WriteAllText($font, 'fixture font') }
+        if ($message -eq 'registration denied') { $cnmFontHash = Get-Hash $font }
+        $records = @(Invoke-CNMPlayerInstaller 3>&1)
+        $warnings = @($records | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+        $result = $records | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] }
+        Assert-Contains $warnings[0].Message $message 'specific font warning'
+        Assert-Equal 'cnmplayer' $result.StartCommand 'launch command'
+        Assert-Equal $result.InstallDir $script:UserPath 'PATH still registered'
+        Assert-Equal 'v9.9.9' (Get-Marker $result.InstallDir).version 'installed player usable'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Filter '*.ttf' -Recurse -Force).Count 'no partial font'
+    }
+}
+
+Test-Case 'redirected progress is ordered and does not leak into installer results' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $cnmLive = $false
+    $records = @(Invoke-CNMPlayerInstaller 6>&1)
+    $log = @($records | Where-Object { $_ -is [Management.Automation.InformationRecord] }) -join '|'
+    $result = @($records | Where-Object { $_ -isnot [Management.Automation.InformationRecord] })
+    Assert-Equal 1 $result.Count 'single result object'
+    Assert-Equal 'cnmplayer' $result[0].StartCommand 'preserved launch command'
+    Assert-Equal '123456' (([regex]::Matches($log, '\[(\d)/6\]') | ForEach-Object { $_.Groups[1].Value }) -join '') 'each phase logged once'
+    Assert-True (-not $log.Contains('100%')) 'no redraws in redirected output'
+}
+
+Test-Case 'download meter counts real bytes and never invents a total or completes a truncated file' {
+    param($root)
+    $buffer = [byte[]]::new(131072)
+    $buffer[65536] = 42
+    $saved = [Console]::Error
+    try {
+        foreach ($total in 131072, -1, 262144) {
+            $log = [IO.StringWriter]::new()
+            [Console]::SetError($log)
+            $source = [IO.MemoryStream]::new($buffer)
+            $dest = [IO.MemoryStream]::new()
+            try {
+                if ($total -gt $buffer.Length) {
+                    Assert-Throws { Copy-Download $source $dest $total } 'Incomplete download' 'short response'
+                    Assert-True (-not $log.ToString().Contains('100%')) 'no false completion'
+                }
+                else {
+                    Copy-Download $source $dest $total
+                    Assert-Equal $buffer.Length $dest.Length 'all bytes written'
+                    Assert-Equal 42 $dest.GetBuffer()[65536] 'second block retained'
+                    if ($total -gt 0) {
+                        Assert-Contains $log.ToString() '[==========----------]  50%' 'halfway bar'
+                        Assert-Contains $log.ToString() '100%' 'download complete'
+                    }
+                    else {
+                        Assert-Contains $log.ToString() '131072 bytes' 'unknown size byte count'
+                        Assert-True (-not $log.ToString().Contains('%')) 'unknown size has no percentage'
+                    }
+                }
+            }
+            finally { $source.Dispose(); $dest.Dispose(); $log.Dispose() }
+        }
+    }
+    finally { [Console]::SetError($saved) }
 }
 
 function Test-NativeArchive {

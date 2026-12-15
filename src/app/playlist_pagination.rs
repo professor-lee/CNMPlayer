@@ -6,6 +6,9 @@ use super::playlist::PlaylistPageFetchFuture;
 use super::playlist::PlaylistPageTask;
 use super::playlist::fetch_playlist_tracks_page;
 use crate::data::playback_session::PlaylistCursor;
+use cria::ApiResponse;
+use cria::PlaylistSnapshot;
+use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -15,17 +18,75 @@ pub(super) struct PlaylistPagination(Rc<RefCell<PaginationState>>);
 
 struct PaginationState {
     cursor: PlaylistCursor,
+    // 单独共享快照槽，续页任务不能持有包含它自身取消句柄的 PaginationState。
+    snapshot: Rc<OnceCell<PlaylistSnapshot>>,
     pending: Option<PlaylistPageFetchFuture>,
     attempted_offset: Option<usize>,
 }
 
+/// 已打开的歌单不再轮询详情。旧存档只有游标，首次续页时才补快照；
+/// 即使后续歌曲详情请求失败，也能用同一批 ID 重试该页。
+async fn page_snapshot(
+    slot: &OnceCell<PlaylistSnapshot>,
+    detail: impl Future<Output = anyhow::Result<ApiResponse>>,
+) -> Result<&PlaylistSnapshot, String> {
+    if let Some(snapshot) = slot.get() {
+        return Ok(snapshot);
+    }
+    let response = detail.await.map_err(|err| err.to_string())?;
+    let snapshot = PlaylistSnapshot::from_detail(&response).map_err(|err| err.to_string())?;
+    Ok(slot.get_or_init(|| snapshot))
+}
+
 impl PlaylistPagination {
-    pub(super) fn new(cursor: PlaylistCursor) -> Self {
+    pub(super) fn restore(cursor: PlaylistCursor) -> Self {
+        Self::new(cursor, OnceCell::new())
+    }
+
+    pub(super) fn opened(
+        source_id: String,
+        next_offset: usize,
+        snapshot: PlaylistSnapshot,
+    ) -> Self {
+        let total = snapshot.len();
+        Self::new(
+            PlaylistCursor {
+                source_id,
+                next_offset,
+                total_tracks: Some(total),
+                has_more: next_offset < total,
+            },
+            OnceCell::from(snapshot),
+        )
+    }
+
+    fn new(cursor: PlaylistCursor, snapshot: OnceCell<PlaylistSnapshot>) -> Self {
         Self(Rc::new(RefCell::new(PaginationState {
             cursor,
+            snapshot: Rc::new(snapshot),
             pending: None,
             attempted_offset: None,
         })))
+    }
+
+    /// 重开播放来源时沿用队列的游标和已有快照；从存档恢复的空槽可复用本次详情。
+    pub(super) fn reopen(&self, opened: &Self) -> Option<Self> {
+        if self.same_source(opened) {
+            return Some(self.clone());
+        }
+        let mut state = self.0.borrow_mut();
+        let opened = opened.0.borrow();
+        if state.cursor.source_id != opened.cursor.source_id {
+            return None;
+        }
+        if state.snapshot.get().is_none()
+            && let Some(snapshot) = opened.snapshot.get()
+        {
+            state.snapshot.get_or_init(|| snapshot.clone());
+            state.cursor.total_tracks = Some(snapshot.len());
+            state.cursor.has_more = state.cursor.next_offset < snapshot.len();
+        }
+        Some(self.clone())
     }
 
     pub(super) fn same_source(&self, other: &Self) -> bool {
@@ -58,19 +119,21 @@ impl PlaylistPagination {
         drop(state);
         self.request(api);
     }
-    pub(super) fn request(&self, api: ApiState) {
+
+    pub(super) fn request(&self, mut api: ApiState) {
         let mut state = self.0.borrow_mut();
         if state.pending.is_some() || !state.cursor.has_more {
             return;
         }
         state.attempted_offset = Some(state.cursor.next_offset);
         let wake = api.wake_signal();
-        let future = fetch_playlist_tracks_page(
-            api,
-            state.cursor.source_id.clone(),
-            state.cursor.next_offset,
-            state.cursor.total_tracks,
-        );
+        let slot = state.snapshot.clone();
+        let source_id = state.cursor.source_id.clone();
+        let offset = state.cursor.next_offset;
+        let future = async move {
+            let snapshot = page_snapshot(&slot, api.playlist_detail(&source_id)).await?;
+            fetch_playlist_tracks_page(&api, source_id, offset, snapshot).await
+        };
         let future: PlaylistPageTask = Box::pin(async move { Some(future.await) });
         state.pending = Some(spawn_shared(future, wake));
     }
@@ -86,6 +149,9 @@ impl PlaylistPagination {
             }
             state.cursor.next_offset = page.next_offset;
             state.cursor.has_more = page.has_more;
+            if let Some(snapshot) = state.snapshot.get() {
+                state.cursor.total_tracks = Some(snapshot.len());
+            }
         }
         Some(result)
     }

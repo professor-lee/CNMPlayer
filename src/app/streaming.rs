@@ -185,6 +185,8 @@ impl Drop for StreamingTempCleanup {
 pub(super) struct StreamingReader {
     state: Arc<StreamingState>,
     file: File,
+    // The writer has its own open file description. Only this reader moves this cursor.
+    position: u64,
 }
 
 #[derive(Default)]
@@ -630,7 +632,11 @@ impl StreamingReader {
             }
         })
         .detach();
-        Ok(Self { state, file })
+        Ok(Self {
+            state,
+            file,
+            position: 0,
+        })
     }
 
     fn wait_for_position(&self, pos: u64, reading: bool) -> std::io::Result<()> {
@@ -667,17 +673,18 @@ impl Read for StreamingReader {
         if buf.is_empty() {
             return Ok(0);
         }
-        let pos = self.file.stream_position()?;
-        self.wait_for_position(pos, true)?;
+        self.wait_for_position(self.position, true)?;
         // A write may be in flight beyond the published prefix. Limit reads to
         // that prefix, rather than relying on the file's physical length.
         let available = self
             .state
             .downloaded
             .load(Ordering::SeqCst)
-            .saturating_sub(pos);
+            .saturating_sub(self.position);
         let len = available.min(buf.len() as u64) as usize;
-        self.file.read(&mut buf[..len])
+        let read = self.file.read(&mut buf[..len])?;
+        self.position += read as u64;
+        Ok(read)
     }
 }
 
@@ -689,10 +696,13 @@ impl Seek for StreamingReader {
                 self.wait_for_position(self.total(), true)?;
                 checked_seek(self.total(), offset)?
             }
-            SeekFrom::Current(offset) => checked_seek(self.file.stream_position()?, offset)?,
+            SeekFrom::Current(offset) => checked_seek(self.position, offset)?,
         };
         self.wait_for_position(new_pos, false)?;
-        self.file.seek(SeekFrom::Start(new_pos))
+        if self.position != new_pos {
+            self.position = self.file.seek(SeekFrom::Start(new_pos))?;
+        }
+        Ok(self.position)
     }
 }
 
