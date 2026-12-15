@@ -384,6 +384,7 @@ esac
 
     def test_piped_installer_reads_consent_from_terminal_only(self):
         dest = self.font_host()
+        self.env['TERM'] = 'xterm'
         archive = self.fixture()
         for answer, accepted in [(b'\n', False), (b'n\n', False), (b'y\n', True)]:
             with self.subTest(answer=answer):
@@ -402,6 +403,9 @@ esac
                     os.close(master)
                 self.assertEqual(result.returncode, 0, output)
                 self.assertIn(b'[y/N]', output)
+                self.assertIn(b'[==========----------]  50%', output)
+                self.assertIn(b'[====================] 100%', output)
+                self.assertIn(b'[6/6] Installing Nerd Font', output)
                 self.assertEqual(dest.exists(), accepted)
                 self.assertEqual(FONT in (self.home / 'requests').read_text(), accepted)
                 self.installed(archive)
@@ -442,6 +446,19 @@ case "$1" in *.ttf) printf foreign > "$target";; esac
         self.assertEqual((self.home / 'requests').read_text().count(FONT), 1)
         self.assertFalse((self.home / 'cache-dir').exists())
         self.assertFalse(dest.is_relative_to(self.installed(archive)))
+
+    def test_redirected_progress_and_early_failure(self):
+        self.fake_host()
+        archive = self.fixture()
+        result = self.install()
+        self.assertEqual(re.findall(r'^\[(\d)/6\]', result.stderr, re.M), list('123456'))
+        self.assertNotIn('/6]', result.stdout)
+        self.assertNotIn('100%', result.stderr)
+        archive.write_bytes(b'corrupt')
+        result = self.install(False)
+        self.assertIn('[4/6]', result.stderr)
+        self.assertNotIn('[5/6]', result.stderr)
+        self.assertNotIn('[6/6]', result.stderr)
 
     def test_hosted_pipeline_installs_the_matching_release(self):
         self.fake_host()

@@ -51,6 +51,57 @@
         catch { Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop }
     }
 
+    $cnmLive = $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsErrorRedirected -and $env:TERM -ne 'dumb'
+    $cnmSteps = @(
+        'Checking environment'
+        'Resolving release'
+        'Downloading CNMPlayer'
+        'Verifying & extracting'
+        'Installing CNMPlayer'
+        'Installing Nerd Font'
+    )
+
+    function Write-InstallProgress([int]$Step, [int]$Percent = -1) {
+        $label = '[{0}/6] {1}' -f $Step, $cnmSteps[$Step - 1]
+        if (-not $cnmLive -or $Percent -lt 0) {
+            if ($Percent -le 0) { Write-Host $label }
+            return
+        }
+        Write-ProgressBar $label $Percent
+    }
+
+    function Write-ProgressBar([string]$Label, [int]$Percent) {
+        $cells = [int][Math]::Floor($Percent / 5)
+        $bar = ('=' * $cells) + ('-' * (20 - $cells))
+        [Console]::Error.Write(([char]13).ToString() + ('{0,-29} [{1}] {2,3}%' -f $Label, $bar, $Percent))
+        if ($Percent -eq 100) { [Console]::Error.WriteLine() }
+    }
+
+    function Copy-Download($Source, $Destination, [long]$Length) {
+        $buffer = [byte[]]::new(65536)
+        $previous = -1
+        while (($count = $Source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $Destination.Write($buffer, 0, $count)
+            if ($Length -gt 0) {
+                $percent = [int][Math]::Floor(100.0 * $Destination.Position / $Length)
+                if ($percent -ne $previous -and $percent -lt 100) {
+                    Write-ProgressBar '  Downloading' $percent
+                    $previous = $percent
+                }
+            }
+            else {
+                $kib = [Math]::Floor($Destination.Position / 1KB)
+                if ($previous -lt 0 -or $kib -ge $previous + 256) {
+                    [Console]::Error.Write(("`r  Downloading ... {0} KiB" -f $kib))
+                    $previous = $kib
+                }
+            }
+        }
+        if ($Length -gt 0 -and $Destination.Position -ne $Length) { throw 'Incomplete download.' }
+        if ($Length -gt 0) { Write-ProgressBar '  Downloading' 100 }
+        else { [Console]::Error.WriteLine(("`r  Downloaded {0} bytes          " -f $Destination.Position)) }
+    }
+
     function Get-PlatformSnapshot {
         $osArchitecture = $null
         try { $osArchitecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch { $osArchitecture = $null }
@@ -130,7 +181,7 @@
         $request.GetResponse()
     }
 
-    function Save-ReleaseAsset([uri]$Uri, $OutFile) {
+    function Save-ReleaseAsset([uri]$Uri, $OutFile, [switch]$ShowProgress) {
         for ($hop = 0; $hop -le 5; $hop++) {
             if ($Uri.Scheme -ne 'https') { throw 'Refusing a non-HTTPS release download.' }
             $response = Get-ReleaseResponse $Uri
@@ -144,7 +195,12 @@
                 }
                 if ($status -ne 200) { throw "Release download failed (HTTP $status)." }
                 $file = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
-                try { $response.GetResponseStream().CopyTo($file) } finally { $file.Dispose() }
+                try {
+                    $stream = $response.GetResponseStream()
+                    if ($ShowProgress -and $cnmLive) { Copy-Download $stream $file $response.ContentLength }
+                    else { $stream.CopyTo($file) }
+                }
+                finally { $file.Dispose() }
                 return
             }
             finally { $response.Dispose() }
@@ -180,6 +236,7 @@
                 }
                 if ($entry.Length -le 0) { throw "Release archive entry '$($entry.FullName)' is empty. Nothing was installed." }
             }
+            Write-InstallProgress 4 50
             foreach ($name in $cnmFiles) {
                 $candidates = @($entries | Where-Object { $_.FullName -ceq $name })
                 if ($candidates.Count -ne 1) { throw "Release archive must contain exactly one '$name'. Nothing was installed." }
@@ -425,7 +482,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
         }
 
         $file = Join-Path $Stage $name
-        Save-ReleaseAsset 'https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/JetBrainsMono/Ligatures/JetBrainsMonoNerdFontMono-Regular.ttf' $file
+        Save-ReleaseAsset 'https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/JetBrainsMono/Ligatures/JetBrainsMonoNerdFontMono-Regular.ttf' $file -ShowProgress
         if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $cnmFontHash) { throw 'Nerd Font checksum mismatch.' }
         [void][IO.Directory]::CreateDirectory($dir)
         [IO.File]::Copy($file, $dest, $false)
@@ -438,10 +495,16 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
     }
 
     function Invoke-CNMPlayerInstaller {
+        Write-InstallProgress 1 0
         $architecture = Resolve-TargetArchitecture (Get-PlatformSnapshot)
+        Write-InstallProgress 1 33
         $installDir = Get-InstallDirectory
+        Write-InstallProgress 1 67
         $null = Get-InstallState $installDir
+        Write-InstallProgress 1 100
+        Write-InstallProgress 2 0
         $tag = Resolve-ReleaseTag
+        Write-InstallProgress 2 50
 
         $parent = [System.IO.Path]::GetDirectoryName($installDir)
         if ([string]::IsNullOrWhiteSpace($parent)) { $parent = [System.IO.Path]::GetPathRoot($installDir) }
@@ -456,21 +519,29 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
             $sumsPath = Join-Path $stage 'SHA256SUMS'
             Save-ReleaseAsset ($baseUri + '/SHA256SUMS') $sumsPath
             $expectedHash = Get-ExpectedArchiveHash $sumsPath $archiveName
+            Write-InstallProgress 2 100
 
             $archivePath = Join-Path $stage $archiveName
-            Save-ReleaseAsset ($baseUri + '/' + $archiveName) $archivePath
+            Write-InstallProgress 3
+            Save-ReleaseAsset ($baseUri + '/' + $archiveName) $archivePath -ShowProgress
+            Write-InstallProgress 4 0
             $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualHash -cne $expectedHash) {
                 throw "Checksum mismatch for $archiveName (expected $expectedHash, got $actualHash). Nothing was installed."
             }
 
+            Write-InstallProgress 4 25
             $payload = Join-Path $stage 'payload'
             New-Item -ItemType Directory -Path $payload | Out-Null
             Expand-ReleaseArchive $archivePath $payload
+            Write-InstallProgress 4 75
             Write-InstallMarker $payload $tag $architecture
+            Write-InstallProgress 4 100
 
+            Write-InstallProgress 5 0
             $state = Get-InstallState $installDir
             Move-InstallTree $payload $installDir $parent ($state -ne 'missing')
+            Write-InstallProgress 5 50
 
             $binaryPath = Join-Path $installDir 'cnmplayer.exe'
             $startCommand = 'cnmplayer'
@@ -478,6 +549,8 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
                 $escaped = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($binaryPath)
                 $startCommand = "& '$escaped'"
             }
+            Write-InstallProgress 5 100
+            Write-InstallProgress 6
             try { Install-OptionalFont $stage }
             catch { Write-Warning "Optional font setup failed. Select a Nerd Font manually in your terminal. $($_.Exception.Message)" -WarningAction Continue }
             [pscustomobject]@{
@@ -495,7 +568,11 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
     }
 
     if ($MyInvocation.InvocationName -ne '.') {
-        $result = Invoke-CNMPlayerInstaller
+        try { $result = Invoke-CNMPlayerInstaller }
+        catch {
+            if ($cnmLive) { [Console]::Error.WriteLine() }
+            throw
+        }
         Write-Host ("Installed CNMPlayer {0} ({1}) to {2}" -f $result.Version, $result.Architecture, $result.InstallDir)
         foreach ($name in $cnmFiles) { Write-Host ('  ' + (Join-Path $result.InstallDir $name)) }
         Write-Host ('  ' + (Join-Path $result.InstallDir $cnmMarker))

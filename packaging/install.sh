@@ -12,7 +12,40 @@ REPO=professor-lee/CNMPlayer
 BASE=https://github.com/$REPO/releases
 STAGE='' LINK_DIR='' OLD_DIR='' OLD_LINK='' KEEP=0
 
-die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+# Keep the summary on stdout and all progress on stderr, including curl's own
+# byte-based meter. A transfer with no known length gets its moving indicator.
+LIVE=0
+if [ -t 2 ] && [ "${TERM:-}" != dumb ]; then LIVE=1; fi
+
+progress() {
+    case $1 in
+        1) _label='Checking environment' ;;
+        2) _label='Resolving release' ;;
+        3) _label='Downloading CNMPlayer' ;;
+        4) _label='Verifying & extracting' ;;
+        5) _label='Installing CNMPlayer' ;;
+        6) _label='Installing Nerd Font' ;;
+    esac
+    if [ "$#" -eq 1 ] || [ "$LIVE" = 0 ]; then
+        if [ "${2:-0}" -eq 0 ]; then printf '[%s/6] %s\n' "$1" "$_label" >&2; fi
+        return 0
+    fi
+    _cells=$(( $2 / 5 ))
+    printf '\r[%s/6] %-23s [%.*s%.*s] %3d%%' "$1" "$_label" \
+        "$_cells" '====================' "$((20 - _cells))" '--------------------' "$2" >&2
+    if [ "$2" = 100 ]; then printf '\n' >&2; fi
+}
+
+transfer() {
+    if [ "$LIVE" = 1 ]; then fetch --progress-bar "$@"
+    else fetch -s "$@"; fi
+}
+
+die() {
+    if [ "$LIVE" = 1 ]; then printf '\n' >&2; fi
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
 say() { printf '%s\n' "$*"; }
 
 cleanup() {
@@ -32,7 +65,7 @@ cleanup() {
 }
 
 fetch() {
-    curl -q -fsSL --proto '=https' --proto-redir '=https' \
+    curl -q -fSL --proto '=https' --proto-redir '=https' \
         --connect-timeout 10 --max-time 300 \
         --retry 3 --retry-delay 1 --retry-connrefused "$@"
 }
@@ -92,7 +125,7 @@ pick_tag() {
         tag_ok "$TAG" || die "invalid CNMPLAYER_VERSION '$TAG': expected a tag such as v0.7.5"
         return
     fi
-    _url=$(fetch -I -o /dev/null -w '%{url_effective}' "$BASE/latest") \
+    _url=$(fetch -sI -o /dev/null -w '%{url_effective}' "$BASE/latest") \
         || die "failed to resolve the latest release"
     case "$_url" in
         "$BASE"/tag/*) TAG=${_url#"$BASE"/tag/} ;;
@@ -153,17 +186,21 @@ install_release() {
     ASSET=CNMPlayer_${TAG}_${OS}_${ARCH}.${EXT}
     _sum=$STAGE/SHA256SUMS
     _arc=$STAGE/$ASSET
-    fetch -o "$_sum" "$BASE/download/$TAG/SHA256SUMS" || die "failed to download SHA256SUMS for $TAG"
+    fetch -s -o "$_sum" "$BASE/download/$TAG/SHA256SUMS" || die "failed to download SHA256SUMS for $TAG"
     _want=$(awk -v n="$ASSET" '$2 == n || $2 == ("*" n) {print (NF == 2 ? $1 : "invalid")}' "$_sum") || die "cannot parse SHA256SUMS"
     [ "$(printf '%s\n' "$_want" | awk 'NF {c++} END {print c+0}')" -eq 1 ] \
         || die "SHA256SUMS must list exactly one $ASSET"
     printf '%s\n' "$_want" | grep -Eq '^[0-9a-fA-F]{64}$' \
         || die "SHA256SUMS has an invalid SHA-256 for $ASSET"
     _want=$(printf '%s\n' "$_want" | tr '[:upper:]' '[:lower:]')
-    fetch -o "$_arc" "$BASE/download/$TAG/$ASSET" || die "failed to download $ASSET"
+    progress 2 100
+    progress 3
+    transfer -o "$_arc" "$BASE/download/$TAG/$ASSET" || die "failed to download $ASSET"
     [ -s "$_arc" ] || die "downloaded archive is empty: $ASSET"
+    progress 4 0
     _got=$(sha_of "$_arc") || die "cannot hash downloaded archive"
     [ "$_got" = "$_want" ] || die "checksum mismatch for $ASSET"
+    progress 4 25
     _members=$(tar -t"$TMODE"f "$_arc") || die "cannot list archive"
     _listing=$(tar -tv"$TMODE"f "$_arc") || die "cannot inspect archive members"
     if printf '%s\n' "$_listing" | grep -qv '^-'; then die "archive contains a non-regular member"; fi
@@ -172,11 +209,13 @@ install_release() {
     for _f in cnmplayer LICENSE THIRD_PARTY_NOTICES.md; do
         printf '%s\n' "$_members" | grep -Fxq "$_f" || die "archive is missing $_f"
     done
+    progress 4 50
     tar -x"$TMODE"f "$_arc" -C "$STAGE" cnmplayer LICENSE THIRD_PARTY_NOTICES.md \
         || die "cannot extract $ASSET"
     for _f in cnmplayer LICENSE THIRD_PARTY_NOTICES.md; do
         [ -f "$STAGE/$_f" ] && [ ! -L "$STAGE/$_f" ] && [ -s "$STAGE/$_f" ] || die "invalid or empty archive member: $_f"
     done
+    progress 4 75
     chmod 755 "$STAGE/cnmplayer" || die "cannot make binary executable"
     _bin=$(sha_of "$STAGE/cnmplayer") || die "cannot hash installed binary"
     rm -f "$_sum" "$_arc"
@@ -213,6 +252,7 @@ commit() {
         if [ -n "$LINK_DIR" ] && [ -L "$LINK_DIR/cnmplayer" ]; then KEEP=0; fi
         die "launcher changed during switch"
     fi
+    progress 5 50
     ACTIVE_DIR=$STAGE
     STAGE=
     if [ -n "$OLD_DIR" ] && [ "$OLD_DIR" != "$ACTIVE_DIR" ]; then
@@ -300,7 +340,7 @@ install_font() (
     mkdir -p "$_dir" || return 1
     _tmp=$(mktemp -d "$_dir/.cnmplayer-font.XXXXXX") || return 1
     trap 'rm -f "$_tmp/$_file"; rmdir "$_tmp"' EXIT
-    fetch --max-time 60 --retry 1 -o "$_tmp/$_file" "$_url" || return 1
+    transfer --max-time 60 --retry 1 -o "$_tmp/$_file" "$_url" || return 1
     _actual=$(sha_of "$_tmp/$_file") || return 1
     if [ "$_actual" != "$_sha" ]; then
         say 'Warning: Nerd Font checksum mismatch.'
@@ -352,21 +392,31 @@ main() {
     [ "$#" -eq 0 ] || die "this installer takes no arguments; use CNMPLAYER_VERSION and CNMPLAYER_INSTALL_DIR"
     trap cleanup EXIT
     trap 'exit 130' HUP INT TERM
+    progress 1 0
     for _c in curl tar mktemp readlink uname sed awk grep tr; do
         command -v "$_c" >/dev/null 2>&1 || die "required command not found: $_c"
     done
     if command -v sha256sum >/dev/null 2>&1; then SHA_KIND=sha256sum
     elif command -v shasum >/dev/null 2>&1; then SHA_KIND=shasum
     else die "need sha256sum or shasum to verify the release"; fi
+    progress 1 33
     platform
+    progress 1 67
     setup
     owner
     [ -d "$PRIV" ] || mkdir -m 700 "$PRIV" || die "cannot create private directory: $PRIV"
     [ -w "$PRIV" ] || die "private directory is not writable: $PRIV"
+    progress 1 100
+    progress 2 0
     pick_tag
+    progress 2 50
     STAGE=$(mktemp -d "$PRIV/version.XXXXXX") || die "cannot create version directory in $PRIV"
     install_release
+    progress 4 100
+    progress 5 0
     commit
+    progress 5 100
+    progress 6
     install_font >&2 || say 'Warning: optional font installation failed. Select a Nerd Font manually in your terminal.' >&2
     summary
 }

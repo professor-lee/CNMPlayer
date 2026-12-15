@@ -169,6 +169,7 @@ irm https://cnmplayer.professorlee.work/install.ps1 | iex
 
 Windows 安装成功后会把安装目录加入用户级 `PATH` 和当前 PowerShell 会话，可直接运行 `cnmplayer`，不改系统级 `PATH`。若运行环境限制脚本，可使用下文的 ZIP。Linux 和 macOS 不改 `PATH`，需要时会打印路径提示。若目录名含 `:`，请使用脚本打印的完整命令直接启动，不要将该目录加入 `PATH`。
 
+安装过程分六步显示进度。已知文件大小时，下载进度按实际字节数计算；检查和安装按子步骤推进。重定向输出时只打印逐行日志，不刷新进度条。
 本机未检测到兼容的 Nerd Font 时，脚本会询问是否为当前用户安装 **JetBrainsMono Nerd Font Mono Regular**（2.6 MB，校验 SHA-256）。看到 `[y/N]` 时按回车即跳过。`CNMPLAYER_FONT` 可设为 `auto`（默认，仅在交互终端询问）、`always`（视为已同意，无需询问）或 `never`（跳过）。即使设为 `always` 也不会覆盖已有字体；远程会话、WSL 或无法可靠检测时不下载。字体安装失败不影响播放器安装。
 
 安装后重新打开终端，在终端配置中选择 **JetBrainsMono Nerd Font Mono**。使用 SSH 或 WSL 时，请在显示终端的机器上安装字体。脚本不修改终端配置，卸载播放器时保留此共享用户字体。

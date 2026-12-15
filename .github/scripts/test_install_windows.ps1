@@ -748,6 +748,56 @@ Test-Case 'font download, hash and registration failures leave the player and PA
     }
 }
 
+Test-Case 'redirected progress is ordered and does not leak into installer results' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $cnmLive = $false
+    $records = @(Invoke-CNMPlayerInstaller 6>&1)
+    $log = @($records | Where-Object { $_ -is [Management.Automation.InformationRecord] }) -join '|'
+    $result = @($records | Where-Object { $_ -isnot [Management.Automation.InformationRecord] })
+    Assert-Equal 1 $result.Count 'single result object'
+    Assert-Equal 'cnmplayer' $result[0].StartCommand 'preserved launch command'
+    Assert-Equal '123456' (([regex]::Matches($log, '\[(\d)/6\]') | ForEach-Object { $_.Groups[1].Value }) -join '') 'each phase logged once'
+    Assert-True (-not $log.Contains('100%')) 'no redraws in redirected output'
+}
+
+Test-Case 'download meter counts real bytes and never invents a total or completes a truncated file' {
+    param($root)
+    $buffer = [byte[]]::new(131072)
+    $buffer[65536] = 42
+    $saved = [Console]::Error
+    try {
+        foreach ($total in 131072, -1, 262144) {
+            $log = [IO.StringWriter]::new()
+            [Console]::SetError($log)
+            $source = [IO.MemoryStream]::new($buffer)
+            $dest = [IO.MemoryStream]::new()
+            try {
+                if ($total -gt $buffer.Length) {
+                    Assert-Throws { Copy-Download $source $dest $total } 'Incomplete download' 'short response'
+                    Assert-True (-not $log.ToString().Contains('100%')) 'no false completion'
+                }
+                else {
+                    Copy-Download $source $dest $total
+                    Assert-Equal $buffer.Length $dest.Length 'all bytes written'
+                    Assert-Equal 42 $dest.GetBuffer()[65536] 'second block retained'
+                    if ($total -gt 0) {
+                        Assert-Contains $log.ToString() '[==========----------]  50%' 'halfway bar'
+                        Assert-Contains $log.ToString() '100%' 'download complete'
+                    }
+                    else {
+                        Assert-Contains $log.ToString() '131072 bytes' 'unknown size byte count'
+                        Assert-True (-not $log.ToString().Contains('%')) 'unknown size has no percentage'
+                    }
+                }
+            }
+            finally { $source.Dispose(); $dest.Dispose(); $log.Dispose() }
+        }
+    }
+    finally { [Console]::SetError($saved) }
+}
+
 function Test-NativeArchive {
     $archive = $env:CNMPLAYER_TEST_ARCHIVE
     $binary = $env:CNMPLAYER_TEST_BINARY
