@@ -1,6 +1,4 @@
 use super::PlaybackQueue;
-use super::PlaybackRepeatMode;
-use super::PlaybackRuntimeState;
 use super::PlaybackTrack;
 use crate::app::home::HOME_PRIVATE_ROAM_TILE_ID;
 use crate::app::playlist::PlaylistPageFetch;
@@ -9,11 +7,7 @@ use crate::app::playlist_pagination::PlaylistPagination;
 use crate::app::playlist_pagination::apply_page;
 use crate::app::roam::bound_private_roam_queue;
 use crate::data::playback_session::PlaylistCursor;
-use crate::tmplayer::FullscreenPlaylistItemSeed;
-use crate::tmplayer::HostPlaybackState;
-use crate::tmplayer::HostRepeatMode;
 use std::sync::Arc;
-use std::time::Duration;
 
 fn song(id: &str) -> PlaybackTrack {
     PlaybackTrack {
@@ -39,11 +33,10 @@ fn same_length_queue_replacement_invalidates_identical_ids_and_durations() {
     updated.album = "new album".into();
     queue.replace(vec![updated, song("b")]);
     assert_ne!(queue.revision(), original);
-    let seed = FullscreenPlaylistItemSeed::from(&queue[0]);
-    assert_eq!(seed.title, "new title");
-    assert_eq!(seed.artist, "new artist");
-    assert_eq!(seed.album, "new album");
-    assert_eq!(seed.duration, Duration::from_millis(1250));
+    assert_eq!(queue[0].title, "new title");
+    assert_eq!(queue[0].artist, "new artist");
+    assert_eq!(queue[0].album, "new album");
+    assert_eq!(queue[0].duration_ms, 1250);
     let renamed = queue.revision();
     queue.replace(vec![song("b"), song("a")]);
     assert_ne!(queue.revision(), renamed);
@@ -153,20 +146,21 @@ fn page_updates_only_the_matching_playback_owner() {
 }
 
 #[test]
-fn fullscreen_conversions_preserve_runtime_and_repeat_modes() {
-    for (state, expected) in [
-        (PlaybackRuntimeState::Playing, HostPlaybackState::Playing),
-        (PlaybackRuntimeState::Paused, HostPlaybackState::Paused),
-        (PlaybackRuntimeState::Stopped, HostPlaybackState::Stopped),
-    ] {
-        assert_eq!(HostPlaybackState::from(state), expected);
-    }
-    for (mode, expected) in [
-        (PlaybackRepeatMode::Sequence, HostRepeatMode::Sequence),
-        (PlaybackRepeatMode::Shuffle, HostRepeatMode::Shuffle),
-        (PlaybackRepeatMode::LoopAll, HostRepeatMode::LoopAll),
-        (PlaybackRepeatMode::LoopOne, HostRepeatMode::LoopOne),
-    ] {
-        assert_eq!(HostRepeatMode::from(mode), expected);
-    }
+fn replay_keeps_artwork_and_switching_only_releases_the_old_slot() {
+    let mut queue = PlaybackQueue::default();
+    queue.replace(vec![song("a"), song("b")]);
+    queue.set_track_cover(Some(0), "a", Arc::from([1, 2, 3]));
+    let first = queue.select(Some(0), 0).unwrap();
+    assert_eq!(first.cover.as_deref(), Some(&[1, 2, 3][..]));
+    let playing = queue.revision();
+    let rows = queue.rows_revision();
+    assert!(queue.select(Some(0), 2).is_none());
+    assert_eq!(queue.revision(), playing);
+    assert!(queue[0].cover.is_some());
+    let second = queue.select(Some(0), 1).unwrap();
+    assert_eq!(second.song_id, "b");
+    assert!(second.cover.is_none());
+    assert!(queue[0].cover.is_none());
+    assert_ne!(queue.revision(), playing);
+    assert_eq!(queue.rows_revision(), rows);
 }

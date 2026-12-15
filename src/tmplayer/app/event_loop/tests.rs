@@ -1,4 +1,28 @@
 use super::*;
+use crate::app::playback_controller::{PlaybackRepeatMode, PlaybackTrack};
+
+fn song(id: &str) -> PlaybackTrack {
+    PlaybackTrack {
+        song_id: id.into(),
+        title: "Same title".into(),
+        artist: "Same artist".into(),
+        album: "Same album".into(),
+        duration_ms: 60_000,
+        cover_url: None,
+        cover: None,
+        lyrics: None,
+    }
+}
+
+fn snapshot(playlist: &[PlaybackTrack], revision: u64) -> HostPlaybackSnapshot<'_> {
+    HostPlaybackSnapshot {
+        playlist,
+        current_index: Some(0),
+        revision,
+        rows_revision: revision,
+        ..Default::default()
+    }
+}
 
 #[test]
 fn paused_theme_transition_keeps_redrawing_until_the_exact_target_frame() {
@@ -152,18 +176,7 @@ fn host_song_identity_starts_cover_slide_and_resets_smoothing() {
         crate::ui::theme::Theme::default(),
         crate::data::config::Language::Zh,
     );
-    let snapshot = |id: &str| HostPlaybackSnapshot {
-        playlist: vec![crate::tmplayer::FullscreenPlaylistItemSeed {
-            id: Some(id.to_string()),
-            title: "Same title".to_string(),
-            artist: "Same artist".to_string(),
-            album: "Same album".to_string(),
-            duration: Duration::from_secs(60),
-        }],
-        current_index: Some(0),
-        ..HostPlaybackSnapshot::default()
-    };
-    sync_from_host_snapshot(&mut app, snapshot("first"));
+    sync_from_host_snapshot(&mut app, snapshot(&[song("first")], 1));
     assert!(
         app.cover_anim.is_none(),
         "initial sync is not a track transition"
@@ -175,14 +188,14 @@ fn host_song_identity_starts_cover_slide_and_resets_smoothing() {
         1,
         now,
     ));
-    sync_from_host_snapshot(&mut app, snapshot("second"));
-    assert_eq!(app.playlist.items[0].song_id.as_deref(), Some("second"));
+    sync_from_host_snapshot(&mut app, snapshot(&[song("second")], 2));
+    assert_eq!(app.playlist_view.items[0].song_id, "second");
     assert_eq!(app.cover_anim.as_ref().unwrap().dir, 1);
     assert!(app.pending_system_cover_anim.is_none());
     assert!(app.spectrum.bars.iter().all(|value| *value == 0.0));
     sync_from_host_snapshot(&mut app, HostPlaybackSnapshot::default());
     assert!(app.cover_anim.is_none());
-    assert!(app.playlist.items.is_empty());
+    assert!(app.playlist_view.items.is_empty());
 }
 #[test]
 fn appended_host_page_keeps_playlist_focus_on_the_boundary_row() {
@@ -191,28 +204,59 @@ fn appended_host_page_keeps_playlist_focus_on_the_boundary_row() {
         crate::ui::theme::Theme::default(),
         crate::data::config::Language::Zh,
     );
-    let snapshot = |ids: &[&str]| HostPlaybackSnapshot {
-        playlist: ids
-            .iter()
-            .map(|id| crate::tmplayer::FullscreenPlaylistItemSeed {
-                id: Some(id.to_string()),
-                title: id.to_string(),
-                artist: String::new(),
-                album: String::new(),
-                duration: Duration::from_secs(60),
-            })
-            .collect(),
-        current_index: Some(0),
-        ..Default::default()
-    };
-    sync_from_host_snapshot(&mut app, snapshot(&["99", "100"]));
+    let tracks = [song("99"), song("100"), song("101")];
+    sync_from_host_snapshot(&mut app, snapshot(&tracks[..2], 1));
     app.overlay = Overlay::Playlist;
     app.playlist_view.selected = 1;
-    sync_from_host_snapshot(&mut app, snapshot(&["99", "100", "101"]));
+    sync_from_host_snapshot(&mut app, snapshot(&tracks, 2));
     assert_eq!(app.playlist_view.selected, 1);
-    assert_eq!(app.playlist_view.items[2].song_id.as_deref(), Some("101"));
-    sync_from_host_snapshot(&mut app, snapshot(&["new-a", "new-b", "new-c"]));
+    assert_eq!(app.playlist_view.items[2].song_id, "101");
+    sync_from_host_snapshot(
+        &mut app,
+        snapshot(&[song("new-a"), song("new-b"), song("new-c")], 3),
+    );
     assert_eq!(app.playlist_view.selected, 0, "替换来源时聚焦当前播放项");
+}
+
+#[test]
+fn runtime_and_artwork_updates_keep_focus_and_same_id_replacement_updates_titles() {
+    let mut app = AppState::new(
+        Config::default(),
+        crate::ui::theme::Theme::default(),
+        crate::data::config::Language::Zh,
+    );
+    let mut tracks = [song("1"), song("2")];
+    sync_from_host_snapshot(&mut app, snapshot(&tracks, 1));
+    app.overlay = Overlay::Playlist;
+    app.playlist_view.selected = 1;
+    sync_from_host_snapshot(
+        &mut app,
+        HostPlaybackSnapshot {
+            state: PlaybackState::Paused,
+            repeat_mode: PlaybackRepeatMode::LoopOne,
+            position: Duration::from_secs(8),
+            ..snapshot(&tracks, 1)
+        },
+    );
+    assert_eq!(app.player.playback, PlaybackState::Paused);
+    assert_eq!(app.player.repeat_mode, PlaybackRepeatMode::LoopOne);
+    assert_eq!(app.player.position, Duration::from_secs(8));
+    tracks[0].cover = Some(std::sync::Arc::from([5, 6]));
+    sync_from_host_snapshot(
+        &mut app,
+        HostPlaybackSnapshot {
+            revision: 2,
+            ..snapshot(&tracks, 1)
+        },
+    );
+    assert_eq!(app.player.track.cover.as_deref(), Some(&[5, 6][..]));
+    assert_eq!(app.playlist_view.selected, 1);
+    tracks[0].title = "Renamed".into();
+    tracks[1].title.clear();
+    sync_from_host_snapshot(&mut app, snapshot(&tracks, 3));
+    assert_eq!(app.player.track.title, "Renamed");
+    assert_eq!(app.playlist_view.items[0].title, "Renamed");
+    assert_eq!(app.playlist_view.items[1].title, "Track 2");
 }
 
 #[compio::test]
@@ -265,19 +309,11 @@ impl HostPlaybackBridge for TransitionHost {
         self.wake.clone()
     }
 
-    fn metadata_signature(&self) -> u64 {
-        0
-    }
-
-    fn runtime_snapshot(&self) -> HostPlaybackRuntimeSnapshot {
-        HostPlaybackRuntimeSnapshot::default()
-    }
-
     fn pcm_ring(&self) -> std::sync::Arc<crate::tmplayer::audio::pcm_tap::PcmRing> {
         std::sync::Arc::new(crate::tmplayer::audio::pcm_tap::PcmRing::new())
     }
 
-    fn snapshot(&mut self) -> HostPlaybackSnapshot {
+    fn snapshot(&self) -> HostPlaybackSnapshot<'_> {
         HostPlaybackSnapshot::default()
     }
 
@@ -375,13 +411,13 @@ fn fullscreen_lyrics_do_not_force_continuous_redraw() {
         crate::data::config::Language::En,
     );
     app.player.playback = PlaybackState::Playing;
-    app.player.track.lyrics = Some(vec![crate::lyrics::LyricLine {
+    app.player.track.lyrics = Some(std::sync::Arc::from([crate::lyrics::LyricLine {
         start_ms: 0,
         end_ms: Some(2_000),
         text: "line".to_string(),
         words: vec![],
         translation: None,
-    }]);
+    }]));
     assert!(
         !app.should_continuous_redraw(),
         "lyrics must be driven by host position dirty frames, not a 60Hz clock"
@@ -459,10 +495,10 @@ fn runtime_snapshot_resets_position_anchor_when_position_is_unchanged() {
     app.position_anchor_at = Instant::now() - Duration::from_secs(5);
     let before = app.position_anchor_at;
 
-    apply_host_runtime_snapshot(
+    sync_from_host_snapshot(
         &mut app,
-        HostPlaybackRuntimeSnapshot {
-            state: HostPlaybackState::Playing,
+        HostPlaybackSnapshot {
+            state: PlaybackState::Playing,
             position: Duration::from_secs(10),
             volume: 1.0,
             ..Default::default()
@@ -482,20 +518,7 @@ async fn settings_preserve_sidebar_visibility_focus_and_modal_input() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
 
-    let snapshot = |count| HostPlaybackSnapshot {
-        playlist: (0..count)
-            .map(|i| crate::tmplayer::FullscreenPlaylistItemSeed {
-                id: Some(i.to_string()),
-                title: format!("Track {i}"),
-                artist: String::new(),
-                album: String::new(),
-                duration: Duration::from_secs(60),
-            })
-            .collect(),
-        current_index: Some(0),
-        ..Default::default()
-    };
-
+    let tracks: Vec<_> = (0..6).map(|i| song(&i.to_string())).collect();
     for sidebar_open in [false, true] {
         let config = Config {
             small_window_display: false,
@@ -514,7 +537,7 @@ async fn settings_preserve_sidebar_visibility_focus_and_modal_input() {
         };
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let mut tui = Tui::new(&mut terminal, host.wake.clone(), Default::default());
-        sync_from_host_snapshot(&mut app, snapshot(5));
+        sync_from_host_snapshot(&mut app, snapshot(&tracks[..5], 1));
         let layout = tui.draw(&mut app).unwrap();
         if sidebar_open {
             handle_action(&mut app, &mut host, Action::TogglePlaylist, &layout)
@@ -544,7 +567,7 @@ async fn settings_preserve_sidebar_visibility_focus_and_modal_input() {
         assert!(!modal_layout.modal_rows.get(0).unwrap().is_empty());
         assert!(!app.should_continuous_redraw());
 
-        sync_from_host_snapshot(&mut app, snapshot(6));
+        sync_from_host_snapshot(&mut app, snapshot(&tracks, 2));
         let selected = if sidebar_open { 2 } else { 0 };
         assert_eq!(app.playlist_view.selected, selected);
         handle_action(

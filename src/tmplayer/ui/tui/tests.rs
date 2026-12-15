@@ -698,7 +698,7 @@ fn drawer_prewarms_cover_and_translates_fixed_content_in_both_directions() {
     app.playlist_cover_hash = Some(91);
     app.playlist_view.items = (0..12)
         .map(|i| PlaylistItem {
-            song_id: Some(i.to_string()),
+            song_id: i.to_string(),
             title: format!("Track {i}"),
         })
         .collect();
@@ -841,7 +841,9 @@ fn drawer_failed_cover_is_blank_without_ascii_or_retry_loop() {
 
 #[test]
 fn rendered_controls_match_nerd_and_ascii_glyph_widths() {
-    use crate::tmplayer::app::state::{PlaybackState, RepeatMode};
+    use crate::app::playback_controller::{
+        PlaybackRepeatMode as RepeatMode, PlaybackRuntimeState as PlaybackState,
+    };
     use unicode_width::UnicodeWidthStr;
 
     for playing in [false, true] {
@@ -1378,9 +1380,9 @@ fn render_to_buffer_sized(
 /// （否则就是"看得见点不动"或"点到的不是看到的"）。
 #[test]
 fn fullscreen_lyrics_use_word_colors_and_translation() {
+    use crate::app::playback_controller::PlaybackRuntimeState as PlaybackState;
     use crate::data::config::VisualizeMode;
     use crate::lyrics::{LyricLine, LyricWord};
-    use crate::tmplayer::app::state::PlaybackState;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -1394,7 +1396,7 @@ fn fullscreen_lyrics_use_word_colors_and_translation() {
     app.player.playback = PlaybackState::Playing;
     app.player.position = Duration::from_millis(1_700);
     app.position_anchor_at = Instant::now();
-    app.player.track.lyrics = Some(vec![
+    app.player.track.lyrics = Some(std::sync::Arc::from([
         LyricLine {
             start_ms: 1_000,
             end_ms: Some(2_000),
@@ -1420,7 +1422,7 @@ fn fullscreen_lyrics_use_word_colors_and_translation() {
             words: Vec::new(),
             translation: None,
         },
-    ]);
+    ]));
 
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     let mut covers = CoverPipeline::new(WakeSignal::default());

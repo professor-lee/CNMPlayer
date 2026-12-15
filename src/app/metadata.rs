@@ -260,13 +260,9 @@ fn apply_lyric_result(
     let Some(lyrics) = result.lyrics else {
         return;
     };
+    let lyrics: Arc<[LyricLine]> = lyrics.into();
     now.lyrics = Some(lyrics.clone());
-    let tracks = queue.edit();
-    if let Some(slot) = index.and_then(|index| tracks.get_mut(index))
-        && slot.song_id == result.song_id
-    {
-        slot.lyrics = Some(lyrics);
-    }
+    queue.set_track_lyrics(index, &result.song_id, lyrics);
 }
 
 fn lyric_fetch_due(
@@ -356,12 +352,11 @@ impl App {
         if let Some(now_mut) = self.playback.now_playing.as_mut() {
             now_mut.cover = Some(bytes.clone());
         }
-        let tracks = self.playback.playback_queue.edit();
-        if let Some(index) = self.playback.playback_index
-            && let Some(slot) = tracks.get_mut(index)
-        {
-            slot.cover = Some(bytes);
-        }
+        self.playback.playback_queue.set_track_cover(
+            self.playback.playback_index,
+            &result.song_id,
+            bytes,
+        );
     }
 
     pub(super) fn maybe_schedule_now_playing_cover_fetch(&mut self) {
@@ -522,37 +517,6 @@ impl App {
         }
 
         self.maybe_schedule_now_playing_lyric_fetch();
-    }
-
-    pub(super) fn trim_non_current_cover_memory(&mut self, current_index: usize) {
-        let cover_cache_dir = &self.cover_cache_dir;
-        let persistence = &self.persistence;
-        let maintenance = &self.cache_maintenance;
-        // 每次切歌都在此提交一次变更，即使两首歌的 ID、时长和封面大小相同。
-        let tracks = self.playback.playback_queue.edit();
-        for (idx, track) in tracks.iter_mut().enumerate() {
-            if idx == current_index {
-                continue;
-            }
-
-            if let (Some(bytes), Some(url)) = (track.cover.take(), track.cover_url.as_deref())
-                && let Some(path) = cover_cache_path_for_dir(cover_cache_dir, url)
-            {
-                let maintenance = maintenance.clone();
-                if let Err(error) = persistence.enqueue(move || {
-                    if validate_cached_cover(&bytes) {
-                        let _write_lease = maintenance.protect(path.clone());
-                        write_atomic(&path, &bytes)?;
-                        if let Some(directory) = path.parent() {
-                            maintenance.request(directory.to_path_buf());
-                        }
-                    }
-                    Ok(())
-                }) {
-                    log::warn!("cover cache write not admitted: {error:#}");
-                }
-            }
-        }
     }
 }
 

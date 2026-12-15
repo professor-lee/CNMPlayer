@@ -251,7 +251,7 @@ fn lyric_result_does_not_overwrite_existing_or_unrelated_queue_lyrics() {
     assert!(current.as_ref().unwrap().lyrics.is_some());
     assert!(queue[0].lyrics.is_none());
     let positive = parse_lyric_response(&json!({"lrc": {"lyric": "[00:01.00]existing"}})).unwrap();
-    current.as_mut().unwrap().lyrics = Some(positive);
+    current.as_mut().unwrap().lyrics = Some(positive.into());
     apply_lyric_result(
         LyricFetchResult {
             song_id: "song".into(),
@@ -289,6 +289,10 @@ fn accepted_lyrics_refresh_fullscreen_but_repeated_results_do_not() {
     let accepted = queue.revision();
     assert_ne!(accepted, before);
     assert_eq!(queue[0].lyrics.as_ref().unwrap()[0].text, "hello");
+    assert!(Arc::ptr_eq(
+        queue[0].lyrics.as_ref().unwrap(),
+        current.as_ref().unwrap().lyrics.as_ref().unwrap()
+    ));
     apply_lyric_result(
         LyricFetchResult {
             song_id: "song".into(),
