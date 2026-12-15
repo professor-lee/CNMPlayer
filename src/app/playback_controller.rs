@@ -1008,7 +1008,7 @@ impl App {
         let _ = self
             .persistence
             .enqueue_latest(PersistenceKey::Playback, move || {
-                playback_session::save(&record)
+                playback_session::save(record)
             });
     }
 

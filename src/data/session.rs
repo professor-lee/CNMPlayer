@@ -128,7 +128,7 @@ fn device_path() -> PathBuf {
     assets::resolve_asset_path(Path::new("auth/device.toml"))
 }
 
-fn now_unix() -> i64 {
+pub(super) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs() as i64)
