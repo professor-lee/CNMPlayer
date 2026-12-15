@@ -17,6 +17,7 @@
   Default install directory: $env:LOCALAPPDATA\Programs\CNMPlayer
   Override:                  $env:CNMPLAYER_INSTALL_DIR
   Pin a published tag:       $env:CNMPLAYER_VERSION (vMAJOR.MINOR.PATCH)
+  Optional Nerd Font:        $env:CNMPLAYER_FONT (auto: ask [y/N], always: opt in, never: skip)
 
   The directory is only created or replaced when it is new, empty, or an
   exact CNMPlayer install (marker present and every file hash matches).
@@ -42,10 +43,63 @@
     $cnmRepo = 'professor-lee/CNMPlayer'
     $cnmFiles = @('cnmplayer.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
     $cnmMarker = '.cnmplayer-install.json'
+    $cnmFontName = 'JetBrainsMono Nerd Font Mono'
+    $cnmFontHash = 'f2a5ea6cfab397445ffab00c0370927b66d61e560a05db5db271b42006381c1a'
 
     if (-not ('System.IO.Compression.ZipFile' -as [type])) {
         try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop }
         catch { Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop }
+    }
+
+    $cnmLive = $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsErrorRedirected -and $env:TERM -ne 'dumb'
+    $cnmSteps = @(
+        'Checking environment'
+        'Resolving release'
+        'Downloading CNMPlayer'
+        'Verifying & extracting'
+        'Installing CNMPlayer'
+        'Installing Nerd Font'
+    )
+
+    function Write-InstallProgress([int]$Step, [int]$Percent = -1) {
+        $label = '[{0}/6] {1}' -f $Step, $cnmSteps[$Step - 1]
+        if (-not $cnmLive -or $Percent -lt 0) {
+            if ($Percent -le 0) { Write-Host $label }
+            return
+        }
+        Write-ProgressBar $label $Percent
+    }
+
+    function Write-ProgressBar([string]$Label, [int]$Percent) {
+        $cells = [int][Math]::Floor($Percent / 5)
+        $bar = ('=' * $cells) + ('-' * (20 - $cells))
+        [Console]::Error.Write(([char]13).ToString() + ('{0,-29} [{1}] {2,3}%' -f $Label, $bar, $Percent))
+        if ($Percent -eq 100) { [Console]::Error.WriteLine() }
+    }
+
+    function Copy-Download($Source, $Destination, [long]$Length) {
+        $buffer = [byte[]]::new(65536)
+        $previous = -1
+        while (($count = $Source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $Destination.Write($buffer, 0, $count)
+            if ($Length -gt 0) {
+                $percent = [int][Math]::Floor(100.0 * $Destination.Position / $Length)
+                if ($percent -ne $previous -and $percent -lt 100) {
+                    Write-ProgressBar '  Downloading' $percent
+                    $previous = $percent
+                }
+            }
+            else {
+                $kib = [Math]::Floor($Destination.Position / 1KB)
+                if ($previous -lt 0 -or $kib -ge $previous + 256) {
+                    [Console]::Error.Write(("`r  Downloading ... {0} KiB" -f $kib))
+                    $previous = $kib
+                }
+            }
+        }
+        if ($Length -gt 0 -and $Destination.Position -ne $Length) { throw 'Incomplete download.' }
+        if ($Length -gt 0) { Write-ProgressBar '  Downloading' 100 }
+        else { [Console]::Error.WriteLine(("`r  Downloaded {0} bytes          " -f $Destination.Position)) }
     }
 
     function Get-PlatformSnapshot {
@@ -127,7 +181,7 @@
         $request.GetResponse()
     }
 
-    function Save-ReleaseAsset([uri]$Uri, $OutFile) {
+    function Save-ReleaseAsset([uri]$Uri, $OutFile, [switch]$ShowProgress) {
         for ($hop = 0; $hop -le 5; $hop++) {
             if ($Uri.Scheme -ne 'https') { throw 'Refusing a non-HTTPS release download.' }
             $response = Get-ReleaseResponse $Uri
@@ -141,7 +195,12 @@
                 }
                 if ($status -ne 200) { throw "Release download failed (HTTP $status)." }
                 $file = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
-                try { $response.GetResponseStream().CopyTo($file) } finally { $file.Dispose() }
+                try {
+                    $stream = $response.GetResponseStream()
+                    if ($ShowProgress -and $cnmLive) { Copy-Download $stream $file $response.ContentLength }
+                    else { $stream.CopyTo($file) }
+                }
+                finally { $file.Dispose() }
                 return
             }
             finally { $response.Dispose() }
@@ -150,16 +209,18 @@
     }
 
     function Get-ExpectedArchiveHash($SumsPath, $ArchiveName) {
-        $found = @()
-        foreach ($line in [System.IO.File]::ReadAllLines($SumsPath)) {
-            if ($line -cmatch '^([0-9A-Fa-f]{64})[ \t]+\*?(.+?)[ \t]*$' -and $matches[2] -ceq $ArchiveName) {
-                $found += $matches[1].ToLowerInvariant()
-            }
-        }
+        # Count matching file names before validating the digest. A malformed
+        # duplicate must not disappear just because it cannot supply a hash.
+        $name = [regex]::Escape($ArchiveName)
+        $target = '(^|[ \t])\*?' + $name + '([ \t]|$)'
+        $found = @([System.IO.File]::ReadAllLines($SumsPath) -cmatch $target)
         if ($found.Count -ne 1) {
             throw "SHA256SUMS must contain exactly one entry for '$ArchiveName' (found $($found.Count)). Nothing was installed."
         }
-        $found[0]
+        if ($found[0] -cmatch ('^([0-9A-Fa-f]{64})[ \t]+\*?' + $name + '[ \t]*$')) {
+            return $matches[1].ToLowerInvariant()
+        }
+        throw "SHA256SUMS has an invalid entry for '$ArchiveName'. Nothing was installed."
     }
 
     function Expand-ReleaseArchive($ZipPath, $Destination) {
@@ -175,6 +236,7 @@
                 }
                 if ($entry.Length -le 0) { throw "Release archive entry '$($entry.FullName)' is empty. Nothing was installed." }
             }
+            Write-InstallProgress 4 50
             foreach ($name in $cnmFiles) {
                 $candidates = @($entries | Where-Object { $_.FullName -ceq $name })
                 if ($candidates.Count -ne 1) { throw "Release archive must contain exactly one '$name'. Nothing was installed." }
@@ -276,7 +338,7 @@
                 foreach ($name in ($cnmFiles + $cnmMarker)) { [System.IO.File]::Delete((Join-Path $backup $name)) }
                 [System.IO.Directory]::Delete($backup)
             }
-            catch { Write-Warning "The previous CNMPlayer files could not be removed (they may be in use) and are kept at: $backup" }
+            catch { Write-Warning "Some previous CNMPlayer files could not be removed. Check the backup at: $backup" -WarningAction Continue }
         }
     }
 
@@ -338,11 +400,111 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
         return $registered
     }
 
+    function Test-RemoteTerminal {
+        return ($env:SSH_TTY -or $env:SSH_CLIENT -or $env:SSH_CONNECTION -or
+            $env:SESSIONNAME -like 'RDP-*' -or (Get-Variable PSSenderInfo -ValueOnly -ErrorAction SilentlyContinue))
+    }
+
+    function Test-CompatibleFont {
+        Add-Type -AssemblyName PresentationCore
+        $faces = [System.Windows.Media.Fonts]::SystemTypefaces
+        if (-not $faces.Count) { throw 'Could not enumerate installed fonts.' }
+        $icons = 0xf004, 0xf00c, 0xf019, 0xf01e, 0xf048, 0xf04b, 0xf04c, 0xf051, 0xf074, 0xf08a, 0xf08f, 0xf0b6
+        foreach ($face in $faces) {
+            if ($face.FontFamily.Source -notmatch 'Nerd ?Font|NF[MP]?([, -]|$)') { continue }
+            $glyphs = $null
+            if (-not $face.TryGetGlyphTypeface([ref]$glyphs)) { continue }
+            $map = $glyphs.CharacterToGlyphMap
+            $complete = $true
+            foreach ($code in $icons) {
+                if (-not $map[$code]) { $complete = $false; break }
+            }
+            if ($complete) { return $true }
+        }
+        return $false
+    }
+
+    function Read-FontAnswer {
+        if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
+            Write-Host 'Nerd Font: no interactive terminal (set CNMPLAYER_FONT=always to opt in).'
+            return ''
+        }
+        Read-Host "No compatible Nerd Font found. Install $cnmFontName Regular for this user (2.6 MB)? [y/N]"
+    }
+
+    function Register-UserFont($Path) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Windows NT\CurrentVersion\Fonts')
+        try {
+            $entry = "$cnmFontName (TrueType)"
+            if ($null -ne $key.GetValue($entry)) { throw "Leaving the existing font registration for $entry untouched." }
+            $key.SetValue($entry, $Path, [Microsoft.Win32.RegistryValueKind]::String)
+        }
+        finally { $key.Dispose() }
+    }
+
+    function Enable-UserFont($Path) {
+        if (-not ('CNMPlayer.FontChange' -as [type])) {
+            Add-Type -Namespace CNMPlayer -Name FontChange -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("gdi32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern int AddFontResource(string path);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint message, System.UIntPtr wParam, System.IntPtr lParam, uint flags, uint timeout, out System.UIntPtr result);
+'@
+        }
+        if ([CNMPlayer.FontChange]::AddFontResource($Path) -eq 0) { throw 'Font activation failed.' }
+        $ignored = [UIntPtr]::Zero
+        [void][CNMPlayer.FontChange]::SendMessageTimeout([IntPtr]0xffff, 0x1d, [UIntPtr]::Zero, [IntPtr]::Zero, 2, 1000, [ref]$ignored)
+    }
+
+    function Install-OptionalFont($Stage) {
+        $mode = $env:CNMPLAYER_FONT
+        if (-not $mode) { $mode = 'auto' }
+        if ($mode -ceq 'never') { Write-Host 'Nerd Font: skipped (CNMPLAYER_FONT=never).'; return }
+        if ($mode -cnotin 'auto', 'always') { throw 'Expected CNMPLAYER_FONT=auto, always or never.' }
+        if (Test-RemoteTerminal) {
+            Write-Host 'Nerd Font: remote session. Install and select a Nerd Font on the machine running your terminal.'
+            return
+        }
+        if (Test-CompatibleFont) {
+            Write-Host 'Nerd Font: compatible font already installed. Skipping download.'
+            return
+        }
+        $dir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
+        $name = 'JetBrainsMonoNerdFontMono-Regular.ttf'
+        $dest = Join-Path $dir $name
+        if (Test-Path -LiteralPath $dest) {
+            Write-Host "Nerd Font: leaving existing $dest untouched. Check your terminal font settings."
+            return
+        }
+        if ($mode -ceq 'auto' -and (Read-FontAnswer) -notmatch '^(y|yes)$') {
+            Write-Host 'Nerd Font: skipped.'
+            return
+        }
+
+        $file = Join-Path $Stage $name
+        Save-ReleaseAsset 'https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.5.1/patched-fonts/JetBrainsMono/Ligatures/JetBrainsMonoNerdFontMono-Regular.ttf' $file -ShowProgress
+        if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $cnmFontHash) { throw 'Nerd Font checksum mismatch.' }
+        [void][IO.Directory]::CreateDirectory($dir)
+        [IO.File]::Copy($file, $dest, $false)
+        try { Register-UserFont $dest }
+        catch { [IO.File]::Delete($dest); throw }
+        try { Enable-UserFont $dest }
+        catch { Write-Warning "Font registered. Sign out and back in to activate it. $($_.Exception.Message)" -WarningAction Continue }
+        Write-Host "Installed $cnmFontName Regular. Reopen Windows Terminal and select '$cnmFontName' under Settings > Profiles > Appearance > Font face."
+        Write-Host 'This shared user font is kept when you uninstall CNMPlayer.'
+    }
+
     function Invoke-CNMPlayerInstaller {
+        Write-InstallProgress 1 0
         $architecture = Resolve-TargetArchitecture (Get-PlatformSnapshot)
+        Write-InstallProgress 1 33
         $installDir = Get-InstallDirectory
+        Write-InstallProgress 1 67
         $null = Get-InstallState $installDir
+        Write-InstallProgress 1 100
+        Write-InstallProgress 2 0
         $tag = Resolve-ReleaseTag
+        Write-InstallProgress 2 50
 
         $parent = [System.IO.Path]::GetDirectoryName($installDir)
         if ([string]::IsNullOrWhiteSpace($parent)) { $parent = [System.IO.Path]::GetPathRoot($installDir) }
@@ -357,21 +519,29 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
             $sumsPath = Join-Path $stage 'SHA256SUMS'
             Save-ReleaseAsset ($baseUri + '/SHA256SUMS') $sumsPath
             $expectedHash = Get-ExpectedArchiveHash $sumsPath $archiveName
+            Write-InstallProgress 2 100
 
             $archivePath = Join-Path $stage $archiveName
-            Save-ReleaseAsset ($baseUri + '/' + $archiveName) $archivePath
+            Write-InstallProgress 3
+            Save-ReleaseAsset ($baseUri + '/' + $archiveName) $archivePath -ShowProgress
+            Write-InstallProgress 4 0
             $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualHash -cne $expectedHash) {
                 throw "Checksum mismatch for $archiveName (expected $expectedHash, got $actualHash). Nothing was installed."
             }
 
+            Write-InstallProgress 4 25
             $payload = Join-Path $stage 'payload'
             New-Item -ItemType Directory -Path $payload | Out-Null
             Expand-ReleaseArchive $archivePath $payload
+            Write-InstallProgress 4 75
             Write-InstallMarker $payload $tag $architecture
+            Write-InstallProgress 4 100
 
+            Write-InstallProgress 5 0
             $state = Get-InstallState $installDir
             Move-InstallTree $payload $installDir $parent ($state -ne 'missing')
+            Write-InstallProgress 5 50
 
             $binaryPath = Join-Path $installDir 'cnmplayer.exe'
             $startCommand = 'cnmplayer'
@@ -379,6 +549,10 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
                 $escaped = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($binaryPath)
                 $startCommand = "& '$escaped'"
             }
+            Write-InstallProgress 5 100
+            Write-InstallProgress 6
+            try { Install-OptionalFont $stage }
+            catch { Write-Warning "Optional font setup failed. Select a Nerd Font manually in your terminal. $($_.Exception.Message)" -WarningAction Continue }
             [pscustomobject]@{
                 StartCommand = $startCommand
                 Version = $tag
@@ -394,7 +568,11 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
     }
 
     if ($MyInvocation.InvocationName -ne '.') {
-        $result = Invoke-CNMPlayerInstaller
+        try { $result = Invoke-CNMPlayerInstaller }
+        catch {
+            if ($cnmLive) { [Console]::Error.WriteLine() }
+            throw
+        }
         Write-Host ("Installed CNMPlayer {0} ({1}) to {2}" -f $result.Version, $result.Architecture, $result.InstallDir)
         foreach ($name in $cnmFiles) { Write-Host ('  ' + (Join-Path $result.InstallDir $name)) }
         Write-Host ('  ' + (Join-Path $result.InstallDir $cnmMarker))
