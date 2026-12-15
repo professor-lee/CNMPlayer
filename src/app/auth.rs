@@ -490,12 +490,7 @@ pub(super) fn extract_current_user_name(response: &ApiResponse) -> Option<String
 }
 
 fn response_indicates_vip(response: &ApiResponse) -> bool {
-    let code = response
-        .body
-        .get("code")
-        .and_then(|value| value.as_i64())
-        .unwrap_or(response.status);
-    if code != 200 {
+    if response_code(response) != 200 {
         return false;
     }
 
@@ -703,27 +698,7 @@ impl App {
                 let response = api.login_qr_check(&key).await.with_context(|| {
                     lang_text(lang, "轮询二维码失败", "QR code status check failed")
                 })?;
-                match response_code(&response) {
-                    800 => Ok(LoginUpdate::Expired),
-                    801 => Ok(LoginUpdate::Waiting(lang_text(
-                        lang,
-                        "等待扫码",
-                        "Waiting for QR scan",
-                    ))),
-                    802 => Ok(LoginUpdate::Waiting(lang_text(
-                        lang,
-                        "已扫码，等待确认",
-                        "Scanned; waiting for confirmation",
-                    ))),
-                    803 | 200 => Ok(LoginUpdate::Success(
-                        lang_text(lang, "二维码登录成功", "QR login successful").to_owned(),
-                    )),
-                    code => bail!(
-                        "{}({code}): {}",
-                        lang_text(lang, "二维码状态异常", "Unexpected QR code status"),
-                        response_message(&response)
-                    ),
-                }
+                qr_poll_result(&response, lang)
             });
     }
 
@@ -863,6 +838,30 @@ impl App {
         self.startup.init = StartupInit::after_login(config, self.api.clone(), roam);
         self.begin_startup_loading(Page::Home);
         status::info(text);
+    }
+}
+
+fn qr_poll_result(response: &ApiResponse, lang: Language) -> Result<LoginUpdate> {
+    match response_code(response) {
+        800 => Ok(LoginUpdate::Expired),
+        801 => Ok(LoginUpdate::Waiting(lang_text(
+            lang,
+            "等待扫码",
+            "Waiting for QR scan",
+        ))),
+        802 => Ok(LoginUpdate::Waiting(lang_text(
+            lang,
+            "已扫码，等待确认",
+            "Scanned; waiting for confirmation",
+        ))),
+        803 | 200 => Ok(LoginUpdate::Success(
+            lang_text(lang, "二维码登录成功", "QR login successful").to_owned(),
+        )),
+        code => bail!(
+            "{}({code}): {}",
+            lang_text(lang, "二维码状态异常", "Unexpected QR code status"),
+            response_message(response)
+        ),
     }
 }
 

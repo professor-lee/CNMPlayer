@@ -4,6 +4,8 @@
 use super::App;
 use super::playback_controller::PlaybackRuntimeState;
 use super::playback_controller::PlaybackTrack;
+use super::response::response_code;
+use cria::ApiResponse;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -73,6 +75,14 @@ impl ListenSession {
     }
 }
 
+// CRIA 的兼容外层即使在某一步被拒绝时也可能返回 200。
+fn scrobble_accepted(response: &ApiResponse) -> bool {
+    let details = &response.body["details"];
+    response_code(response) == 200
+        && ApiResponse::business_code_in(&details["startplay"]) == Some(200)
+        && ApiResponse::business_code_in(&details["play"]) == Some(200)
+}
+
 impl App {
     /// 新歌开始出声时调用；上一段记录应已由切歌路径结算。
     pub(super) fn start_listen_session(&mut self, track: &PlaybackTrack) {
@@ -129,8 +139,7 @@ impl App {
                 .scrobble(&session.song_id, &session.source_id, listened_secs, end)
                 .await
             {
-                Ok(response)
-                    if response.body.get("code").and_then(|code| code.as_i64()) == Some(200) => {}
+                Ok(response) if scrobble_accepted(&response) => {}
                 Ok(response) => {
                     log::warn!("scrobble {} rejected: {}", session.song_id, response.body)
                 }

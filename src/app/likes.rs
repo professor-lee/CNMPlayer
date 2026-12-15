@@ -7,6 +7,7 @@ use super::owned_task::peek_shared;
 use super::owned_task::spawn_shared;
 use super::response::response_code;
 use super::response::response_message;
+use super::response::toggle_result;
 use super::text::lang_text;
 use crate::data::config::Language;
 use crate::status;
@@ -48,21 +49,7 @@ pub(super) async fn fetch_liked_refresh(
 ///
 /// 返回 `String` 而非 `anyhow::Error`：结果要跨 future 边界搬运，需 `Clone`。
 async fn like_song_request(mut api: ApiState, song_id: String, target: bool) -> Result<(), String> {
-    match api.like_song(&song_id, target).await {
-        Ok(response) => {
-            let code = response
-                .body
-                .get("code")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(response.status);
-            if code == 200 {
-                Ok(())
-            } else {
-                Err(code.to_string())
-            }
-        }
-        Err(err) => Err(err.to_string()),
-    }
+    toggle_result(api.like_song(&song_id, target).await)
 }
 
 /// 服务端收藏态确认请求（切歌后核对账号里的真实状态）。
