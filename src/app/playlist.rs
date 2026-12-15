@@ -16,7 +16,6 @@ use super::playback_controller::PlaybackTrack;
 use super::playlist_pagination;
 use super::playlist_pagination::PlaylistPagination;
 use super::response::first_non_empty;
-use super::response::parse_usize_value;
 use super::response::parse_value_as_string;
 use super::response::response_code;
 use super::response::response_message;
@@ -28,6 +27,8 @@ use super::tracks::parse_tracks;
 use crate::data::config::Language;
 use crate::status;
 use anyhow::Result;
+use cria::ApiResponse;
+use cria::PlaylistSnapshot;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use serde_json::Value;
@@ -100,9 +101,7 @@ pub(super) struct PlaylistFetch {
     pub(super) cover_url: Option<String>,
     pub(super) tracks: Vec<PlaylistTrack>,
     pub(super) total_tracks: Option<usize>,
-    pub(super) next_offset: usize,
-    pub(super) has_more: bool,
-    pub(super) paginated: bool,
+    pub(super) pagination: Option<PlaylistPagination>,
     pub(super) liked: Option<LikedRefresh>,
     /// 可收藏对象的 `(收藏键, 服务端收藏态)`；自建歌单 / 推荐页等不可收藏为 `None`。
     pub(super) subscribed: Option<(String, bool)>,
@@ -127,21 +126,30 @@ pub(super) fn is_liked_playlist(
 ///
 /// 使用 `trackIds` 的分页接口，避免 `playlist.detail` 返回的 `tracks` 截断。
 pub(super) async fn fetch_playlist_tracks_page(
-    mut api: ApiState,
+    api: &ApiState,
     playlist_id: String,
     offset: usize,
-    total_tracks: Option<usize>,
+    snapshot: &PlaylistSnapshot,
 ) -> Result<PlaylistPageFetch, String> {
     let response = api
-        .playlist_track_all(&playlist_id, PLAYLIST_PAGE_SIZE, offset)
+        .playlist_tracks_page(snapshot, offset, PLAYLIST_PAGE_SIZE)
         .await
         .map_err(|err| err.to_string())?;
-    let code = response_code(&response);
+    parse_playlist_page(&response, playlist_id, offset, snapshot.len())
+}
+
+fn parse_playlist_page(
+    response: &ApiResponse,
+    playlist_id: String,
+    offset: usize,
+    total_tracks: usize,
+) -> Result<PlaylistPageFetch, String> {
+    let code = response_code(response);
     if code != 200 {
         return Err(format!(
             "{}({code}): {}",
             status::localized("请求失败", "Request failed"),
-            response_message(&response)
+            response_message(response)
         ));
     }
 
@@ -149,11 +157,10 @@ pub(super) async fn fetch_playlist_tracks_page(
         .body
         .get("songs")
         .or_else(|| response.body.pointer("/data/songs"))
-        .or_else(|| response.body.pointer("/playlist/tracks"))
         .and_then(Value::as_array)
         .map(|items| parse_tracks(items))
         .unwrap_or_default();
-    if tracks.is_empty() && total_tracks.is_some_and(|total| offset < total) {
+    if tracks.is_empty() && offset < total_tracks {
         return Err(status::localized(
             "歌单分页返回空数据",
             "The playlist page returned no tracks",
@@ -161,18 +168,14 @@ pub(super) async fn fetch_playlist_tracks_page(
         .to_string());
     }
 
-    let track_count = tracks.len();
-    let next_offset = total_tracks
-        .map(|total| offset.saturating_add(PLAYLIST_PAGE_SIZE).min(total))
-        .unwrap_or_else(|| offset.saturating_add(track_count));
+    // 曲目详情可能缺少下架歌曲；游标按本次请求的 ID 窗口而非返回行数前进。
+    let next_offset = offset.saturating_add(PLAYLIST_PAGE_SIZE).min(total_tracks);
     Ok(PlaylistPageFetch {
         source_id: playlist_id,
         offset,
         tracks,
         next_offset,
-        has_more: total_tracks
-            .map(|total| next_offset < total)
-            .unwrap_or(track_count >= PLAYLIST_PAGE_SIZE),
+        has_more: next_offset < total_tracks,
     })
 }
 
@@ -198,6 +201,7 @@ pub(super) async fn fetch_playlist_page(
         ));
     }
 
+    let snapshot = PlaylistSnapshot::from_detail(&response).map_err(|err| err.to_string())?;
     let playlist = response
         .body
         .get("playlist")
@@ -208,12 +212,6 @@ pub(super) async fn fetch_playlist_page(
         .and_then(|value| value.as_str())
         .unwrap_or("未命名歌单")
         .to_string();
-
-    let liked = if is_liked_playlist(liked_playlist_id.as_deref(), &playlist_id, Some(&title)) {
-        fetch_liked_refresh(&mut api, language, uid_hint.clone()).await
-    } else {
-        None
-    };
 
     let artist = playlist
         .pointer("/creator/nickname")
@@ -242,9 +240,14 @@ pub(super) async fn fetch_playlist_page(
         )
     });
 
-    let total_tracks = parse_usize_value(playlist.get("trackCount"));
-    let first_page =
-        fetch_playlist_tracks_page(api.clone(), playlist_id.clone(), 0, total_tracks).await?;
+    // 只保留后续分页需要的 ID，不让可能很大的详情 JSON 跨越后续请求。
+    drop(response);
+    let liked = if is_liked_playlist(liked_playlist_id.as_deref(), &playlist_id, Some(&title)) {
+        fetch_liked_refresh(&mut api, language, uid_hint).await
+    } else {
+        None
+    };
+    let first_page = fetch_playlist_tracks_page(&api, playlist_id.clone(), 0, &snapshot).await?;
 
     Ok(PlaylistFetch {
         id: playlist_id,
@@ -253,10 +256,12 @@ pub(super) async fn fetch_playlist_page(
         description,
         cover_url,
         tracks: first_page.tracks,
-        total_tracks,
-        next_offset: first_page.next_offset,
-        has_more: first_page.has_more,
-        paginated: true,
+        total_tracks: Some(snapshot.len()),
+        pagination: Some(PlaylistPagination::opened(
+            first_page.source_id,
+            first_page.next_offset,
+            snapshot,
+        )),
         liked,
         subscribed,
     })
@@ -306,9 +311,7 @@ pub(super) async fn fetch_daily_recommend_page(
         cover_url,
         tracks,
         total_tracks: None,
-        next_offset: 0,
-        has_more: false,
-        paginated: false,
+        pagination: None,
         liked: None,
         subscribed: None,
     })
@@ -392,9 +395,7 @@ pub(super) async fn fetch_album_page(
         description,
         cover_url,
         total_tracks: Some(tracks.len()),
-        next_offset: tracks.len(),
-        has_more: false,
-        paginated: false,
+        pagination: None,
         tracks,
         liked: None,
         subscribed,
@@ -806,8 +807,8 @@ impl App {
             .playback
             .pagination
             .as_ref()
-            .filter(|pagination| fetch.paginated && pagination.cursor().source_id == fetch.id)
-            .cloned();
+            .zip(fetch.pagination.as_ref())
+            .and_then(|(playing, opened)| playing.reopen(opened));
         if let Some(pagination) = &playing_source
             && self
                 .browse
@@ -840,3 +841,6 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

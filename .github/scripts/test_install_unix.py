@@ -183,6 +183,55 @@ esac
                 else:
                     launcher.rmdir()
 
+    def test_upgrade_cannot_move_a_link_inside_a_late_directory(self):
+        self.fake_host()
+        original = self.fixture()
+        self.fixture('v2.0.0')
+        self.install()
+        old = self.installed(original)
+        before = {p.name: p.read_bytes() for p in old.iterdir()}
+        launcher = self.bin / 'cnmplayer'
+        self.stub('mv', '''
+rm "$launcher"
+mkdir "$launcher"
+printf 'keep' > "$launcher/note"
+exec "$real_mv" "$@"
+''')
+        result = self.install(False, CNMPLAYER_VERSION='v2.0.0', launcher=str(launcher),
+                              real_mv=shutil.which('mv'))
+        self.assertNotIn('Installed CNMPlayer', result.stdout)
+        self.assertEqual(list(launcher.iterdir()), [launcher / 'note'])
+        self.assertEqual((launcher / 'note').read_text(), 'keep')
+        self.assertEqual({p.name: p.read_bytes() for p in old.iterdir()}, before)
+        self.assertEqual(list(old.parent.iterdir()), [old])
+
+    def test_upgrade_checks_the_switched_link_before_retiring_old_files(self):
+        self.fake_host()
+        original = self.fixture()
+        self.fixture('v2.0.0')
+        self.install()
+        old = self.installed(original)
+        self.stub('mv', 'exit 0')
+        result = self.install(False, CNMPLAYER_VERSION='v2.0.0')
+        self.assertNotIn('Installed CNMPlayer', result.stdout)
+        self.assertEqual(self.installed(original), old)
+        self.assertEqual(list(old.parent.iterdir()), [old])
+
+    def test_colon_directory_prints_a_usable_direct_command_not_a_path_entry(self):
+        self.fake_host()
+        archive = self.fixture()
+        directory = self.home / "one:two player's $bin"
+        for shadowed in (False, True):
+            with self.subTest(shadowed=shadowed):
+                if shadowed:
+                    self.stub('cnmplayer', 'exit 1')
+                result = self.install(CNMPLAYER_INSTALL_DIR=str(directory))
+                self.installed(archive, directory)
+                self.assertNotIn('export PATH=', result.stdout)
+                command = result.stdout.split('Run directly:\n', 1)[1].splitlines()[0]
+                subprocess.run(['sh', '-c', command], env=self.env, cwd=self.home, check=True)
+                (self.home / 'player-ran').unlink()
+
     def test_changes_during_download_preserve_original_launcher_and_user_edits(self):
         self.fake_host()
         original = self.fixture()

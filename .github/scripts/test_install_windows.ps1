@@ -533,6 +533,33 @@ Test-Case 'SHA256SUMS must have exactly one exact-case entry before downloading 
     Assert-Equal $before (Get-Hash (Join-Path $dir 'cnmplayer.exe')) 'binary preserved'
 }
 
+Test-Case 'malformed checksum rows cannot hide next to a valid row for the same file' {
+    param($root)
+    Init $root
+    $env:CNMPLAYER_INSTALL_DIR = Join-Path $root 'install'
+    $env:CNMPLAYER_VERSION = 'v1.2.3'
+    Add-Release 'v1.2.3' 'amd64' | Out-Null
+    $previous = Invoke-CNMPlayerInstaller
+    $before = Get-Hash $previous.BinaryPath
+    $env:CNMPLAYER_VERSION = 'v1.8.0'
+    $zip = Add-Release 'v1.8.0' 'amd64'
+    $name = [IO.Path]::GetFileName($zip)
+    $sums = Join-Path ([IO.Path]::GetDirectoryName($zip)) 'SHA256SUMS'
+    $valid = (Get-Hash $zip).ToUpperInvariant() + "`t*$name"
+    foreach ($bad in @("bad  $name", "short`t*$name", "$valid extra", "  $name", (('g' * 64) + "  $name"))) {
+        foreach ($text in @("$bad`n$valid", "$valid`n$bad", $bad)) {
+            [IO.File]::WriteAllText($sums, $text)
+            $script:Uris.Clear()
+            Assert-Throws { Invoke-CNMPlayerInstaller } 'SHA256SUMS' 'invalid or duplicated checksum'
+            Assert-Equal 1 $script:Uris.Count 'no archive download'
+            Assert-Equal $before (Get-Hash $previous.BinaryPath) 'prior binary preserved'
+            Assert-Equal 'v1.2.3' (Get-Marker $previous.InstallDir).version 'prior marker preserved'
+        }
+    }
+    [IO.File]::WriteAllText($sums, "bad  $name.other`n$valid`n")
+    Assert-Equal 'v1.8.0' (Invoke-CNMPlayerInstaller).Version 'only the exact file name counts'
+}
+
 Test-Case 'unowned files and mixed directories are refused without modification' {
     param($root)
     Init $root

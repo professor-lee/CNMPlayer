@@ -167,14 +167,8 @@ fn classify_lyric_response(response: anyhow::Result<cria::ApiResponse>) -> Lyric
     let Ok(response) = response else {
         return LyricResponse::Retryable;
     };
-    let code = response.body.get("code").and_then(|value| {
-        value
-            .as_i64()
-            .or_else(|| value.as_str().and_then(|code| code.parse().ok()))
-    });
-    // The API normalizes some error statuses to 200, so inspect the body code
-    // before either accepting lyrics or recording a negative cache entry.
-    if response.status != 200 || code != Some(200) {
+    // A missing business code must not turn malformed data into a negative cache entry.
+    if response.require_success().is_err() {
         return LyricResponse::Retryable;
     }
     if let Some(lines) = parse_lyric_response(&response.body) {

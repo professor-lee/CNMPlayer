@@ -24,11 +24,16 @@ pub(super) fn response_page_has_more(
 }
 
 pub(super) fn response_code(response: &ApiResponse) -> i64 {
-    response
-        .body
-        .get("code")
-        .and_then(|value| value.as_i64())
-        .unwrap_or(response.status)
+    response.business_code().unwrap_or(response.status)
+}
+
+/// 喜欢歌曲和收藏页面共用同一写入结果；业务拒绝不能确认乐观状态。
+pub(super) fn toggle_result(result: anyhow::Result<ApiResponse>) -> Result<(), String> {
+    let response = result.map_err(|err| err.to_string())?;
+    match response_code(&response) {
+        200 => Ok(()),
+        code => Err(code.to_string()),
+    }
 }
 
 pub(super) fn response_message(response: &ApiResponse) -> String {

@@ -15,8 +15,9 @@ the component licenses below are not replaced by CNMPlayer's AGPL-3.0-only licen
 - Origin: CRIA was maintained in this repository as the vendored `ncm-api-rs/` crate and split into its own
   repository with its history preserved. It originates from [ncm-api-rs](https://github.com/imsyy/ncm-api-rs)
   (WTFPL v2), a Rust port of [NeteaseCloudMusicApi Enhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)
-  (MIT), and keeps its endpoints in sync with api-enhanced. CRIA's `ACKNOWLEDGEMENTS.md` preserves both upstream
-  notices; the MIT notice that applies to the ported code is reproduced below as well.
+  (MIT). CRIA is maintained independently and uses [MFC-Creations/NeteaseCloudMusicApi](https://github.com/MFC-Creations/NeteaseCloudMusicApi)
+  as its primary behavioral reference. CRIA's `ACKNOWLEDGEMENTS.md` preserves the upstream notices;
+  the applicable MIT notices are also reproduced below.
 
 ### CRIA license text
 
@@ -44,12 +45,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### NeteaseCloudMusicApi Enhanced license text (ported by CRIA)
+### NeteaseCloudMusicApi Enhanced and MFC-Creations/NeteaseCloudMusicApi license notices
 
 ```text
 The MIT License (MIT)
 
 Copyright (c) 2013-2022 Binaryify
+Copyright (c) 2026 MFC-Creations
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

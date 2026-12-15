@@ -1,7 +1,32 @@
 use super::ListenSession;
+use super::scrobble_accepted;
 use crate::app::playback_controller::PlaybackTrack;
+use cria::ApiResponse;
+use serde_json::json;
 use std::time::Duration;
 use std::time::Instant;
+
+#[test]
+fn scrobble_requires_both_steps_to_succeed() {
+    let mut response = ApiResponse {
+        status: 200,
+        body: json!({
+            "code": "200",
+            "details": {"startplay": {"code": 200}, "play": {"code": "200"}}
+        }),
+        cookie: Vec::new(),
+    };
+    assert!(scrobble_accepted(&response));
+    for step in ["startplay", "play"] {
+        for failure in [json!({"code": "502"}), json!({"code": 401}), json!({})] {
+            response.body["details"][step] = failure;
+            assert!(!scrobble_accepted(&response));
+        }
+        response.body["details"][step] = json!({"code": 200});
+    }
+    response.body["code"] = json!("403");
+    assert!(!scrobble_accepted(&response));
+}
 
 fn track(duration_secs: i64) -> PlaybackTrack {
     PlaybackTrack {

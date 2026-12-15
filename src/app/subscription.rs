@@ -5,6 +5,7 @@ use super::likes::LikeToggleTask;
 use super::likes::ToggleOutcome;
 use super::owned_task::peek_shared;
 use super::owned_task::spawn_shared;
+use super::response::toggle_result;
 use crate::status;
 
 /// 歌手 / 歌单 / 专辑收藏键：`artist:ID`、`playlist:ID`、`album:ID`。
@@ -31,21 +32,7 @@ async fn subscribe_request(mut api: ApiState, key: String, target: bool) -> Resu
         "album" => api.album_sub(id, target).await,
         _ => return Err(format!("bad subscription key: {key}")),
     };
-    match result {
-        Ok(response) => {
-            let code = response
-                .body
-                .get("code")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(response.status);
-            if code == 200 {
-                Ok(())
-            } else {
-                Err(code.to_string())
-            }
-        }
-        Err(err) => Err(err.to_string()),
-    }
+    toggle_result(result)
 }
 
 impl App {

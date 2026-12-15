@@ -74,6 +74,7 @@ async fn api_network_and_malformed_lyrics_remain_retryable() {
         vec![
             response(json!({"code": 502})),
             response(json!({"code": 502, "lrc": {"lyric": "must not accept error text"}})),
+            response(json!({"code": "502", "nolyric": true})),
             response(json!({"lrc": {"lyric": "missing success code"}})),
             Ok(ApiResponse {
                 status: 500,

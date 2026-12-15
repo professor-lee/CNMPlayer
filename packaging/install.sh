@@ -9,15 +9,16 @@
 set -eu
 REPO=professor-lee/CNMPlayer
 BASE=https://github.com/$REPO/releases
-STAGE='' TMPLINK='' OLD_DIR='' OLD_LINK='' KEEP=0
+STAGE='' LINK_DIR='' OLD_DIR='' OLD_LINK='' KEEP=0
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 
 cleanup() {
-    if [ -n "${TMPLINK:-}" ]; then
-        rm -f "$TMPLINK" 2>/dev/null || true
-        TMPLINK=
+    if [ -n "${LINK_DIR:-}" ]; then
+        rm -f "$LINK_DIR/cnmplayer" 2>/dev/null || true
+        rmdir "$LINK_DIR" 2>/dev/null || true
+        LINK_DIR=
     fi
     [ -n "${STAGE:-}" ] || return 0
     if [ "${KEEP:-0}" = 1 ]; then STAGE=; return 0; fi
@@ -188,9 +189,8 @@ install_release() {
 commit() {
     _target=.cnmplayer/${STAGE##*/}/cnmplayer
     if [ -n "$OLD_DIR" ]; then
-        TMPLINK=$(mktemp "$PRIV/.link.XXXXXX") || die "cannot stage launcher"
-        rm -f "$TMPLINK"
-        ln -s "$_target" "$TMPLINK" || die "cannot create launcher"
+        LINK_DIR=$(mktemp -d "$PRIV/.link.XXXXXX") || die "cannot stage launcher"
+        ln -s "$_target" "$LINK_DIR/cnmplayer" || die "cannot create launcher"
         # Recheck the original bytes, not just the new receipt/binary pair.
         existing_hashes
         if [ "$_receipt_hash" != "$OLD_RECEIPT_HASH" ] || [ "$_binary_hash" != "$OLD_BINARY_HASH" ]; then
@@ -198,13 +198,19 @@ commit() {
         fi
         [ "$(readlink "$LAUNCHER" 2>/dev/null || true)" = "$OLD_LINK" ] || die "launcher changed while installing"
         KEEP=1
-        mv -f "$TMPLINK" "$LAUNCHER" || { KEEP=0; die "cannot switch launcher"; }
-        TMPLINK=
+        # Use the parent as the destination. A directory that replaces the
+        # launcher during mv must collide, not receive the staged link.
+        mv -f "$LINK_DIR/cnmplayer" "$INSTALL_DIR/" || { KEEP=0; die "cannot switch launcher"; }
     else
         KEEP=1
         # The target basename is cnmplayer. Name its parent as the destination so
         # a late directory at $LAUNCHER is a collision, not a directory to enter.
         ln -s "$_target" "$INSTALL_DIR/" || { KEEP=0; die "refusing to replace a file that appeared at $LAUNCHER"; }
+    fi
+    # Never retire the old version unless the launcher points at this one.
+    if [ "$(readlink "$LAUNCHER" 2>/dev/null || true)" != "$_target" ]; then
+        if [ -n "$LINK_DIR" ] && [ -L "$LINK_DIR/cnmplayer" ]; then KEEP=0; fi
+        die "launcher changed during switch"
     fi
     ACTIVE_DIR=$STAGE
     STAGE=
@@ -226,11 +232,19 @@ summary() {
     _winner=$(command -v cnmplayer 2>/dev/null || true)
     if [ -n "$_winner" ] && [ "$_winner" != "$LAUNCHER" ]; then
         say "Warning: 'cnmplayer' resolves first to $_winner, not the launcher above."
-    elif [ -z "$_winner" ]; then
-        _q=$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")
-        say "PATH hint: add this directory before other entries in PATH, for example:"
-        say "  export PATH='$_q':\"\$PATH\""
     fi
+    case "$INSTALL_DIR" in
+        *:*)
+            _q=$(printf '%s' "$LAUNCHER" | sed "s/'/'\\\\''/g")
+            say "This directory contains ':' and cannot be a single PATH entry. Run directly:"
+            say "  '$_q'" ;;
+        *)
+            if [ -z "$_winner" ]; then
+                _q=$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")
+                say "PATH hint: add this directory before other entries in PATH, for example:"
+                say "  export PATH='$_q':\"\$PATH\""
+            fi ;;
+    esac
     if [ "$OS" = linux ]; then
         say "Runtime hint: GNU/Linux packages require glibc and the native libraries below."
         say "Typical packages: alsa-lib, chafa, glib2, openssl, pipewire."

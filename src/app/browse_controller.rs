@@ -53,16 +53,7 @@ impl BrowseController {
         self.playlist.description = fetch.description;
         self.playlist.set_tracks(fetch.tracks);
         self.playlist.total_tracks = fetch.total_tracks;
-        self.playlist.pagination = fetch.paginated.then(|| {
-            super::playlist_pagination::PlaylistPagination::new(
-                crate::data::playback_session::PlaylistCursor {
-                    source_id: self.playlist.id.clone().unwrap_or_default(),
-                    next_offset: fetch.next_offset,
-                    total_tracks: fetch.total_tracks,
-                    has_more: fetch.has_more,
-                },
-            )
-        });
+        self.playlist.pagination = fetch.pagination;
         if let Some(url) = fetch.cover_url {
             self.playlist.cover.load(api.clone(), url);
         }

@@ -6,14 +6,49 @@ use super::QR_POLL_INTERVAL;
 use super::QR_RETRY_DELAY;
 use super::QrLoginCode;
 use super::QrRefresh;
+use super::credential_result;
+use super::qr_poll_result;
+use super::response_indicates_vip;
 use super::run_login_request;
 use crate::app::api::ApiState;
 use crate::data::config::Language;
 use compio::time::timeout;
+use cria::ApiResponse;
 use cyper::Client;
 use futures::channel::oneshot;
+use serde_json::json;
 use std::time::Duration;
 use std::time::Instant;
+
+#[test]
+fn string_qr_states_do_not_log_in_early() {
+    let poll = |code: &str| {
+        qr_poll_result(
+            &ApiResponse {
+                status: 200,
+                body: json!({"code": code}),
+                cookie: Vec::new(),
+            },
+            Language::En,
+        )
+    };
+    assert!(matches!(poll("800"), Ok(LoginUpdate::Expired)));
+    for code in ["801", "802"] {
+        assert!(matches!(poll(code), Ok(LoginUpdate::Waiting(_))));
+    }
+    assert!(matches!(poll("803"), Ok(LoginUpdate::Success(_))));
+}
+
+#[test]
+fn rejected_login_and_vip_responses_override_normalized_status() {
+    let rejected = ApiResponse {
+        status: 200,
+        body: json!({"code": "401", "data": {"isVip": true}}),
+        cookie: Vec::new(),
+    };
+    assert!(credential_result(&rejected, Language::En).is_err());
+    assert!(!response_indicates_vip(&rejected));
+}
 
 fn api(cookie: Option<&str>) -> ApiState {
     ApiState::new(
