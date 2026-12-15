@@ -167,7 +167,7 @@ irm https://cnmplayer.professorlee.work/install.ps1 | iex
 
 These commands run the hosted scripts directly. You can inspect the [Unix](https://cnmplayer.professorlee.work/install.sh) and [PowerShell](https://cnmplayer.professorlee.work/install.ps1) scripts first. Both install for the current user and verify the downloaded archive against `SHA256SUMS` from the same GitHub Release. To upgrade, run the command again. Set `CNMPLAYER_VERSION` to pin a release tag or `CNMPLAYER_INSTALL_DIR` to choose an installation directory.
 
-On Windows the installer adds its directory to your user `PATH` and the current PowerShell session, without changing the system `PATH`. Run `cnmplayer` immediately. If your environment restricts scripts, use the ZIP below. Linux and macOS leave `PATH` unchanged and print a hint if needed.
+On Windows the installer adds its directory to your user `PATH` and the current PowerShell session, without changing the system `PATH`. Run `cnmplayer` immediately. If your environment restricts scripts, use the ZIP below. Linux and macOS leave `PATH` unchanged and print a hint if needed. If the directory contains `:`, use the printed command to launch it directly instead of adding it to `PATH`.
 
 ### Arch Linux (AUR)
 
@@ -194,8 +194,6 @@ tar -xJf CNMPlayer_vX.Y.Z_linux_amd64.tar.xz
 ```
 
 ### Build from source
-
-The commands below build the public default branch. For this integration branch, see [Development](#development) for the required CRIA checkout.
 
 ```bash
 git clone https://github.com/professor-lee/CNMPlayer.git
@@ -417,8 +415,7 @@ Fullscreen page:
 
 ## Development
 
-This integration branch builds against a sibling `../cria` checkout that provides `PlaylistSnapshot`
-and `ApiResponse::business_code`. Those APIs are not available in the published `cria-api 0.1.1`.
+Cargo fetches the pinned CRIA Git revision with playlist snapshot and business-code support. No separate CRIA checkout is needed.
 
 ```bash
 cargo run                              # development build

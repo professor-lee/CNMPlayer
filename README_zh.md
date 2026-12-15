@@ -167,7 +167,7 @@ irm https://cnmplayer.professorlee.work/install.ps1 | iex
 
 以上命令会直接执行官网托管的脚本。可以先查看 [Unix 脚本](https://cnmplayer.professorlee.work/install.sh) 或 [PowerShell 脚本](https://cnmplayer.professorlee.work/install.ps1)。两者都只为当前用户安装，用同一 GitHub Release 的 `SHA256SUMS` 校验下载包。升级时重新运行即可。可用 `CNMPLAYER_VERSION` 指定完整版本标签，用 `CNMPLAYER_INSTALL_DIR` 指定安装目录。
 
-Windows 安装成功后会把安装目录加入用户级 `PATH` 和当前 PowerShell 会话，可直接运行 `cnmplayer`，不改系统级 `PATH`。若运行环境限制脚本，可使用下文的 ZIP。Linux 和 macOS 不改 `PATH`，需要时会打印路径提示。
+Windows 安装成功后会把安装目录加入用户级 `PATH` 和当前 PowerShell 会话，可直接运行 `cnmplayer`，不改系统级 `PATH`。若运行环境限制脚本，可使用下文的 ZIP。Linux 和 macOS 不改 `PATH`，需要时会打印路径提示。若目录名含 `:`，请使用脚本打印的完整命令直接启动，不要将该目录加入 `PATH`。
 
 ### Arch Linux（AUR）
 
@@ -194,8 +194,6 @@ tar -xJf CNMPlayer_vX.Y.Z_linux_amd64.tar.xz
 ```
 
 ### 从源码构建
-
-以下命令构建公开的默认分支。本联调分支另需准备同级的 CRIA 源码，见[开发](#开发)。
 
 ```bash
 git clone https://github.com/professor-lee/CNMPlayer.git
@@ -417,8 +415,7 @@ macOS 上 `cargo build --release` 需要 Rust 与 Xcode Command Line Tools。半
 
 ## 开发
 
-本联调分支使用与播放器仓库同级的 `../cria` 源码，需包含 `PlaylistSnapshot` 和 `ApiResponse::business_code`。
-已发布的 `cria-api 0.1.1` 不含这些接口。
+Cargo 会自动拉取支持歌单快照与业务码解析的 CRIA 固定 Git 提交，无须另行克隆 CRIA。
 
 ```bash
 cargo run                              # 开发构建
