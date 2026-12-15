@@ -3,13 +3,13 @@ use crate::app::sidebar::SIDEBAR_ANIM_DURATION;
 use crate::data::config::Language;
 use crate::data::config::{Config, VisualizeMode};
 use crate::lyrics::LyricLine;
+use crate::render::cover_renderer::render_cover_ascii;
 use crate::render::motion::{Curve, Transition};
 use crate::tmplayer::app::scope::ScopeGain;
 use crate::tmplayer::audio::spectrum::Spectrum;
 use crate::tmplayer::data::playlist::Playlist;
 use crate::tmplayer::render::cover_cache::CoverCache;
 use crate::tmplayer::render::cover_cache::CoverKey;
-use crate::tmplayer::render::cover_renderer::render_cover_ascii;
 use crate::ui::theme::Theme;
 use crate::ui::theme::{ThemeTransition, start_theme_transition};
 use std::cell::RefCell;
@@ -312,7 +312,9 @@ impl AppState {
 
         std::thread::spawn(move || {
             while let Ok(req) = cover_render_req_rx.recv() {
-                let ascii = render_cover_ascii(&req.bytes, req.key.width, req.key.height)
+                let ascii = image::load_from_memory(&req.bytes)
+                    .ok()
+                    .map(|img| render_cover_ascii(&img, req.key.width, req.key.height))
                     .unwrap_or_else(|| fill_ascii(req.key.width, req.key.height, req.placeholder));
 
                 let _ = cover_render_res_tx.send(CoverRenderResult {

@@ -139,23 +139,31 @@ impl CoverGate {
         }
     }
 
-    async fn acquire(&self, timeout: Duration) -> Result<CoverGatePermit<'_>> {
-        compio::time::timeout(timeout, async {
-            loop {
-                if let Ok(permit) = self.try_acquire() {
-                    break permit;
-                }
-                compio::time::sleep(Duration::from_millis(10)).await;
+    async fn wait_for_slot(&self) -> CoverGatePermit<'_> {
+        loop {
+            if let Ok(permit) = self.try_acquire() {
+                return permit;
             }
-        })
-        .await
-        .map_err(|_| anyhow!("cover admission timed out"))
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn acquire(&self, timeout: Duration) -> Result<CoverGatePermit<'_>> {
+        compio::time::timeout(timeout, self.wait_for_slot())
+            .await
+            .map_err(|_| anyhow!("cover admission timed out"))
     }
 }
 
 #[derive(Debug)]
 struct CoverGatePermit<'a> {
     gate: &'a CoverGate,
+}
+
+/// Once the tile is local, contention is not an image failure. The UI owner
+/// cancels the pending task if this size or tile is no longer needed.
+pub(super) async fn cover_decode_permit() -> impl Send {
+    COVER_VALIDATION_GATE.wait_for_slot().await
 }
 
 impl Drop for CoverGatePermit<'_> {
@@ -650,16 +658,8 @@ impl ApiState {
     /// complete.
     pub(super) async fn fetch_original_cover_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let url = cover_url_for_download(url);
-        Ok(self
-            .fetch_cover_with_timeout(
-                &url,
-                COVER_NETWORK_TIMEOUT,
-                false,
-                false,
-                MAX_ORIGINAL_COVER_BYTES,
-            )
-            .await?
-            .0)
+        self.fetch_cover_with_timeout(&url, COVER_NETWORK_TIMEOUT, MAX_ORIGINAL_COVER_BYTES)
+            .await
     }
 
     /// Playback cover path: request the CDN's display-sized artwork.
@@ -668,22 +668,16 @@ impl ApiState {
             .await
     }
 
-    /// UI consumers keep the one validated decode, reduced off the reactor.
-    pub(super) async fn fetch_cover_image(
-        &self,
-        url: &str,
-    ) -> Result<std::sync::Arc<image::DynamicImage>> {
+    /// Tiles keep encoded bytes. Only visible surfaces need a decoded bitmap.
+    pub(super) async fn fetch_tile_cover(&self, url: &str) -> Result<std::sync::Arc<[u8]>> {
         let url = cover_url_for_display(url);
-        self.fetch_cover_with_timeout(
-            &url,
-            COVER_NETWORK_TIMEOUT,
-            true,
-            true,
-            MAX_COVER_IMAGE_BYTES,
-        )
-        .await?
-        .1
-        .ok_or_else(|| anyhow!("cover image URL was empty"))
+        let bytes = self
+            .fetch_cover_with_timeout(&url, COVER_NETWORK_TIMEOUT, MAX_COVER_IMAGE_BYTES)
+            .await?;
+        if bytes.is_empty() {
+            bail!("cover image URL was empty");
+        }
+        Ok(bytes.into())
     }
 
     async fn fetch_cover_bytes_with_timeout(
@@ -691,23 +685,33 @@ impl ApiState {
         url: &str,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
-        Ok(self
-            .fetch_cover_with_timeout(url, timeout, false, true, MAX_COVER_IMAGE_BYTES)
-            .await?
-            .0)
+        let bytes = self
+            .fetch_cover_with_timeout(url, timeout, MAX_COVER_IMAGE_BYTES)
+            .await?;
+        if bytes.is_empty() {
+            return Ok(bytes);
+        }
+        // Only fully decoded covers may enter the playback disk cache.
+        let permit = COVER_VALIDATION_GATE.acquire(timeout).await?;
+        compio::runtime::spawn_blocking(move || -> Result<_> {
+            let _permit = permit;
+            load_from_memory(&bytes)?;
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| anyhow!("cover image validation task panicked"))?
+        .with_context(|| format!("invalid cover image: {url}"))
     }
 
     async fn fetch_cover_with_timeout(
         &self,
         url: &str,
         timeout: Duration,
-        keep_image: bool,
-        decode_image: bool,
         max_bytes: usize,
-    ) -> Result<(Vec<u8>, Option<std::sync::Arc<image::DynamicImage>>)> {
+    ) -> Result<Vec<u8>> {
         let url = url.trim();
         if url.is_empty() {
-            return Ok((Vec::new(), None));
+            return Ok(Vec::new());
         }
 
         // Do not reset the budget between headers and individual body chunks.
@@ -749,25 +753,8 @@ impl ApiState {
         .map_err(|_| anyhow!("cover download did not complete within {timeout:?}"))
         .with_context(|| format!("download cover image timed out: {url}"))??;
 
-        if !decode_image {
-            validate_cover_bytes(&bytes).with_context(|| format!("invalid cover image: {url}"))?;
-            return Ok((bytes, None));
-        }
-
-        // Blocking decoders cannot be cancelled. The closure, not its caller,
-        // owns admission until it finishes, even if the awaiting task is dropped.
-        let permit = COVER_VALIDATION_GATE.acquire(timeout).await?;
-        let validated = compio::runtime::spawn_blocking(move || -> Result<_> {
-            let _permit = permit;
-            validate_cover_bytes(&bytes)?;
-            let decoded = load_from_memory(&bytes)?;
-            let image = keep_image.then(|| std::sync::Arc::new(decoded.thumbnail(500, 500)));
-            Ok((bytes, image))
-        })
-        .await
-        .map_err(|_| anyhow!("cover image validation task panicked"))?
-        .with_context(|| format!("invalid cover image: {url}"))?;
-        Ok(validated)
+        validate_cover_bytes(&bytes).with_context(|| format!("invalid cover image: {url}"))?;
+        Ok(bytes)
     }
 }
 

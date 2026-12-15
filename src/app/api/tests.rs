@@ -32,6 +32,21 @@ async fn busy_cover_decoder_waits_for_capacity_instead_of_losing_image() {
 }
 
 #[compio::test]
+async fn local_cover_waiter_survives_a_network_deadline() {
+    let gate = super::CoverGate::new(1);
+    let held = gate.try_acquire().unwrap();
+    let local = gate.wait_for_slot();
+    futures::pin_mut!(local);
+    assert!(futures::poll!(&mut local).is_pending());
+    assert!(gate.acquire(Duration::from_millis(1)).await.is_err());
+    drop(held);
+    let _decoded = compio::time::timeout(Duration::from_secs(1), local)
+        .await
+        .expect("waiting for a local decode slot must outlive a network timeout");
+    assert!(gate.try_acquire().is_err());
+}
+
+#[compio::test]
 async fn cover_network_deadline_is_not_reset_after_headers() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

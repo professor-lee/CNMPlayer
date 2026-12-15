@@ -1,5 +1,5 @@
 use super::*;
-use crate::render::cover_pipeline::{CoverKey, CoverPipeline, CoverStatus, ImagePhase};
+use crate::render::cover_pipeline::{CoverKey, CoverPipeline, CoverSource, CoverStatus};
 use std::time::{Duration, Instant};
 
 fn source(protocol: GraphicsProtocol) -> (CoverPipeline, CoverKey) {
@@ -19,8 +19,12 @@ fn source(protocol: GraphicsProtocol) -> (CoverPipeline, CoverKey) {
         24,
         |x, y| image::Rgba([(x / 4 * 40) as u8, (y / 6 * 60) as u8, 20, 255]),
     )));
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
     covers.begin_frame();
-    covers.request_image(key, &image, ImagePhase::Stable);
+    covers.request(key, &encoded.into_inner().into(), CoverSource::Playback);
     covers.end_frame();
     let deadline = Instant::now() + Duration::from_secs(3);
     while covers.status(key) != CoverStatus::Ready {

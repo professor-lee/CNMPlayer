@@ -9,6 +9,12 @@ fn image() -> Arc<DynamicImage> {
     )))
 }
 
+fn encoded() -> Arc<[u8]> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image().write_to(&mut buf, image::ImageFormat::Png).unwrap();
+    buf.into_inner().into()
+}
+
 fn wait(covers: &mut CoverPipeline, key: CoverKey) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while !matches!(covers.status(key), CoverStatus::Ready | CoverStatus::Failed) {
@@ -28,7 +34,7 @@ fn final_cells_reuse_content_and_resize_discards_old_geometry() {
         height: 3,
     };
     covers.begin_frame();
-    covers.request_image(key, &image(), ImagePhase::Stable);
+    covers.request(key, &encoded(), CoverSource::Tile);
     covers.end_frame();
     wait(&mut covers, key);
     assert_eq!(covers.status(key), CoverStatus::Ready);
@@ -39,7 +45,7 @@ fn final_cells_reuse_content_and_resize_discards_old_geometry() {
     let frame = covers.frame(key).unwrap().clone();
     covers.begin_frame();
     assert_eq!(
-        covers.request_bytes(key, b"invalid", ImagePhase::Moving),
+        covers.request(key, &Arc::from(*b"invalid"), CoverSource::Tile),
         CoverStatus::Ready
     );
     covers.end_frame();
@@ -51,7 +57,7 @@ fn final_cells_reuse_content_and_resize_discards_old_geometry() {
         ..key
     };
     covers.begin_frame();
-    covers.request_image(resized, &image(), ImagePhase::Stable);
+    covers.request(resized, &encoded(), CoverSource::Tile);
     covers.end_frame();
     assert!(covers.frame(key).is_none());
     wait(&mut covers, resized);
@@ -68,19 +74,19 @@ fn failure_ends_loading_without_retries_and_superseded_preview_stays_absent() {
         height: 2,
     };
     covers.begin_frame();
-    covers.request_bytes(old, b"invalid", ImagePhase::Stable);
+    covers.request(old, &Arc::from(*b"invalid"), CoverSource::Tile);
     covers.end_frame();
     wait(&mut covers, old);
     for _ in 0..4 {
         assert_eq!(
-            covers.request_bytes(old, b"invalid", ImagePhase::Stable),
+            covers.request(old, &Arc::from(*b"invalid"), CoverSource::Tile),
             CoverStatus::Failed
         );
     }
     assert!(covers.jobs.is_empty());
     let new = CoverKey { hash: 2, ..old };
     covers.begin_frame();
-    covers.request_image(new, &image(), ImagePhase::Stable);
+    covers.request(new, &encoded(), CoverSource::Tile);
     covers.end_frame();
     covers.begin_frame();
     covers.end_frame();
