@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Offline installer tests; release jobs also pass their archive and executable."""
-import fcntl
+import errno
 import hashlib
 import io
 import os
 from pathlib import Path
 import pty
 import re
+import select
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
-import termios
+import time
 import unittest
 
 INSTALLER = Path(__file__).resolve().parents[2] / 'packaging' / 'install.sh'
@@ -382,26 +384,61 @@ esac
                 self.assertNotIn(FONT, (self.home / 'requests').read_text())
                 self.assertFalse(dest.exists())
 
+    def run_piped_installer(self, answer):
+        # forkpty gives the child a controlling terminal on both Darwin and Linux.
+        # Only the shell's script goes through stdin; the reply belongs to /dev/tty.
+        deadline = time.monotonic() + 15
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                os.chdir(self.home)
+                os.execve('/bin/sh', ['sh', '-c', 'cat "$1" | sh', 'sh', str(INSTALLER)], self.env)
+            finally:
+                os._exit(127)
+
+        output = bytearray()
+        answered = False
+        exited = False
+        try:
+            os.set_blocking(master, False)
+            while not exited:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.fail(f'installer PTY timeout (answered={answered}): {output!r}')
+                if select.select([master], [], [], min(remaining, 0.1))[0]:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError as error:
+                        if error.errno != errno.EIO:  # Linux returns EIO on PTY hangup, macOS EOF.
+                            raise
+                        chunk = b''
+                    if chunk:
+                        output.extend(chunk)
+                        if not answered and b'[y/N]' in output:
+                            os.write(master, answer)
+                            answered = True
+                        continue
+                exited, status = os.waitpid(pid, os.WNOHANG)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+            return output
+        finally:
+            os.close(master)
+            if not exited:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+
     def test_piped_installer_reads_consent_from_terminal_only(self):
         dest = self.font_host()
         self.env['TERM'] = 'xterm'
         archive = self.fixture()
         for answer, accepted in [(b'\n', False), (b'n\n', False), (b'y\n', True)]:
             with self.subTest(answer=answer):
-                master, slave = pty.openpty()
-                try:
-                    def attach_tty():
-                        os.setsid()
-                        fcntl.ioctl(2, termios.TIOCSCTTY, 0)
-
-                    os.write(master, answer)
-                    result = subprocess.run(['sh'], input=INSTALLER.read_bytes(), stdout=subprocess.PIPE,
-                                            stderr=slave, env=self.env, cwd=self.home, timeout=15, preexec_fn=attach_tty)
-                    output = os.read(master, 16384)
-                finally:
-                    os.close(slave)
-                    os.close(master)
-                self.assertEqual(result.returncode, 0, output)
+                output = self.run_piped_installer(answer)
                 self.assertIn(b'[y/N]', output)
                 self.assertIn(b'[==========----------]  50%', output)
                 self.assertIn(b'[====================] 100%', output)

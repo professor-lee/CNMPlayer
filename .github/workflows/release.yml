@@ -12,6 +12,7 @@ on:
       - '.github/workflows/release.yml'
       - '.github/scripts/publish_release.py'
       - '.github/scripts/test_publish_release.py'
+      - '.github/scripts/test_install_unix.py'
       - 'packaging/install.sh'
       - 'packaging/install.ps1'
     tags: ['v*']
