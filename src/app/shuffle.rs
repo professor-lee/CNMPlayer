@@ -1,12 +1,12 @@
 //! 随机播放序列：一轮内每首歌只出现一次，“上一首”沿真实播放历史回退。
 //!
 //! 序列按歌曲 id 记账而不是按队列下标，所以分页追加、漫游裁剪前缀等改动
-//! 队列的路径不需要逐个通知；每次取下一首/上一首前与当前队列对账即可：
+//! 队列的路径不需要逐个通知；只在队列结构发生变化时重新对账：
 //! 移出队列的歌从历史和待播中删去，新加入的歌单独洗牌后排在本轮剩余曲目之后。
 
-use super::playback_controller::PlaybackTrack;
+use super::playback_controller::PlaybackQueue;
 use crate::data::playback_session::PlaybackShuffleState;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::hash::RandomState;
 
@@ -21,7 +21,8 @@ pub(super) struct ShuffleOrder {
     /// 本轮待播的歌，末尾为下一首。
     upcoming: Vec<String>,
     /// 本轮已经排过的歌（已播 + 待播 + 当前）；不在其中的队列歌曲视为新加入。
-    round: HashSet<String>,
+    round: HashMap<String, usize>,
+    rows_revision: Option<u64>,
     rng: SplitMix64,
 }
 
@@ -35,7 +36,8 @@ impl ShuffleOrder {
             current: None,
             history: Vec::new(),
             upcoming: Vec::new(),
-            round: HashSet::new(),
+            round: HashMap::new(),
+            rows_revision: None,
             rng: SplitMix64(seed),
         }
     }
@@ -46,11 +48,12 @@ impl ShuffleOrder {
         self.history.clear();
         self.upcoming.clear();
         self.round.clear();
+        self.rows_revision = None;
     }
 
     /// 播放记忆用的洗牌进度；`current` 由记忆里的当前曲恢复。
     pub(super) fn snapshot(&self) -> PlaybackShuffleState {
-        let mut round: Vec<String> = self.round.iter().cloned().collect();
+        let mut round: Vec<String> = self.round.keys().cloned().collect();
         round.sort_unstable();
         PlaybackShuffleState {
             history: self.history.clone(),
@@ -65,17 +68,19 @@ impl ShuffleOrder {
         let skip = state.history.len().saturating_sub(HISTORY_LIMIT);
         self.history = state.history.into_iter().skip(skip).collect();
         // 待播必须算在本轮内，否则对账会把它们当作新歌再排一次。
-        self.round = state.round.into_iter().collect();
-        self.round.extend(state.upcoming.iter().cloned());
+        // 存档不持久化下标；第一次 sync 按恢复后的队列重新建立映射。
+        self.round.extend(
+            state
+                .round
+                .into_iter()
+                .chain(state.upcoming.iter().cloned())
+                .map(|id| (id, 0)),
+        );
         self.upcoming = state.upcoming;
     }
 
     /// 本轮下一首；本轮播完后重新洗一轮。队列只有一首时重播当前曲。
-    pub(super) fn next(
-        &mut self,
-        queue: &[PlaybackTrack],
-        current: Option<usize>,
-    ) -> Option<usize> {
+    pub(super) fn next(&mut self, queue: &PlaybackQueue, current: Option<usize>) -> Option<usize> {
         self.sync(queue, current);
         if queue.is_empty() {
             return None;
@@ -89,74 +94,74 @@ impl ShuffleOrder {
         if let Some(previous) = self.current.replace(id) {
             self.push_history(previous);
         }
-        self.current.as_deref().and_then(|id| position(queue, id))
+        self.current
+            .as_ref()
+            .and_then(|id| self.round.get(id).copied())
     }
 
     /// 回到上一首实际播放过的歌；没有历史时返回 `None`（与顺序播放在首曲时一致）。
     /// 被回退的当前曲放回待播末尾，再按下一首会回到它。
     pub(super) fn previous(
         &mut self,
-        queue: &[PlaybackTrack],
+        queue: &PlaybackQueue,
         current: Option<usize>,
     ) -> Option<usize> {
         self.sync(queue, current);
-        while let Some(id) = self.history.pop() {
-            if let Some(index) = position(queue, &id) {
-                if let Some(now) = self.current.replace(id) {
-                    self.upcoming.push(now);
-                }
-                return Some(index);
-            }
+        let id = self.history.pop()?;
+        let index = *self.round.get(&id)?;
+        if let Some(now) = self.current.replace(id) {
+            self.upcoming.push(now);
         }
-        None
+        Some(index)
     }
 
-    /// 与队列对账：去掉已移出队列的歌、记下点播、把新加入的歌排进待播。
-    pub(super) fn sync(&mut self, queue: &[PlaybackTrack], current: Option<usize>) {
-        let ids: HashSet<&str> = queue.iter().map(|track| track.song_id.as_str()).collect();
-        self.history.retain(|id| ids.contains(id.as_str()));
-        self.upcoming.retain(|id| ids.contains(id.as_str()));
-        self.round.retain(|id| ids.contains(id.as_str()));
-
+    /// 同一份队列只检查直接点播；按 ID 保留分页前的顺序和漫游裁剪后的历史。
+    pub(super) fn sync(&mut self, queue: &PlaybackQueue, current: Option<usize>) {
         let current_id = current
-            .and_then(|index| queue.get(index))
+            .and_then(|i| queue.get(i))
             .map(|track| track.song_id.as_str());
+        if self.rows_revision != Some(queue.rows_revision()) {
+            let mut positions = HashMap::with_capacity(queue.len());
+            let mut added = Vec::new();
+            for (index, track) in queue.iter().enumerate() {
+                let id = &track.song_id;
+                // 旧的线性查找返回首个同名 ID；重复项不得覆盖该下标。
+                if positions.contains_key(id) {
+                    continue;
+                }
+                if !self.round.contains_key(id) && current_id != Some(id) {
+                    added.push(id.clone());
+                }
+                positions.insert(id.clone(), index);
+            }
+            self.round = positions;
+            self.rows_revision = Some(queue.rows_revision());
+            self.history.retain(|id| self.round.contains_key(id));
+            self.upcoming.retain(|id| self.round.contains_key(id));
+            self.shuffle(&mut added);
+            // 待播从末尾取，新加入的歌排在本轮已有曲目之后。
+            self.upcoming.splice(0..0, added);
+        }
         if self.current.as_deref() != current_id {
             if let Some(previous) = self.current.take()
-                && ids.contains(previous.as_str())
+                && self.round.contains_key(&previous)
             {
                 self.push_history(previous);
             }
             if let Some(id) = current_id {
-                // 直接点播的歌算作本轮已播，不再从待播里排到它。
                 self.upcoming.retain(|upcoming| upcoming != id);
-                self.round.insert(id.to_string());
             }
             self.current = current_id.map(str::to_string);
         }
-
-        let mut seen = HashSet::new();
-        let mut added: Vec<String> = queue
-            .iter()
-            .map(|track| track.song_id.as_str())
-            .filter(|id| !self.round.contains(*id) && seen.insert(*id))
-            .map(str::to_string)
-            .collect();
-        self.shuffle(&mut added);
-        self.round.extend(added.iter().cloned());
-        // 待播从末尾取，插到开头即排在本轮已洗好的曲目之后。
-        self.upcoming.splice(0..0, added);
     }
 
-    /// 本轮还没播的歌数（截至上次对账）。
     pub(super) fn remaining(&self) -> usize {
         self.upcoming.len()
     }
 
-    /// 对账后本轮是否已经播完。
     pub(super) fn round_exhausted(
         &mut self,
-        queue: &[PlaybackTrack],
+        queue: &PlaybackQueue,
         current: Option<usize>,
     ) -> bool {
         self.sync(queue, current);
@@ -170,10 +175,9 @@ impl ShuffleOrder {
         }
     }
 
-    fn start_round(&mut self, queue: &[PlaybackTrack]) {
-        self.round.clear();
-        for track in queue {
-            if self.round.insert(track.song_id.clone())
+    fn start_round(&mut self, queue: &PlaybackQueue) {
+        for (index, track) in queue.iter().enumerate() {
+            if self.round.get(&track.song_id) == Some(&index)
                 && self.current.as_deref() != Some(track.song_id.as_str())
             {
                 self.upcoming.push(track.song_id.clone());
@@ -190,10 +194,6 @@ impl ShuffleOrder {
         }
         self.history.push(id);
     }
-}
-
-fn position(queue: &[PlaybackTrack], id: &str) -> Option<usize> {
-    queue.iter().position(|track| track.song_id == id)
 }
 
 struct SplitMix64(u64);
