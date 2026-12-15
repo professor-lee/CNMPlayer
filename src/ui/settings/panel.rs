@@ -2,8 +2,8 @@
 
 use super::{
     MEDIA_NAME_LABEL, adjust_path_window, audio_quality_label, caret_display_col,
-    clip_to_display_width, display_width, download_quality_label, draw_theme_preview, modal_block,
-    path_window, scroll_for_focus,
+    clip_to_display_width, download_quality_label, draw_theme_preview, modal_block, path_window,
+    scroll_for_focus,
 };
 use crate::app::settings_controller::{
     SETTINGS_DOWNLOAD_ITEMS, SETTINGS_GENERAL_ROWS, SettingsTextEdit, lyrics_settings_row_enabled,
@@ -441,11 +441,16 @@ impl SettingsPanel<'_> {
     }
 }
 
-/// Advance by terminal columns, not UTF-8 bytes. Drawing borrowed spans avoids
-/// constructing a formatted String and a paragraph for each settings row.
+/// Use the renderer's end column: whole-string widths can combine separate cells.
 fn write_part(frame: &mut Frame, area: &mut Rect, text: &str, style: Style) {
-    frame.render_widget(Span::styled(text, style), *area);
-    let used = display_width(text).min(usize::from(area.width)) as u16;
-    area.x += used;
-    area.width -= used;
+    *area = area.intersection(frame.area());
+    if area.is_empty() {
+        return;
+    }
+    let (end, _) =
+        frame
+            .buffer_mut()
+            .set_stringn(area.x, area.y, text, usize::from(area.width), style);
+    area.width -= end - area.x;
+    area.x = end;
 }

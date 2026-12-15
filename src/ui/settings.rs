@@ -7,6 +7,7 @@ use crate::data::config::{AudioQuality, DownloadQuality, Language};
 use crate::tmplayer::data::about::{BrailleImage, about_info, about_version_line};
 use crate::tmplayer::ui::borders::SOLID_BORDER;
 use ratatui::Frame;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -126,12 +127,17 @@ const KEYBIND_PAGE_HINT: [&str; 2] = [
 #[cfg(target_os = "macos")]
 use crate::mac::keybinds::KEYBIND_PAGE_HINT;
 
+// Match Ratatui's extra cell for halfwidth kana sound marks when scrolling.
+fn edit_char_width(ch: char) -> usize {
+    if ch.is_control() {
+        return 0;
+    }
+    usize::from(ch.encode_utf8(&mut [0; 4]).cell_width())
+}
+
 /// 光标所在的显示列（按字符宽度累计）。
 pub(crate) fn caret_display_col(text: &str, cursor: usize) -> usize {
-    text.chars()
-        .take(cursor)
-        .map(|ch| ch.width().unwrap_or(0))
-        .sum()
+    text.chars().take(cursor).map(edit_char_width).sum()
 }
 
 /// 编辑态窗口的左边界：**只在光标撞到边界时**挪动，且**一次只挪一个字符**。
@@ -171,7 +177,7 @@ pub(crate) fn path_window(
     let mut chars = 0;
     let mut caret = None;
     for (idx, (pos, ch)) in text.char_indices().enumerate() {
-        let next = col + ch.width().unwrap_or(0);
+        let next = col + edit_char_width(ch);
         if next <= start_col || col < start_col {
             start = pos + ch.len_utf8();
             // Only a wide glyph cut by the left edge needs replacement spaces.
@@ -213,7 +219,7 @@ fn clip_to_display_width(text: &str, max_width: usize) -> &str {
     }
     let mut used = 0;
     for (pos, ch) in text.char_indices() {
-        used += ch.width().unwrap_or(0);
+        used += edit_char_width(ch);
         if used > max_width {
             return &text[..pos];
         }

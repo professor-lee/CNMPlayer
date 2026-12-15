@@ -42,6 +42,49 @@ fn caret_column_counts_wide_chars() {
     assert_eq!(caret_display_col("/tmp/音乐", 0), 0);
 }
 
+#[test]
+fn download_editor_uses_painted_cells_for_caret_and_scroll() {
+    use crate::app::settings_controller::SettingsTextEdit;
+    use crate::data::config::Config;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+
+    let config = Config::default();
+    let theme = Theme::default();
+    for fullscreen in [false, true] {
+        for name in ["لا", "ｶﾞ"] {
+            for prefix in ["/tmp/", "/a/very/long/directory/"] {
+                let mut edit = SettingsTextEdit::new(format!("{prefix}{name}X"));
+                let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
+                for at_end in [true, false] {
+                    let mut row = Rect::default();
+                    terminal
+                        .draw(|frame| {
+                            let panel = SettingsPanel {
+                                area: frame.area(),
+                                theme: &theme,
+                                config: &config,
+                                language: Language::En,
+                                vip: false,
+                                fullscreen,
+                            };
+                            let rows = panel.download(frame, 1, true, "", Some(&mut edit), false);
+                            row = rows.iter().nth(1).unwrap().1;
+                        })
+                        .unwrap();
+                    let start = row.x + "  Download Path: ".len() as u16;
+                    let x = (start + prefix.len() as u16 + 2).min(row.right() - 2);
+                    let buf = terminal.backend().buffer();
+                    assert_eq!(buf[(x, row.y)].symbol(), "X", "{}", edit.buffer);
+                    let caret = x + u16::from(at_end);
+                    assert!(buf[(caret, row.y)].modifier.contains(Modifier::REVERSED));
+                    edit.move_cursor(-1);
+                }
+            }
+        }
+    }
+}
 /// 窗口串：从 `start_col` 起截断，光标下标按窗口内字符位置给出。
 #[test]
 fn path_window_slices_from_the_start_column() {
