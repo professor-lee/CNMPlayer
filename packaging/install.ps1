@@ -150,16 +150,18 @@
     }
 
     function Get-ExpectedArchiveHash($SumsPath, $ArchiveName) {
-        $found = @()
-        foreach ($line in [System.IO.File]::ReadAllLines($SumsPath)) {
-            if ($line -cmatch '^([0-9A-Fa-f]{64})[ \t]+\*?(.+?)[ \t]*$' -and $matches[2] -ceq $ArchiveName) {
-                $found += $matches[1].ToLowerInvariant()
-            }
-        }
+        # Count matching file names before validating the digest. A malformed
+        # duplicate must not disappear just because it cannot supply a hash.
+        $name = [regex]::Escape($ArchiveName)
+        $target = '(^|[ \t])\*?' + $name + '([ \t]|$)'
+        $found = @([System.IO.File]::ReadAllLines($SumsPath) -cmatch $target)
         if ($found.Count -ne 1) {
             throw "SHA256SUMS must contain exactly one entry for '$ArchiveName' (found $($found.Count)). Nothing was installed."
         }
-        $found[0]
+        if ($found[0] -cmatch ('^([0-9A-Fa-f]{64})[ \t]+\*?' + $name + '[ \t]*$')) {
+            return $matches[1].ToLowerInvariant()
+        }
+        throw "SHA256SUMS has an invalid entry for '$ArchiveName'. Nothing was installed."
     }
 
     function Expand-ReleaseArchive($ZipPath, $Destination) {
