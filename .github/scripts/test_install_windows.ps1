@@ -105,6 +105,11 @@ function Test-Case($Name, [scriptblock]$Body) {
     $savedDir = $env:CNMPLAYER_INSTALL_DIR
     $savedLocalAppData = $env:LOCALAPPDATA
     $savedFont = $env:CNMPLAYER_FONT
+    $terminalEnv = @{}
+    foreach ($key in 'CNMPLAYER_APPLY_FONT', 'WT_SESSION', 'WT_PROFILE_ID', 'TERM_PROGRAM', 'VSCODE_PID', 'TMUX', 'STY', 'ZELLIJ', 'SSH_TTY', 'SSH_CLIENT', 'SSH_CONNECTION', 'WSL_INTEROP', 'WSL_DISTRO_NAME', 'SESSIONNAME') {
+        $terminalEnv[$key] = [Environment]::GetEnvironmentVariable($key)
+        [Environment]::SetEnvironmentVariable($key, $null)
+    }
     $script:UserPath = ''
     try {
         $env:CNMPLAYER_FONT = 'never'
@@ -122,6 +127,7 @@ function Test-Case($Name, [scriptblock]$Body) {
         $env:CNMPLAYER_INSTALL_DIR = $savedDir
         $env:LOCALAPPDATA = $savedLocalAppData
         $env:CNMPLAYER_FONT = $savedFont
+        foreach ($key in $terminalEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $terminalEnv[$key]) }
         $script:NativeMode = $false
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -671,7 +677,7 @@ Test-Case 'missing release archive leaves no install or staging directory' {
     Assert-Equal 0 @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -like '.cnmplayer-stage-*' }).Count 'staging cleaned up'
 }
 
-Test-Case 'auto asks once on missing font and installs only after explicit consent' {
+Test-Case 'installation accepts Enter but not missing input, refusal or an invalid answer' {
     param($root)
     Init $root
     Add-Release 'v9.9.9' 'amd64' | Out-Null
@@ -681,12 +687,12 @@ Test-Case 'auto asks once on missing font and installs only after explicit conse
     $cnmFontHash = Get-Hash $font
     $dest = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\JetBrainsMonoNerdFontMono-Regular.ttf'
     $answers = [Collections.Queue]::new()
-    foreach ($answer in '', 'no', 'Y') { $answers.Enqueue($answer) }
+    foreach ($answer in $null, 'no', 'bad', '') { $answers.Enqueue($answer) }
     function Read-FontAnswer { $answers.Dequeue() }
-    function Test-CompatibleFont { return $false }
+    function Get-CompatibleFont { return $null }
     function Register-UserFont($Path) { $script:RegisteredFont = $Path }
     function Enable-UserFont($Path) { $script:EnabledFont = $Path }
-    foreach ($expected in 2, 1, 0) {
+    foreach ($expected in 3, 2, 1, 0) {
         $result = Invoke-CNMPlayerInstaller
         Assert-Equal $expected $answers.Count 'asked once'
         Assert-Equal 'cnmplayer' $result.StartCommand 'launch command intact'
@@ -709,10 +715,10 @@ Test-Case 'font opt-out, remote, compatible and uncertain hosts never prompt or 
     Add-Release 'v9.9.9' 'amd64' | Out-Null
     $calls = New-Object Collections.ArrayList
     function Test-RemoteTerminal { return $condition -eq 'remote' }
-    function Test-CompatibleFont {
+    function Get-CompatibleFont {
         [void]$calls.Add($condition)
         if ($condition -eq 'uncertain') { throw 'no font enumeration' }
-        return $condition -eq 'compatible'
+        return 'FiraCode Nerd Font Mono'
     }
     function Read-FontAnswer { [void]$calls.Add('asked'); 'y' }
     $WarningPreference = 'Stop'
@@ -725,13 +731,117 @@ Test-Case 'font opt-out, remote, compatible and uncertain hosts never prompt or 
     Assert-Equal 0 @($script:Uris -like '*.ttf').Count 'no font transfers'
 }
 
+function New-TerminalSettings($Text) {
+    $env:WT_SESSION = [guid]::NewGuid().ToString()
+    $env:WT_PROFILE_ID = '{12345678-1234-1234-1234-123456789abc}'
+    $path = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    [IO.File]::WriteAllText($path, $Text, [Text.UTF8Encoding]::new($true))
+    return $path
+}
+
+Test-Case 'install and apply prompts are independent; only the active profile changes, preserving JSONC and BOM' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_FONT = 'auto'
+    $font = Join-Path $script:Fixtures 'font.ttf'
+    [IO.File]::WriteAllText($font, 'fixture font')
+    $cnmFontHash = Get-Hash $font
+    $json = @'
+{
+    // Keep this comment, a trailing comma and another profile with the same face
+    "profiles": {"defaults": {"font":{"size":12}}, "list": [
+        {"name":"Other", "guid":"{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}", "font":{"face":"Original"}},
+        {"guid":"{12345678-1234-1234-1234-123456789abc}","name":"PowerShell", "hidden":false,
+         "font": {"weight":"bold", /* active */ "face":"Original", "size":13.5,},},
+    ]}, "actions":[{"command":"splitPane"}], "scheme":"https://example.org/}",
+}
+'@
+    $path = New-TerminalSettings $json
+    $original = Get-Hash $path
+    $answers = [Collections.Queue]::new()
+    foreach ($answer in 'Y', '', 'no', 'YES') { $answers.Enqueue($answer) }
+    function Read-FontAnswer { $answers.Dequeue() }
+    function Get-CompatibleFont { if (Test-Path -LiteralPath $dest) { return $cnmFontName } }
+    function Register-UserFont($Path) { $script:RegisteredFont = $Path }
+    function Enable-UserFont($Path) { $script:EnabledFont = $Path }
+    $dest = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts\JetBrainsMonoNerdFontMono-Regular.ttf'
+    $null = Invoke-CNMPlayerInstaller
+    Assert-True (Test-Path -LiteralPath $dest) 'font installed after Y'
+    Assert-Equal 2 $answers.Count 'separate application prompt'
+    Assert-Equal $original (Get-Hash $path) 'Enter declines the second prompt'
+    $env:CNMPLAYER_FONT = 'always'
+    $null = Invoke-CNMPlayerInstaller
+    Assert-Equal $original (Get-Hash $path) 'always for installation is not consent to apply'
+    $null = Invoke-CNMPlayerInstaller
+    $null = Invoke-CNMPlayerInstaller
+    Assert-Equal 0 $answers.Count 'already configured needs no further answer'
+    $backups = @(Get-ChildItem -LiteralPath (Split-Path $path) -Filter '*.bak')
+    Assert-Equal 1 $backups.Count 'one backup for one update'
+    Assert-Equal $original (Get-Hash $backups[0].FullName) 'byte-exact previous settings'
+    $expected = $json.Replace('/* active */ "face":"Original"', '/* active */ "face":"JetBrainsMono Nerd Font Mono"')
+    Assert-Equal $expected ([IO.File]::ReadAllText($path)) 'only the selected face changed'
+    Assert-Equal 239 ([IO.File]::ReadAllBytes($path)[0]) 'UTF-8 BOM retained'
+    Assert-Equal 1 @($script:Uris -like '*.ttf').Count 'no font redownload'
+}
+
+Test-Case 'apply adds a missing face without changing inherited settings, sibling profiles or size' {
+    param($root)
+    Init $root
+    $env:CNMPLAYER_APPLY_FONT = 'always'
+    foreach ($fields in '', ',"font":{}', ',"font":{"size":10}') {
+        $json = '{"profiles":{"defaults":{"font":{"face":"Mono"}},"list":[{"guid":"{12345678-1234-1234-1234-123456789abc}"' + $fields + '},{"name":"Other"}]}}'
+        $path = New-TerminalSettings $json
+        Assert-True (Set-TerminalFont 'FiraCode Nerd Font Mono') 'applied'
+        $profiles = ([IO.File]::ReadAllText($path) | ConvertFrom-Json).profiles
+        Assert-Equal 'FiraCode Nerd Font Mono' $profiles.list[0].font.face 'added face'
+        Assert-Equal 'Mono' $profiles.defaults.font.face 'unchanged default'
+        Assert-True ($null -eq $profiles.list[1].font) 'unchanged sibling'
+        if ($fields -match 'size') { Assert-Equal 10 $profiles.list[0].font.size 'preserved size' }
+    }
+}
+
+Test-Case 'ambiguous, redirected, changed or unsupported profiles are never overwritten' {
+    param($root)
+    Init $root
+    Add-Release 'v9.9.9' 'amd64' | Out-Null
+    $env:CNMPLAYER_FONT = 'always'
+    $env:CNMPLAYER_APPLY_FONT = 'always'
+    function Get-CompatibleFont { 'FiraCode Nerd Font Mono' }
+    $active = '{"guid":"{12345678-1234-1234-1234-123456789abc}"}'
+    $plain = '{"profiles":{"list":[' + $active + ']}}'
+    foreach ($condition in 'missing', 'duplicate', 'broken', 'inherited', 'other', 'disabled', 'remote', 'redirected', 'concurrent') {
+        $json = switch ($condition) {
+            'missing' { '{"profiles":{"list":[]}}' }
+            'duplicate' { '{"profiles":{"list":[' + $active + ',' + $active + ']}}' }
+            'broken' { $plain.TrimEnd('}') }
+            'inherited' { $plain.Replace('"list":', '"defaults":{"font":{"face":"JetBrainsMono NFM"}},"list":') }
+            default { $plain }
+        }
+        $path = New-TerminalSettings $json
+        $env:TERM_PROGRAM = if ($condition -eq 'other') { 'vscode' } else { $null }
+        $env:SSH_TTY = if ($condition -eq 'remote') { 'tty' } else { $null }
+        $env:CNMPLAYER_APPLY_FONT = if ($condition -eq 'disabled') { 'never' } elseif ($condition -in 'redirected', 'concurrent') { 'auto' } else { 'always' }
+        function Read-FontAnswer {
+            if ($condition -eq 'concurrent') { [IO.File]::WriteAllText($path, 'edited'); return 'y' }
+            return $null
+        }
+        $result = Invoke-CNMPlayerInstaller
+        $expected = if ($condition -eq 'concurrent') { 'edited' } else { $json }
+        Assert-Equal $expected ([IO.File]::ReadAllText($path)) $condition
+        Assert-Equal 1 @(Get-ChildItem -LiteralPath (Split-Path $path)).Count 'no extra backup or temp files'
+        Assert-Equal 'cnmplayer' $result.StartCommand 'player usable'
+    }
+}
+
 Test-Case 'font download, hash and registration failures leave the player and PATH usable' {
     param($root)
     Init $root
     Add-Release 'v9.9.9' 'amd64' | Out-Null
     $env:CNMPLAYER_FONT = 'always'
     $WarningPreference = 'Stop'
-    function Test-CompatibleFont { return $false }
+    function Get-CompatibleFont { return $null }
     function Register-UserFont { throw 'registration denied' }
     $font = Join-Path $script:Fixtures 'font.ttf'
     foreach ($message in '404', 'checksum mismatch', 'registration denied') {

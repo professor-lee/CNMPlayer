@@ -170,9 +170,15 @@ irm https://cnmplayer.professorlee.work/install.ps1 | iex
 Windows 安装成功后会把安装目录加入用户级 `PATH` 和当前 PowerShell 会话，可直接运行 `cnmplayer`，不改系统级 `PATH`。若运行环境限制脚本，可使用下文的 ZIP。Linux 和 macOS 不改 `PATH`，需要时会打印路径提示。若目录名含 `:`，请使用脚本打印的完整命令直接启动，不要将该目录加入 `PATH`。
 
 安装过程分六步显示进度。已知文件大小时，下载进度按实际字节数计算；检查和安装按子步骤推进。重定向输出时只打印逐行日志，不刷新进度条。
-本机未检测到兼容的 Nerd Font 时，脚本会询问是否为当前用户安装 **JetBrainsMono Nerd Font Mono Regular**（2.6 MB，校验 SHA-256）。看到 `[y/N]` 时按回车即跳过。`CNMPLAYER_FONT` 可设为 `auto`（默认，仅在交互终端询问）、`always`（视为已同意，无需询问）或 `never`（跳过）。即使设为 `always` 也不会覆盖已有字体；远程会话、WSL 或无法可靠检测时不下载。字体安装失败不影响播放器安装。
 
-安装后重新打开终端，在终端配置中选择 **JetBrainsMono Nerd Font Mono**。使用 SSH 或 WSL 时，请在显示终端的机器上安装字体。脚本不修改终端配置，卸载播放器时保留此共享用户字体。
+本机没有兼容的 Nerd Font 时，看到 `[Y/n]` 按回车即安装 **JetBrainsMono Nerd Font Mono Regular**（2.6 MB，校验 SHA-256）。已有兼容的正文字体时可直接使用，不重复下载。
+
+**应用为终端字体需要单独同意。** 看到 `[y/N]` 按回车保留原设置。输入 `y` 前请核对脚本显示的修改范围：Windows Terminal 只改当前配置文件（Profile），GNOME Terminal 仅在只有一个 Profile 时支持；Kitty、Ghostty 和 Alacritty 会影响共用该用户配置文件的窗口。脚本先备份已有设置，再提示如何恢复。修改后请重新打开终端。
+
+`CNMPLAYER_FONT` 控制字体设置，`CNMPLAYER_APPLY_FONT` 单独控制是否修改终端。两者均支持 `auto`（默认，仅交互时询问）、`always`（同意该步骤）和 `never`（跳过）。仅设 `CNMPLAYER_FONT=always` **不代表同意修改终端**；`CNMPLAYER_FONT=never` 则跳过两个步骤。脚本不会覆盖已有字体文件，字体设置失败不影响播放器安装。
+
+Linux 和 macOS 仅在自动配置终端时需要 Python 3.8+（Alacritty 需要 3.11+，GNOME Terminal 还需 PyGObject 和 Pango）。不支持或无法确定配置时，请手动选择字体。使用 SSH 或 WSL 时，请在显示终端的机器上安装并选择字体。卸载播放器时保留共享字体和终端设置。
+
 ### Arch Linux（AUR）
 
 | 包名 | 内容 |

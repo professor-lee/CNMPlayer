@@ -171,9 +171,13 @@ On Windows the installer adds its directory to your user `PATH` and the current 
 
 The installer shows six steps. Downloads show byte progress when the size is known; checks and installation advance as each operation finishes. Redirected output uses plain log lines instead of animated bars.
 
-If no compatible Nerd Font is found locally, the installer offers **JetBrainsMono Nerd Font Mono Regular** (2.6 MB, SHA-256 verified). Press Enter to decline `[y/N]`. Set `CNMPLAYER_FONT` to `auto` (default, ask in an interactive terminal), `always` (consent without prompting), or `never` (skip). Even with `always`, existing fonts are not overwritten; remote sessions, WSL and inconclusive checks skip the download. Font problems do not undo the player installation.
+If no compatible Nerd Font is found locally, press Enter at `[Y/n]` to install **JetBrainsMono Nerd Font Mono Regular** (2.6 MB, SHA-256 verified). If a compatible text font is already installed, the installer can use it without downloading another copy.
 
-Reopen your terminal and select **JetBrainsMono Nerd Font Mono** as the profile font. For SSH or WSL, install the font on the machine displaying the terminal. The installer never edits terminal settings. Uninstalling CNMPlayer leaves this shared user font in place.
+**Applying the font is a separate choice.** At `[y/N]`, Enter keeps your settings. Check the displayed target before answering `y`: Windows Terminal changes only the current profile, GNOME Terminal requires a single profile, and Kitty, Ghostty and Alacritty change the user configuration shared by windows using that file. Existing settings are backed up first. The installer prints undo instructions. Reopen your terminal to pick up the change.
+
+`CNMPLAYER_FONT` controls font setup; `CNMPLAYER_APPLY_FONT` controls terminal changes independently. Both accept `auto` (default, ask only interactively), `always` (consent to that step) or `never` (skip). `CNMPLAYER_FONT=always` alone does **not** authorize terminal changes; `CNMPLAYER_FONT=never` skips both steps. Existing font files are never overwritten. Font problems do not undo the player installation.
+
+On Linux and macOS only the optional configuration step needs Python 3.8+ (3.11+ for Alacritty; PyGObject and Pango for GNOME Terminal). For unsupported or ambiguous configurations, select the font manually. For SSH or WSL, install and select it on the machine displaying the terminal. Uninstalling CNMPlayer leaves the shared font and your terminal settings in place.
 
 ### Arch Linux (AUR)
 
