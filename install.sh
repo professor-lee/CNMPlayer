@@ -1,8 +1,9 @@
 #!/bin/sh
-# CNMPlayer installer: GNU/Linux (glibc) and macOS. No sudo, no profile edits.
+# CNMPlayer installer: GNU/Linux (glibc) and macOS. No sudo or shell profile edits.
 # Usage: curl -fsSL https://cnmplayer.professorlee.work/install.sh | sh
 # Env:   CNMPLAYER_VERSION (vX.Y.Z, default latest), CNMPLAYER_INSTALL_DIR.
-#         CNMPLAYER_FONT (auto: ask [y/N], always: opt in, never: skip).
+#         CNMPLAYER_FONT (auto: ask [Y/n], always: opt in, never: skip).
+#         CNMPLAYER_APPLY_FONT (separate consent: auto [y/N], always, never).
 # Each install keeps a private version directory under the bin directory and
 # switches the cnmplayer symlink once, after checksum, archive and notices are
 # verified. Everything runs from main(), so a truncated pipe installs nothing.
@@ -267,11 +268,14 @@ commit() {
 font_status() {
     if [ "$OS" = linux ]; then
         _families=$(fc-list -f '%{family}\n' ':charset=f004 f00c f019 f01e f048 f04b f04c f051 f074 f08a f08f f0b6') || return 1
-        if printf '%s\n' "$_families" | grep -Eiq 'Nerd ?Font|NF[MP]?([, -]|$)'; then
-            printf 'present\n'
-        else
-            printf 'missing\n'
-        fi
+        # Symbol-only faces can supply icons, but must never replace the text font.
+        printf '%s\n' "$_families" | awk -F, '
+            tolower($0) ~ /nerd ?font|nf[mp]?([, -]|$)/ {
+                found = 1
+                if (tolower($1) ~ /symbol|propo|nfp$/ || $1 !~ /^[A-Za-z0-9][A-Za-z0-9 ._()+-]*$/) next
+                if (!family || $1 == "JetBrainsMono Nerd Font Mono") family = $1
+            }
+            END { print found ? "present:" family : "missing" }'
     else
         osascript -l JavaScript <<'JXA'
 function run() {
@@ -279,13 +283,302 @@ function run() {
     const faces = ObjC.deepUnwrap($.NSFontManager.sharedFontManager.availableFonts)
     if (!faces.length) return 'unknown'
     const icons = [0xf004, 0xf00c, 0xf019, 0xf01e, 0xf048, 0xf04b, 0xf04c, 0xf051, 0xf074, 0xf08a, 0xf08f, 0xf0b6]
-    return faces.some(name => {
-        if (!/NerdFont|NF[MP]?(-|$)/i.test(name)) return false
-        const chars = $.NSFont.fontWithNameSize(name, 12).coveredCharacterSet
-        return icons.every(code => chars.characterIsMember(code))
-    }) ? 'present' : 'missing'
+    let status = 'missing'
+    for (const name of faces) {
+        if (!/NerdFont|NF[MP]?(-|$)/i.test(name)) continue
+        const font = $.NSFont.fontWithNameSize(name, 12)
+        const chars = font.coveredCharacterSet
+        if (!icons.every(code => chars.characterIsMember(code))) continue
+        status = 'present:'
+        if (chars.characterIsMember(65) && !/symbol|propo|NFP(-|$)/i.test(name))
+            return status + ObjC.unwrap(font.familyName)
+    }
+    return status
 }
 JXA
+    fi
+}
+
+# Only the optional configuration step needs Python. No installer bytes or
+# responses travel through the same descriptor: stdin here is a here-document.
+configure_terminal() (
+    _apply=${CNMPLAYER_APPLY_FONT:-auto}
+    case "$_apply" in
+        never) return 1 ;;
+        auto) [ -t 2 ] && ( : </dev/tty ) 2>/dev/null || return 1 ;;
+        always) ;;
+        *) say 'Warning: expected CNMPLAYER_APPLY_FONT=auto, always or never.'; return 1 ;;
+    esac
+    [ -n "$1" ] && [ -n "${HOME:-}" ] || return 1
+    [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}${ZELLIJ_SESSION_NAME:-}${VSCODE_PID:-}${SUDO_USER:-}" ] || return 1
+    case "${TERM:-}" in screen*|tmux*|dumb|linux) return 1 ;; esac
+    case "${TERM_PROGRAM:-}" in
+        '') [ -n "${KITTY_WINDOW_ID:-}${GHOSTTY_RESOURCES_DIR:-}${ALACRITTY_WINDOW_ID:-}${ALACRITTY_SOCKET:-}${GNOME_TERMINAL_SCREEN:-}" ] || return 1 ;;
+        kitty|ghostty|alacritty|Alacritty|gnome-terminal) ;;
+        *) return 1 ;;
+    esac
+    _python=python3
+    if [ -n "${GNOME_TERMINAL_SCREEN:-}" ] && [ -x /usr/bin/python3 ]; then _python=/usr/bin/python3; fi
+    _python=$(command -v "$_python") || return 1
+    # On a stock Mac, launching the developer-tools shim can open an install dialog.
+    if [ "$OS" = macos ] && [ "$_python" = /usr/bin/python3 ]; then
+        xcode-select -p >/dev/null 2>&1 || return 1
+    fi
+    "$_python" -I - "$OS" "$1" "$_apply" <<'PY'
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+platform, family, consent = sys.argv[1:]
+env = os.environ
+home = Path.home()
+xdg = Path(env.get('XDG_CONFIG_HOME') or home / '.config')
+program = env.get('TERM_PROGRAM', '').lower()
+
+
+def require(condition):
+    if not condition:
+        raise SystemExit(1)  # ambiguous, unsupported or declined: show manual instructions
+
+
+def confirm(target, current):
+    require(target.isprintable() and current.isprintable())
+    if re.search(r'Nerd ?Font|\bNF[MP]?\b', current, re.I):
+        print('Nerd Font: already selected in ' + target + '.')
+        raise SystemExit(0)
+    print(f'Terminal: {target}\nCurrent font: {current or "(default)"}\nNew font: {family}')
+    if consent == 'auto':
+        with open('/dev/tty', 'rb') as tty:
+            print('Apply this font to this terminal configuration? [y/N] ', end='', flush=True)
+            require(tty.readline().lower() in (b'y\n', b'yes\n'))
+
+
+def check_overrides(terminal):
+    # A custom launch can bypass the standard user file. Inspect only the
+    # terminal in our parent chain, never infer the target from TERM alone.
+    pid = os.getppid()
+    while pid > 1:
+        result = subprocess.run(['ps', '-p', str(pid), '-o', 'ppid=,comm='],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if result.returncode:
+            break
+        parent, name = result.stdout.strip().split(None, 1)
+        if Path(name).name.lower() == terminal.lower():
+            args = subprocess.run(['ps', '-ww', '-p', str(pid), '-o', 'args='],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            require(not args.returncode and not re.search(
+                r'\s(?:--(?:config\S*|override|option|font-family)|-[co])(?:\s|=|$)', args.stdout))
+            return
+        pid = int(parent)
+
+
+def config_path(terminal):
+    if terminal == 'Kitty':
+        directory = Path(env.get('KITTY_CONFIG_DIRECTORY') or xdg / 'kitty')
+        paths = [directory / 'kitty.conf']
+        if not env.get('KITTY_CONFIG_DIRECTORY'):
+            paths.append(home / '.config/kitty/kitty.conf')
+    elif terminal == 'Ghostty':
+        roots = [xdg / 'ghostty']
+        if platform == 'macos':
+            roots.append(home / 'Library/Application Support/com.mitchellh.ghostty')
+        paths = [root / name for root in roots for name in ('config', 'config.ghostty')]
+    else:
+        paths = [xdg / 'alacritty/alacritty.toml', xdg / 'alacritty.toml',
+                 home / '.config/alacritty/alacritty.toml', home / '.alacritty.toml']
+        require(not any(p.with_suffix('.yml').exists() for p in paths))
+    existing = {p for p in paths if p.exists() or p.is_symlink()}
+    require(len(existing) <= 1)
+    if terminal == 'Alacritty' and not existing:
+        require(not Path('/etc/alacritty/alacritty.toml').exists())
+    path = next(iter(existing), paths[0])
+    require(path.is_absolute() and not path.parent.is_symlink() and home.resolve() in path.parent.resolve().parents)
+    return path
+
+
+def alacritty(text, newline):
+    import tomllib
+    # Edit only a literal family, never reserialize the user's TOML. Accept a
+    # candidate only when reparsing proves it changed exactly font.normal.family.
+    wanted = tomllib.loads(text)
+    general = wanted.get('general', {})
+    require(isinstance(general, dict) and 'import' not in wanted and 'import' not in general)
+    font = wanted.setdefault('font', {})
+    require(isinstance(font, dict))
+    normal = font.setdefault('normal', {})
+    require(isinstance(normal, dict))
+    current = normal.get('family', '')
+    require(isinstance(current, str))
+    quoted = '"' + family + '"'
+    had_family = 'family' in normal
+    normal['family'] = family
+
+    def candidates():
+        if had_family:
+            for match in re.finditer(r'''\bfamily\s*=\s*("[^"\n]*"|'[^'\n]*')''', text):
+                yield text[:match.start(1)] + quoted + text[match.end(1):]
+        else:
+            setting = 'family = ' + quoted + newline
+            section = re.search(r'(?m)^\s*\[font\.normal\][^\n]*(?:\n|$)', text)
+            if section:
+                yield text[:section.end()].rstrip('\r\n') + newline + setting + text[section.end():]
+            inline = re.search(r'(?m)^[ \t]*(?:font\.)?normal[ \t]*=[ \t]*\{', text)
+            if inline:
+                yield text[:inline.end()] + ' family = ' + quoted + ',' + text[inline.end():]
+            yield text + newline + '[font.normal]' + newline + setting
+
+    for candidate in candidates():
+        try:
+            if tomllib.loads(candidate) == wanted:
+                return current, candidate
+        except tomllib.TOMLDecodeError:
+            continue
+    raise SystemExit(1)
+
+
+def edit_config(terminal, text):
+    newline = '\r\n' if '\r\n' in text else '\n'
+    if terminal == 'Alacritty':
+        return alacritty(text, newline)
+    if terminal == 'Kitty':
+        require(not re.search(r'(?m)^\s*(?:\w*include\b|\\)', text))
+        key, prefix = r'font_family\b', 'font_family '
+    else:
+        require(not re.search(r'(?m)^\s*(?:config-file\b|[^#\s]+:font-family\b)', text))
+        key, prefix = r'font-family(?=[ \t=]|$)', 'font-family = '
+    lines = list(re.finditer(r'(?m)^[ \t]*' + key + r'[^\r\n]*', text))
+    require(len(lines) <= 1)
+    if not lines:
+        sep = '' if not text or text.endswith('\n') else newline
+        return '', text + sep + prefix + family + newline
+    sep = r'[ \t]+' if terminal == 'Kitty' else r'[ \t]*=[ \t]*'
+    match = re.fullmatch(r'[ \t]*' + key + sep + r'("[^"\r\n]*"|[^#=\r\n]+?)[ \t]*(?:#.*)?', lines[0][0])
+    require(match)
+    start = lines[0].start()
+    return (match[1].strip('"'), text[:start + match.start(1)] + family + text[start + match.end(1):])
+
+
+def snapshot(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None, b''
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid())
+    require(info.st_mode & 0o200 and info.st_size <= 1024 * 1024)
+    # Reading can change atime; compare identity, permissions and bytes instead.
+    return (info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)), path.read_bytes()
+
+
+def save_temp(directory, suffix, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=directory, prefix='.cnmplayer-', suffix=suffix, delete=False) as out:
+        out.write(data)
+        os.fchmod(out.fileno(), mode)
+        return Path(out.name)
+
+
+def file_config(terminal):
+    check_overrides(terminal)
+    path = config_path(terminal)
+    info, original = snapshot(path)
+    text = original.decode('utf-8')
+    require('\0' not in text and not text.startswith('\ufeff'))
+    current, updated = edit_config(terminal, text)
+    confirm(f'{terminal} ({path}; affects all windows using this file)', current)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = save_temp(path.parent, '.tmp', updated.encode(), info[2] & 0o777 if info else 0o600)
+    try:
+        require(config_path(terminal) == path and snapshot(path) == (info, original))
+        if info:
+            backup = save_temp(path.parent, '.bak', original)
+            os.replace(tmp, path)
+            print(f'Restore the previous configuration: copy {backup} back to {path}.')
+        else:
+            os.link(tmp, path)  # never overwrite a file created during the prompt
+            print(f'To undo, remove the newly created {path}.')
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def gnome_config():
+    import gi
+    gi.require_version('Pango', '1.0')
+    from gi.repository import Gio, Pango
+    def settings(name, path=None):
+        source = Gio.SettingsSchemaSource.get_default()
+        require(source)
+        schema = source.lookup(name, True)
+        require(schema)
+        return Gio.Settings.new_full(schema, None, path)
+
+    # GNOME_TERMINAL_SCREEN identifies a screen, not its profile. Never guess
+    # that the default profile is current when the user has several.
+    profiles = settings('org.gnome.Terminal.ProfilesList')
+    ids = profiles.get_strv('list')
+    require(len(ids) == 1 and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', ids[0]))
+    path = '/org/gnome/terminal/legacy/profiles:/:' + ids[0] + '/'
+    schema = 'org.gnome.Terminal.Legacy.Profile'
+    profile = settings(schema, path)
+    keys = ('font', 'use-system-font')
+    require(all(profile.is_writable(k) for k in keys))
+    before = [profile.get_user_value(k) for k in keys]
+    def effective():
+        if profile.get_boolean('use-system-font'):
+            return settings('org.gnome.desktop.interface').get_string('monospace-font-name')
+        return profile.get_string('font')
+    old = effective()
+    desc = Pango.FontDescription.from_string(old)
+    require(desc.get_family() and desc.get_size() > 0)
+    confirm(f'GNOME Terminal ({profile.get_string("visible-name")}, {ids[0]})', old)
+    desc.set_family(family)
+    state = Path(env.get('XDG_STATE_HOME') or home / '.local/state') / 'cnmplayer'
+    require(state.is_absolute() and home.resolve() in state.resolve().parents)
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    commands = ['set -e']
+    for key, value in zip(keys, before):
+        args = ['gsettings', 'reset' if value is None else 'set', schema + ':' + path, key]
+        if value is not None:
+            args.append(value.print_(True))
+        commands.append(shlex.join(args))
+    require(profiles.get_strv('list') == ids and effective() == old and
+            [profile.get_user_value(k) for k in keys] == before)
+    backup = save_temp(state, '.sh', ('\n'.join(commands) + '\n').encode())
+    print('Restore previous profile font: sh ' + shlex.quote(str(backup)))
+    profile.delay()
+    require(profile.set_string('font', desc.to_string()) and profile.set_boolean('use-system-font', False))
+    profile.apply()
+    Gio.Settings.sync()
+    require(effective() == desc.to_string())
+
+
+try:
+    require(sys.version_info >= (3, 8) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,120}', family))
+    targets = [label for label, active in (
+        ('Kitty', program == 'kitty' or env.get('KITTY_WINDOW_ID')),
+        ('Ghostty', program == 'ghostty' or env.get('GHOSTTY_RESOURCES_DIR')),
+        ('Alacritty', program == 'alacritty' or env.get('ALACRITTY_WINDOW_ID') or env.get('ALACRITTY_SOCKET')),
+        ('GNOME Terminal', env.get('GNOME_TERMINAL_SCREEN') and env.get('GNOME_TERMINAL_SERVICE')),
+    ) if active]
+    require(len(targets) == 1)
+    if targets[0] == 'GNOME Terminal':
+        require(platform == 'linux')
+        gnome_config()
+    else:
+        file_config(targets[0])
+    print('Terminal font configured. Reopen the terminal to use it.')
+except (OSError, ValueError, ImportError, RuntimeError) as error:
+    print(f'Terminal font not configured: {error}')
+    raise SystemExit(1)
+PY
+)
+
+select_font() {
+    if ! configure_terminal "$1"; then
+        say "Reopen your terminal and select '${1:-a compatible Nerd Font}' in its font settings if icons are missing."
     fi
 }
 
@@ -303,7 +596,10 @@ install_font() (
     fi
     _status=$(font_status 2>/dev/null) || _status=unknown
     case "$_status" in
-        present) say 'Nerd Font: compatible font already installed. Skipping download.'; return 0 ;;
+        present:*)
+            say 'Nerd Font: compatible font already installed. Skipping download.'
+            select_font "${_status#present:}"
+            return 0 ;;
         missing) ;;
         *) say 'Warning: could not check installed fonts. Select a Nerd Font in your terminal if icons are missing.'; return 0 ;;
     esac
@@ -332,9 +628,9 @@ install_font() (
             say 'Nerd Font: no interactive terminal. Skipping font (set CNMPLAYER_FONT=always to opt in).'
             return 0
         fi
-        printf 'No compatible Nerd Font found. Install %s Regular for this user (2.6 MB)? [y/N] ' "$_name" >&2
-        IFS= read -r _answer </dev/tty || _answer=''
-        case "$_answer" in [yY]|[yY][eE][sS]) ;; *) say 'Nerd Font: skipped.'; return 0 ;; esac
+        printf 'No compatible Nerd Font found. Install %s Regular for this user (2.6 MB)? [Y/n] ' "$_name" >&2
+        IFS= read -r _answer </dev/tty || { say 'Nerd Font: skipped.'; return 0; }
+        case "$_answer" in ''|[yY]|[yY][eE][sS]) ;; *) say 'Nerd Font: skipped.'; return 0 ;; esac
     fi
 
     mkdir -p "$_dir" || return 1
@@ -351,10 +647,14 @@ install_font() (
     ln "$_tmp/$_file" "$_dir/" || return 1
     if [ "$OS" = linux ] && command -v fc-cache >/dev/null 2>&1; then
         # A same-second install can leave a previously empty cache marked valid.
-        fc-cache -f "$_dir" || say 'Warning: could not refresh the font cache. Try fc-cache -f before reopening your terminal.'
+        if ! fc-cache -f "$_dir"; then
+            say "Warning: could not refresh the font cache. Run fc-cache -f and select '$_name' manually."
+            return 0
+        fi
     fi
-    say "Installed $_name Regular. Reopen your terminal and select '$_name' in its font settings."
+    say "Installed $_name Regular."
     say 'This shared user font is kept when you uninstall CNMPlayer.'
+    select_font "$_name"
 )
 
 summary() {

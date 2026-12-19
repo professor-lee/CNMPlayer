@@ -17,7 +17,8 @@
   Default install directory: $env:LOCALAPPDATA\Programs\CNMPlayer
   Override:                  $env:CNMPLAYER_INSTALL_DIR
   Pin a published tag:       $env:CNMPLAYER_VERSION (vMAJOR.MINOR.PATCH)
-  Optional Nerd Font:        $env:CNMPLAYER_FONT (auto: ask [y/N], always: opt in, never: skip)
+  Optional Nerd Font:        $env:CNMPLAYER_FONT (auto: ask [Y/n], always: opt in, never: skip)
+  Windows Terminal profile:  $env:CNMPLAYER_APPLY_FONT (separate consent: auto [y/N], always, never)
 
   The directory is only created or replaced when it is new, empty, or an
   exact CNMPlayer install (marker present and every file hash matches).
@@ -401,17 +402,19 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
     }
 
     function Test-RemoteTerminal {
-        return ($env:SSH_TTY -or $env:SSH_CLIENT -or $env:SSH_CONNECTION -or
+        return ($env:SSH_TTY -or $env:SSH_CLIENT -or $env:SSH_CONNECTION -or $env:WSL_INTEROP -or $env:WSL_DISTRO_NAME -or
             $env:SESSIONNAME -like 'RDP-*' -or (Get-Variable PSSenderInfo -ValueOnly -ErrorAction SilentlyContinue))
     }
 
-    function Test-CompatibleFont {
+    function Get-CompatibleFont {
         Add-Type -AssemblyName PresentationCore
         $faces = [System.Windows.Media.Fonts]::SystemTypefaces
         if (-not $faces.Count) { throw 'Could not enumerate installed fonts.' }
         $icons = 0xf004, 0xf00c, 0xf019, 0xf01e, 0xf048, 0xf04b, 0xf04c, 0xf051, 0xf074, 0xf08a, 0xf08f, 0xf0b6
+        $found = $null
         foreach ($face in $faces) {
-            if ($face.FontFamily.Source -notmatch 'Nerd ?Font|NF[MP]?([, -]|$)') { continue }
+            $family = $face.FontFamily.Source
+            if ($family -notmatch 'Nerd ?Font|NF[MP]?([, -]|$)') { continue }
             $glyphs = $null
             if (-not $face.TryGetGlyphTypeface([ref]$glyphs)) { continue }
             $map = $glyphs.CharacterToGlyphMap
@@ -419,17 +422,155 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
             foreach ($code in $icons) {
                 if (-not $map[$code]) { $complete = $false; break }
             }
-            if ($complete) { return $true }
+            if (-not $complete) { continue }
+            # A symbols-only font supplies the icons but is not a replacement text face.
+            if ($null -eq $found) { $found = '' }
+            if (-not $map[65] -or $family -match 'Symbol|Propo|NFP$') { continue }
+            if ($family -eq $cnmFontName) { return $family }
+            if (-not $found) { $found = $family }
         }
-        return $false
+        return $found
     }
 
-    function Read-FontAnswer {
-        if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
-            Write-Host 'Nerd Font: no interactive terminal (set CNMPLAYER_FONT=always to opt in).'
-            return ''
+    function Read-FontAnswer($Question) {
+        # A real empty answer is consent to install. Unavailable input is not.
+        if ($Host.Name -ne 'ConsoleHost' -or [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
+            Write-Host 'Nerd Font: no interactive terminal.'
+            return $null
         }
-        Read-Host "No compatible Nerd Font found. Install $cnmFontName Regular for this user (2.6 MB)? [y/N]"
+        Read-Host $Question
+    }
+
+    # Keep source offsets for one surgical edit. ConvertTo-Json on the whole
+    # document would discard JSONC comments and can truncate nested settings.
+    function Read-SettingNode($Reader, [int]$Depth = 0) {
+        if ($Depth -gt 64 -or $Reader.Pos -ge $Reader.Tokens.Count) { throw 'Invalid terminal settings.' }
+        $token = $Reader.Tokens[$Reader.Pos++]
+        $node = @{ Token = $token }
+        $object = $token.Value -ceq '{'
+        if ($object -or $token.Value -ceq '[') {
+            $end = if ($object) { '}' } else { ']' }
+            $node.Items = @{}
+            while ($Reader.Tokens[$Reader.Pos].Value -cne $end) {
+                if ($object) {
+                    $key = $Reader.Tokens[$Reader.Pos++].Value
+                    if ($key -cnotmatch '^"([^"\\]*)"$' -or $Reader.Tokens[$Reader.Pos++].Value -cne ':') {
+                        throw 'Unsupported terminal setting key.'
+                    }
+                    $key = $Matches[1]
+                    if ($node.Items.ContainsKey($key)) { throw 'Duplicate terminal setting.' }
+                }
+                else { $key = $node.Items.Count }
+                $node.Items[$key] = Read-SettingNode $Reader ($Depth + 1)
+                if ($Reader.Tokens[$Reader.Pos].Value -ceq ',') { $Reader.Pos++ }
+                elseif ($Reader.Tokens[$Reader.Pos].Value -cne $end) { throw 'Invalid terminal settings separator.' }
+            }
+            $Reader.Pos++
+        }
+        elseif ($token.Value[0] -eq '"') {
+            $node.Text = $token.Value.Substring(1, $token.Length - 2)
+        }
+        elseif ($token.Value -cnotmatch '^(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?)$') {
+            throw 'Invalid terminal setting value.'
+        }
+        return $node
+    }
+
+    function Get-ProfileFontEdit([string]$Text, [guid]$ProfileId, [string]$Family) {
+        $pattern = '(?s)//[^\r\n]*|/\*.*?\*/|"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|[^\s{}\[\],:"/]+|\S'
+        $tokens = @([regex]::Matches($Text, $pattern) | Where-Object { $_.Value -notmatch '^/(?:/|\*)' })
+        $reader = @{ Tokens = $tokens; Pos = 0 }
+        $root = Read-SettingNode $reader
+        if ($reader.Pos -ne $tokens.Count -or $root.Items.profiles.Items.list.Token.Value -cne '[') {
+            throw 'Expected a Windows Terminal profiles list.'
+        }
+        $profiles = $root.Items.profiles.Items
+        $active = @($profiles.list.Items.Values | Where-Object { ($_.Items.guid.Text -as [guid]) -eq $ProfileId })
+        if ($active.Count -ne 1) { throw 'Cannot identify the current Windows Terminal profile.' }
+        $profile = $active[0]
+        $defaults = $profiles.defaults.Items
+        $font = $profile.Items.font
+        if ($profile.Items.fontFace -or $defaults.fontFace -or ($font -and $font.Token.Value -cne '{')) {
+            throw 'Unsupported Windows Terminal font configuration.'
+        }
+        $face = $font.Items.face
+        $effective = if ($face) { $face } else { $defaults.font.Items.face }
+        if ($effective -and (-not $effective.Text -or $effective.Text -match '[\\\p{C}]')) { throw 'Unrecognized font face.' }
+        $current = if ($effective) { $effective.Text } else { '(terminal default)' }
+        if ($face) {
+            $start = $face.Token.Index
+            $length = $face.Token.Length
+            $replacement = '"' + $Family + '"'
+        }
+        else {
+            $parent = if ($font) { $font } else { $profile }
+            $start = $parent.Token.Index + 1
+            $length = 0
+            $replacement = '"face": "' + $Family + '"'
+            if (-not $font) { $replacement = '"font": {' + $replacement + '}' }
+            if ($parent.Items.psbase.Count) { $replacement += ',' }
+        }
+        return @{
+            Name = $profile.Items.name.Text -replace '\p{C}', ''
+            Current = $current
+            Updated = $Text.Remove($start, $length).Insert($start, $replacement)
+        }
+    }
+
+    function Set-TerminalFont([string]$Family) {
+        $apply = $env:CNMPLAYER_APPLY_FONT
+        if (-not $apply) { $apply = 'auto' }
+        if ($apply -cnotin 'auto', 'always', 'never') { throw 'Expected CNMPLAYER_APPLY_FONT=auto, always or never.' }
+        if ($apply -ceq 'never' -or -not $env:WT_SESSION -or -not ($env:WT_PROFILE_ID -as [guid]) -or
+            $env:TMUX -or $env:STY -or $env:ZELLIJ -or $env:VSCODE_PID -or
+            ($env:TERM_PROGRAM -and $env:TERM_PROGRAM -ne 'Windows_Terminal') -or
+            $Family -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,120}\z') { return $false }
+        $locations = @(
+            'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'
+            'Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json'
+            'Microsoft\Windows Terminal\settings.json'
+        )
+        $files = @($locations | ForEach-Object { Join-Path $env:LOCALAPPDATA $_ } | Where-Object { [IO.File]::Exists($_) })
+        if ($files.Count -ne 1) { return $false }
+        $path = $files[0]
+        $file = Get-Item -LiteralPath $path -Force
+        if ($file.Length -gt 4MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            ($file.Directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        $utf8 = [Text.UTF8Encoding]::new($false, $true)
+        $original = $utf8.GetString([IO.File]::ReadAllBytes($path))
+        $json = $original.TrimStart([char]0xfeff)
+        $edit = Get-ProfileFontEdit $json $env:WT_PROFILE_ID $Family
+        if ($edit.Current -match 'Nerd ?Font|\bNF[MP]?\b') {
+            Write-Host 'Nerd Font: already selected in this Windows Terminal profile.'
+            return $true
+        }
+        Write-Host "Windows Terminal: $($edit.Name) ($env:WT_PROFILE_ID) in $path"
+        Write-Host "Current font: $($edit.Current)  New font: $Family"
+        if ($apply -ceq 'auto') {
+            $answer = Read-FontAnswer 'Apply this font to the current Windows Terminal profile? [y/N]'
+            if ($answer -notmatch '^(y|yes)$') { return $false }
+        }
+        $stem = $path + '.cnmplayer-' + [guid]::NewGuid().ToString('N')
+        $temp = $stem + '.tmp'
+        $backup = $stem + '.bak'
+        try {
+            [IO.File]::WriteAllText($temp, $original.Substring(0, $original.Length - $json.Length) + $edit.Updated, $utf8)
+            if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -or
+                -not $original.Equals($utf8.GetString([IO.File]::ReadAllBytes($path)))) {
+                throw 'Windows Terminal settings changed during setup.'
+            }
+            [IO.File]::Replace($temp, $path, $backup)
+        }
+        finally { [IO.File]::Delete($temp) }
+        Write-Host "Terminal font configured. Reopen Windows Terminal. To undo, copy $backup back to $path."
+        return $true
+    }
+
+    function Select-UserFont([string]$Family) {
+        try { if (Set-TerminalFont $Family) { return } }
+        catch { Write-Warning "Terminal font not configured. $($_.Exception.Message)" -WarningAction Continue }
+        if (-not $Family) { $Family = 'a compatible Nerd Font' }
+        Write-Host "If icons are missing, reopen your terminal and select '$Family' (Windows Terminal: Settings > Profiles > Appearance > Font face)."
     }
 
     function Register-UserFont($Path) {
@@ -465,8 +606,10 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
             Write-Host 'Nerd Font: remote session. Install and select a Nerd Font on the machine running your terminal.'
             return
         }
-        if (Test-CompatibleFont) {
+        $installed = Get-CompatibleFont
+        if ($null -ne $installed) {
             Write-Host 'Nerd Font: compatible font already installed. Skipping download.'
+            Select-UserFont $installed
             return
         }
         $dir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
@@ -476,9 +619,12 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
             Write-Host "Nerd Font: leaving existing $dest untouched. Check your terminal font settings."
             return
         }
-        if ($mode -ceq 'auto' -and (Read-FontAnswer) -notmatch '^(y|yes)$') {
-            Write-Host 'Nerd Font: skipped.'
-            return
+        if ($mode -ceq 'auto') {
+            $answer = Read-FontAnswer "No compatible Nerd Font found. Install $cnmFontName Regular for this user (2.6 MB)? [Y/n]"
+            if ($null -eq $answer -or $answer -notmatch '^(|y|yes)$') {
+                Write-Host 'Nerd Font: skipped.'
+                return
+            }
         }
 
         $file = Join-Path $Stage $name
@@ -488,10 +634,14 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hwnd, uint m
         [IO.File]::Copy($file, $dest, $false)
         try { Register-UserFont $dest }
         catch { [IO.File]::Delete($dest); throw }
-        try { Enable-UserFont $dest }
-        catch { Write-Warning "Font registered. Sign out and back in to activate it. $($_.Exception.Message)" -WarningAction Continue }
-        Write-Host "Installed $cnmFontName Regular. Reopen Windows Terminal and select '$cnmFontName' under Settings > Profiles > Appearance > Font face."
+        Write-Host "Installed $cnmFontName Regular."
         Write-Host 'This shared user font is kept when you uninstall CNMPlayer.'
+        try { Enable-UserFont $dest }
+        catch {
+            Write-Warning "Sign out and back in, then select '$cnmFontName' manually. $($_.Exception.Message)" -WarningAction Continue
+            return
+        }
+        Select-UserFont $cnmFontName
     }
 
     function Invoke-CNMPlayerInstaller {
